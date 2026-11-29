@@ -54,6 +54,9 @@ against a mock engine and with short real client runs, not yet on long real sess
   `examples/config.official-strata.json` the one for Strata without `--slot-save-path` (or older than 0.1.40).
 - **Generic OpenAI-compatible** (vLLM, online APIs, …) — base mode: masking, archive + `recall`, segments with
   handoff notes, 📌/🗑, streaming. No engine state, no saved files. Not tested on vLLM itself.
+- **Halogen 0.21.0** — functional compatibility verified through `--engine openai`, not a dedicated adapter or
+  integration of Halogen's proprietary state APIs. Chat, text SSE, non-stream tool calls, masking + explicit
+  `recall`, and a segment switch tested at 16K; [setup, evidence and limits](#halogen-via-generic-openai).
 - **Unsloth** (`unsloth run`, Unsloth Studio) — recognised as llama-server through Unsloth's API (`/props`,
   `/slots`), window read from it, API key passed with `--api-key`. No saved state: the API does not pass on slot
   save/restore. Setup in [Install](install.md#install), results in [Unsloth, measured](#unsloth-measured).
@@ -90,6 +93,77 @@ that model); to avoid even that, set `mask_anchor`, `slot_save`, `autosave`, `au
 `kv_archive` to `false` for that model.
 
 `GET /v1/strata/engine` shows what was detected. Measurements: [docs/dev-notes/ENGINES-RESULT.md](https://github.com/lastreload/mnemonic-proxy/blob/main/docs/dev-notes/ENGINES-RESULT.md) (Italian).
+
+### Halogen via generic OpenAI
+
+**Tested 2026-11-29:** Halogen **0.21.0** with `peonist-ai/halogen-qwen3.8-flash-next`, checkpoint revision
+`3842e1096091b74d1e62c1651bc6cf88dd6e063b`; mnemonic-proxy **0.3.35**, commit
+`50b008f06bef1f974970f204e87e5e5fcc0bd46c`. Hardware: Ryzen AI Max+ 395 (Strix Halo), nominal 128 GB unified
+memory. A small synthetic HTTP client, not an agent CLI, sent sequential Chat Completions requests, directly
+and through the proxy. The runtime reported **16,384 tokens per slot, one slot, KV pool 16,384** via `/health`.
+This is a short functional qualification, not full Halogen integration or a performance benchmark.
+
+#### Minimal proxy setup
+
+Start with Halogen **already running** at `http://127.0.0.1:8731` with the checkpoint above and that runtime
+context. Install the proxy's [exact-count dependencies](configuration.md#configuration) (`mnemonic-proxy[exact]`).
+Save this minimal configuration as `halogen-proxy.json`:
+
+<!-- readme-test: illustrative; config: proxy -->
+```json
+{
+  "window": 16384,
+  "template_tools_format": "openai",
+  "engine_tokenize": false,
+  "slot_save": false,
+  "autosave": false,
+  "autorestore": false,
+  "kv_archive": false
+}
+```
+
+Use the **same checkpoint's `tokenizer/` directory**, containing `tokenizer.json` and `chat_template.jinja`;
+replace `/path/to/checkpoint/tokenizer` with its local path. The template used in the test had SHA256
+`c3cf9e34abf4f9e36c2d72165aa9c132d3e2a725b6c2586aaa3a8af9d7a81041`, matching Halogen's `/health` report.
+
+<!-- readme-test: real-engine -->
+```sh
+mnemonic-proxy --engine openai --upstream http://127.0.0.1:8731 \
+  --host 127.0.0.1 --port 8096 --data ./halogen-data --config halogen-proxy.json \
+  --tokenizer /path/to/checkpoint/tokenizer
+```
+
+Point the client at `http://127.0.0.1:8096/v1` and turn off its own compaction ([Agents](agents.md)).
+This example retains the verified window/template/state settings, not the test harness's deliberately low
+masking thresholds. There is no `--engine halogen` option. The generic path does **not** discover Halogen's
+runtime context automatically: verify it separately with `/health` and keep `window` no higher than the actual
+per-slot context. In this test, `mnemonic-proxy check` with the same engine/config/tokenizer returned
+`ready=true`, **exit 2 with warnings** about unverified loaded state and runtime context, not a clean
+automatic qualification; `/health` and the real requests supplied that separate evidence.
+
+#### Verified functions and boundaries
+
+| Function | Result on this combination |
+|---|---|
+| Chat and text SSE | PASS directly and through the proxy; real text and SSE `[DONE]` observed |
+| Non-stream tool calling | PASS, including a named `tool_choice`: valid tool name and JSON arguments |
+| Verbatim archive, masking and explicit `recall` | PASS: original tool output intact in SQLite, 5,692 tokens actually removed; synthetic code absent from the first upstream prompt, present only in the next round's recall result, then answered exactly |
+| Segment switch | PASS: real model-generated handoff notes, switch to segment 1, correct continuation |
+| Automatic context discovery | Not integrated on this generic path; configured window checked separately against Halogen `/health` |
+| Proxy saved state / fast restore | Not supported on the generic adapter; `slot_save` and `autosave` disabled (also `autorestore`, `kv_archive` and masking anchors) |
+| Halogen proprietary save/restore and `X-Halogen-Keep` / `X-Halogen-From` | Not integrated or qualified by the proxy; Halogen's native prompt cache is not a proxy-managed saved-state file |
+| Tool calls in SSE, concurrent sessions, long-running stability, general model quality, contexts above 16K | Not tested |
+
+The recall request **explicitly asked the model to use `recall`**. This demonstrates retrieval after actual
+masking, not spontaneous recall or reliable retrieval on every task. The test used `auto_recall=false`.
+
+**Known counting limit:** a named `tool_choice` worked functionally but its prompt count did not match:
+**290 local / 300 upstream** directly, **550 / 559** through the proxy (9–10 tokens underestimated).
+`tool_choice: "auto"` matched on the sampled proxy request (**481 / 481**); plain direct chat matched
+**21 / 21**. Halogen reports forced calls as a prefill; this is consistent with the discrepancy but does not
+establish its entire cause. The checkpoint template and window guard were not changed to hide it. Do not assume
+universally exact token counts, including near the context limit. The tiny outputs do not support sustained
+speed claims.
 
 ### ds4-server
 
