@@ -115,8 +115,9 @@ class TestCoordinatedClose(ProfileBase):
         self.assertFalse(thread.is_alive())
         self.assertEqual(results[0][0], 503)
         self.assertEqual(proxy.workers(), frozen)
-        self.assertIn('alpha', proxy.contexts)
-        store = proxy.contexts['alpha'].store
+        self.assertNotIn('alpha', proxy.contexts, 'interrupted runtime must not be published')
+        self.assertEqual(len(proxy._initializing_stores), 1)
+        store = proxy._initializing_stores[0]
         self.assertEqual(store.db.execute('SELECT 1').fetchone()[0], 1)
         self.assertIs(proxy.close(), True)
         with self.assertRaises(sqlite3.ProgrammingError):
@@ -159,6 +160,49 @@ class TestCoordinatedClose(ProfileBase):
         self.assertEqual(proxy.contexts['alpha'].store.kv_get('after_request'), 'readable')
         self.assertIs(proxy.close(), True)
         self.assertIs(proxy.close(), True)
+
+
+class TestProfileInitializationFailure(ProfileBase):
+    def missing_zstd(self, api):
+        proxy = self.build({'auto_config': False, 'autosave': False, 'kv_archive': True,
+                            'profiles': {'alpha': {}}})
+        request = {'model': 'alpha', 'messages': [{'role': 'user', 'content': 'hello'}]}
+        with patch('ctxproxy.kvarchive.zstd', None):
+            responses = [getattr(proxy, api)(request) for _ in range(2)]
+        self.assertEqual([r[0] for r in responses], [400, 400])
+        self.assertEqual(proxy.contexts, {})
+        self.assertEqual(proxy.context_specs, {})
+        self.assertIs(proxy.close(), True)
+
+    def test_chat_repeatedly_refuses_missing_zstd(self):
+        self.missing_zstd('chat')
+
+    def test_count_repeatedly_refuses_missing_zstd(self):
+        self.missing_zstd('count_tokens')
+
+    def test_failed_initializer_is_not_reused_and_store_remains_owned(self):
+        from ctxproxy.server import Proxy
+        proxy = self.build({'auto_config': False, 'autosave': True, 'kv_archive': False,
+                            'profiles': {'alpha': {}}})
+        stores = []
+        def fail(child, start=True):
+            stores.append(child.store)
+            raise RuntimeError('synthetic initialization failure')
+        request = {'model': 'alpha', 'messages': [{'role': 'user', 'content': 'hello'}]}
+        with patch.object(Proxy, 'enable_autosave', autospec=True, side_effect=fail):
+            for _ in range(2):
+                with self.assertRaisesRegex(RuntimeError, 'synthetic initialization failure'):
+                    proxy.count_tokens(request)
+        self.assertEqual(proxy.contexts, {})
+        self.assertEqual(proxy.context_specs, {})
+        self.assertEqual(len(stores), 2)
+        self.assertEqual(len({id(store) for store in stores}), 2, 'retry must not reuse a partial runtime')
+        for store in stores:
+            self.assertEqual(store.db.execute('SELECT 1').fetchone()[0], 1)
+        self.assertIs(proxy.close(), True)
+        for store in stores:
+            with self.assertRaises(sqlite3.ProgrammingError):
+                store.db.execute('SELECT 1')
 
 
 class TestLegacyAndHTTP(Base):

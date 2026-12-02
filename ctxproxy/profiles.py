@@ -233,6 +233,9 @@ class ProfileProxy:
         self.mode = legacy.mode
         self.contexts: dict[str, Proxy] = {}
         self.context_specs: dict[str, ProfileSpec] = {}
+        # Resource ownership is not runtime readiness. Failed/interrupted lazy
+        # initializers must remain owned until global quiescence, never routable.
+        self._initializing_stores: list[Store] = []
         self.archive_readers: dict[str, Proxy] = {}
         self.active_model: str | None = None
         self.owners = SlotOwners(os.path.join(os.path.abspath(args.data), OWNERS_FILE))
@@ -347,22 +350,24 @@ class ProfileProxy:
         if problems:
             raise ProfileError(400, "model %r profile has an invalid context window: %s"
                                % (model, "; ".join(e for e, _ in problems)), "invalid_profile_window")
+        if cfg.kv_archive and self.mode != "off":
+            from .kvarchive import zstd
+            if zstd is None:
+                raise ProfileError(400, "model %r enables kv_archive but Python >= 3.14 is required" % model)
         try:
             with open(os.path.join(directory, "model.json"), "w", encoding="utf-8") as f:
                 json.dump({"model": model, "profile": spec.name}, f, ensure_ascii=False, indent=1)
         except OSError:
             pass
-        child = Proxy(cfg, up, Store(os.path.join(directory, "archive.sqlite")), self.journal, counter,
-                      mode=self.mode)
+        store = Store(os.path.join(directory, "archive.sqlite"))
+        self._initializing_stores.append(store)
+        child = Proxy(cfg, up, store, self.journal, counter, mode=self.mode)
         child.lifecycle = self.lifecycle
         # Keep Proxy's regular Lock: autosave/archiving use locked(), which RLock
         # only gained in Python 3.14. Dispatcher serializes outside the child lock.
         child.engine = engine
         child.mgr.conversation_namespace = model
-        # Publish owned stores before any nested operation can observe stop.
-        # close evaluates this collection only after all admitted constructors finish.
-        self.contexts[model] = child
-        self.context_specs[model] = spec
+
         if engine.router_state is not None:
             # All concrete runtimes share one ownership map; independent maps would overwrite each other's file.
             engine.router_state.owners = self.owners
@@ -373,13 +378,17 @@ class ProfileProxy:
             if self.autosaver is None:
                 self.autosaver = ProfileAutoSaver(self).start()
         if cfg.kv_archive and self.mode != "off":
-            from .kvarchive import enable as enable_kv_archive, zstd
-            if zstd is None:
-                raise ProfileError(400, "model %r enables kv_archive but Python >= 3.14 is required" % model)
+            from .kvarchive import enable as enable_kv_archive
             enable_kv_archive(child)
         self.journal.log("model_profile_runtime", model=model, profile=spec.name, store=directory,
                          tokenizer=counter.kind, template="pack" if counter.prompt_template else "builtin-qwen",
                          window=cfg.window)
+        # Nothing fallible may follow publication. Stop or any initialization
+        # failure leaves the Store owned, but never caches a partial runtime.
+        self.lifecycle.check()
+        self.context_specs[model] = spec
+        self.contexts[model] = child
+        self._initializing_stores.remove(store)
         return child
 
     def _refresh_window(self, model: str, child):
@@ -535,5 +544,6 @@ class ProfileProxy:
     def close(self):
         """Same fast-stop/quiescence contract as Proxy.close, shared by every child."""
         return self.lifecycle.close(lambda: [self.store] +
+                                    list(self._initializing_stores) +
                                     [c.store for c in self.contexts.values()] +
                                     [c.store for c in self.archive_readers.values()])
