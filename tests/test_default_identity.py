@@ -6,7 +6,10 @@ tests/data/recall_default_golden.json was produced by running this module with -
 (compute() uses only 0.3.2 APIs) and regenerated with that fix (53 cut-page outputs changed, nothing else).
 The server.tool page alone is updated for explicit planner no-fit refusal: unsafe bootstrap requests are no longer
 sent even with window_guard=False, leaving 31 extra characters in the later recall page; all direct recall snapshots
-remain unchanged.
+remain unchanged. Issue #112 intentionally changes the notes instruction and
+wrapper, hence physical budget/page boundaries. The original golden is retained
+with historical notes constants; a separate candidate golden pins only the
+affected server page. Direct recall outputs must still match the old golden.
 
     python3 -m unittest -v tests.test_default_identity
 """
@@ -20,6 +23,7 @@ import unittest
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, ROOT)
+from tests.historical_notes import pre112_notes  # noqa: E402
 GOLDEN = os.path.join(ROOT, "tests", "data", "recall_default_golden.json")
 
 # recall arguments tried on every format: id (start of the text), id + offset, id + query, query only
@@ -197,7 +201,9 @@ class TestDefaultIdentity(unittest.TestCase):
     def test_recall_and_server_byte_identical_to_0_3_2(self):
         with open(GOLDEN, encoding="utf-8") as f:
             g = json.load(f)
-        got = compute(g["inputs"])
+        # Keep the original golden, isolating the intentional #112 notes/budget change.
+        with pre112_notes():
+            got = compute(g["inputs"])
         self.assertEqual(set(got), set(g["expected"]))
         self.assertGreaterEqual(len({k.split("|")[0] for k in got if "|" in k}), 12)   # every format
         for k in sorted(g["expected"]):
@@ -205,6 +211,20 @@ class TestDefaultIdentity(unittest.TestCase):
         self.assertEqual(got["server"]["status"], 200)
         self.assertIn("tool", got["server"])
         self.assertRegex(got["server"]["tool"][-200:], "truncated")   # the server-side cut is exercised too
+
+    def test_issue112_changes_only_server_page_budget(self):
+        with open(GOLDEN, encoding="utf-8") as f:
+            g = json.load(f)
+        got = compute(g["inputs"])
+        self.assertEqual(set(got), set(g["expected"]))
+        for k in sorted(g["expected"]):
+            if k != "server":
+                self.assertEqual(got[k], g["expected"][k], k)
+        with open(os.path.join(ROOT, "tests", "data", "recall_server_issue112.json"), encoding="utf-8") as f:
+            self.assertEqual(got["server"], json.load(f))
+        self.assertEqual({k: v for k, v in got["server"].items() if k != "tool"},
+                         {k: v for k, v in g["expected"]["server"].items() if k != "tool"})
+        self.assertIn("truncated", got["server"]["tool"][-200:])
 
     def test_guard_on_small_window(self):
         """0.3.3, window guard on (default): the recall result is no longer cut by the old double reserve (0.3.2 left
