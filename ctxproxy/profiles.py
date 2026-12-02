@@ -31,6 +31,7 @@ if TYPE_CHECKING:
 from .core import Config, Journal, Store, TokenCounter
 from .router import SlotOwners
 from .upstream import Upstream
+from .lifecycle import managed, managed_chat, managed_count
 
 PROFILE_ONLY = {"tokenizer", "window_override"}
 OWNERS_FILE = "profile-slot-models.json"
@@ -178,9 +179,8 @@ class ProfileAutoSaver:
         self.th = None
 
     def start(self):
-        self.th = threading.Thread(target=self._loop, daemon=True, name="model-profile-autosave")
-        self.th.start()
-        return self
+        thread = threading.Thread(target=self._loop, daemon=True, name="model-profile-autosave")
+        return self.dispatcher.lifecycle.start_worker(self, thread)
 
     def stop(self):
         self.stop_ev.set()
@@ -188,16 +188,27 @@ class ProfileAutoSaver:
     def _loop(self):
         while not self.stop_ev.wait(1.0):
             d = self.dispatcher
-            with d.lock:
+            while not self.stop_ev.is_set():
+                if d.lock.acquire(timeout=0.05):
+                    break
+            else:
+                return
+            try:
+                if self.stop_ev.is_set():
+                    return
                 current = d.contexts.get(d.active_model)
                 if current is None or current.autosaver is None or not current.cfg.autosave:
                     continue
                 if time.time() - ((current.up.state or {}).get("t_end", 0)) < current.cfg.autosave_poll_s:
                     continue
+                if self.stop_ev.is_set():
+                    return
                 try:
                     current.autosaver.tick()
                 except Exception as e:  # noqa: BLE001
                     d.journal.log("autosave_error", step="profile_tick", model=d.active_model, error=repr(e)[:300])
+            finally:
+                d.lock.release()
 
 
 class ProfileProxy:
@@ -214,6 +225,7 @@ class ProfileProxy:
         self.specs = specs
         self.default_profile = default_profile
         self.lock = threading.RLock()
+        self.lifecycle = legacy.lifecycle
         self.up = legacy.up
         self.store = legacy.store
         self.journal = legacy.journal
@@ -237,8 +249,10 @@ class ProfileProxy:
     def tc(self):
         return self.base_proxy.tc
 
+    @managed
     def saved_states(self) -> list:
         with self.lock:
+            self.lifecycle.check()
             proxies = [self.base_proxy, *self.contexts.values()]
         out, seen = [], set()
         for proxy in proxies:
@@ -248,13 +262,16 @@ class ProfileProxy:
                     out.append(state)
         return out
 
+    @managed
     def saved_state_view(self) -> dict:
         return {"suspended": [r for s in self.saved_states() for r in s.view()]}
 
+    @managed
     def saved_state_reset(self, model=None) -> dict:
         if model is not None and not isinstance(model, str):
             raise ValueError("model must be a string")
         with self.lock:
+            self.lifecycle.check()
             return {"cleared": [k for s in self.saved_states() for k in s.reset(model)]}
 
     def profile_summary(self) -> list[dict]:
@@ -337,10 +354,15 @@ class ProfileProxy:
             pass
         child = Proxy(cfg, up, Store(os.path.join(directory, "archive.sqlite")), self.journal, counter,
                       mode=self.mode)
+        child.lifecycle = self.lifecycle
         # Keep Proxy's regular Lock: autosave/archiving use locked(), which RLock
         # only gained in Python 3.14. Dispatcher serializes outside the child lock.
         child.engine = engine
         child.mgr.conversation_namespace = model
+        # Publish owned stores before any nested operation can observe stop.
+        # close evaluates this collection only after all admitted constructors finish.
+        self.contexts[model] = child
+        self.context_specs[model] = spec
         if engine.router_state is not None:
             # All concrete runtimes share one ownership map; independent maps would overwrite each other's file.
             engine.router_state.owners = self.owners
@@ -355,8 +377,6 @@ class ProfileProxy:
             if zstd is None:
                 raise ProfileError(400, "model %r enables kv_archive but Python >= 3.14 is required" % model)
             enable_kv_archive(child)
-        self.contexts[model] = child
-        self.context_specs[model] = spec
         self.journal.log("model_profile_runtime", model=model, profile=spec.name, store=directory,
                          tokenizer=counter.kind, template="pack" if counter.prompt_template else "builtin-qwen",
                          window=cfg.window)
@@ -411,6 +431,7 @@ class ProfileProxy:
             raise ProfileError(400, "model %r has an invalid active context window: %s"
                                % (model, "; ".join(e for e, _ in problems)), "invalid_profile_window")
 
+    @managed_chat
     def chat(self, req: dict, hint: str | None = None, emit=None):
         try:
             model, spec, used_default = self.resolve(req.get("model"))
@@ -420,6 +441,7 @@ class ProfileProxy:
         # internal call by Upstream._model. Unknown ids never reach this path.
         routed = {**req, "model": model}
         with self.lock:
+            self.lifecycle.check()
             try:
                 child = self.contexts.get(model)
                 if child is None:
@@ -438,11 +460,13 @@ class ProfileProxy:
                 self.journal.log("model_profile_refused", model=model, status=e.status, error=e.message[:300])
                 return _error(e)
 
+    @managed_count
     def count_tokens(self, req: dict):
         """Anthropic count_tokens: apply the same fail-closed model validation and tokenizer/template selection."""
         try:
             model, spec, _ = self.resolve(req.get("model"))
             with self.lock:
+                self.lifecycle.check()
                 child = self.contexts.get(model)
                 if child is None:
                     if getattr(self.engine, "kind", None) == "strata":
@@ -461,6 +485,7 @@ class ProfileProxy:
         # and mark methods; they never handle chat or saved-state operations.
         from pathlib import Path
         with self.lock:
+            self.lifecycle.check()
             root = Path(os.path.abspath(self.args.data)) / "models"
             for metadata in sorted(root.glob("*/model.json")):
                 try:
@@ -488,30 +513,27 @@ class ProfileProxy:
                 return next((c for c in children if c.store.get(rid)), None)
             return None
 
+    @managed
     def store_for(self, conv: str | None = None, rid: str | None = None):
         child = self._child_for(conv, rid)
         return child.store if child is not None else self.store
 
+    @managed
     def marks(self, conv: str):
         child = self._child_for(conv=conv)
         return child.marks(conv) if child is not None else self.base_proxy.marks(conv)
 
+    @managed
     def mark_action(self, data: dict):
         child = self._child_for(conv=data.get("conv"))
         return (child or self.base_proxy).mark_action(data)
 
     def workers(self):
-        out = [self.autosaver]
-        for child in self.contexts.values():
-            out.extend((child.autosaver, getattr(child, "archiver", None)))
-        return [w for w in out if w is not None]
+        """Registered running workers; immutable after lifecycle stop."""
+        return list(self.lifecycle.workers())
 
     def close(self):
-        for worker in self.workers():
-            worker.stop()
-        for worker in self.workers():
-            if worker.th is not None:
-                worker.th.join()
-        for child in list(self.contexts.values()) + list(self.archive_readers.values()):
-            child.store.db.close()
-        self.store.db.close()
+        """Same fast-stop/quiescence contract as Proxy.close, shared by every child."""
+        return self.lifecycle.close(lambda: [self.store] +
+                                    [c.store for c in self.contexts.values()] +
+                                    [c.store for c in self.archive_readers.values()])

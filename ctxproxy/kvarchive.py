@@ -39,6 +39,7 @@ from concurrent.futures import ThreadPoolExecutor
 
 from . import compat
 from .savedstate import state_available
+from .lifecycle import worker_tick
 
 try:
     from compression import zstd
@@ -669,9 +670,8 @@ class Archiver:
         self.failed: dict[str, float] = {}
 
     def start(self):
-        self.th = threading.Thread(target=self._loop, daemon=True, name="kv-archive")
-        self.th.start()
-        return self
+        thread = threading.Thread(target=self._loop, daemon=True, name="kv-archive")
+        return self.proxy.lifecycle.start_worker(self, thread)
 
     def stop(self):
         self.stop_ev.set()
@@ -753,6 +753,7 @@ class Archiver:
             out.append(f)
         return out
 
+    @worker_tick
     def tick(self, now: float | None = None):
         """Al massimo un file per giro. -> evento kv_archive o None."""
         if not state_available(self.proxy.up):
