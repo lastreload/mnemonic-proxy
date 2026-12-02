@@ -13,5 +13,5 @@ from ctxproxy import core
 
 
 def pre112_notes():
-    constants = json.loads((Path(__file__).parent / "data" / "notes_pre112.json").read_text())
+    constants = json.loads((Path(__file__).parent / "data" / "notes_pre112.json").read_text(encoding="utf-8"))
     return patch.multiple(core, **constants)
