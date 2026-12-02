@@ -338,6 +338,8 @@ class FakeProxy:
     def __init__(self, cfg, up, store, journal):
         self.cfg, self.up, self.store, self.journal = cfg, up, store, journal
         self.lock = threading.Lock()
+        from ctxproxy.lifecycle import Lifecycle
+        self.lifecycle = Lifecycle()
 
 
 class TestProxyIntegration(Base):

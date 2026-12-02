@@ -126,6 +126,7 @@ service Internet-ready: keep it local or separately protect the network/transpor
 
 ## Documentation
 
+- [Shutdown contract](docs/shutdown.md): first Ctrl+C, active requests and SQLite safety
 - [Install and platforms](docs/install.md): Linux, macOS, Windows, WSL, a one-click launcher
 - [Agents](docs/agents.md): full setup for each agent, tested versions
 - [Engines](docs/engines.md): Strata, llama-server, ds4-server, Ollama, LM Studio, Unsloth, Halogen (generic OpenAI), saved state

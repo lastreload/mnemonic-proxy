@@ -1,7 +1,8 @@
 """0.3.1: language of the texts the proxy writes into the prompt.   python3 -m unittest tests.test_lang
 
 - new conversation -> every text inserted by the proxy is English (no Italian word in the physical prompt);
-- conversation created by 0.3.0 (no stored language) -> physical prompt identical byte for byte to 0.3.0;
+- conversation created by 0.3.0 -> Italian; historical notes control keeps the original 0.3.0 golden,
+  while the candidate includes the intentional issue #112 provenance text;
 - mixed recognition: Italian markers inside an English conversation and the reverse (receipts, placeholders, guard);
 - recall, MCP server and fake_engine work in both languages.
 Author: Maurizio Verde — LastReload
@@ -23,6 +24,7 @@ from ctxproxy.lang import LANG_KEY, norm  # noqa: E402
 from ctxproxy.paging import (GUARD_MSG, GUARD_MSG_EN, guard_msg, is_guarded, is_tools_result, receipt_contaminated,  # noqa: E402
                              typed_receipt)
 from tests.lang_scenario import prompt_text, run_session  # noqa: E402
+from tests.historical_notes import pre112_notes  # noqa: E402
 
 # words of the Italian texts of 0.3.0 (BRIEF: "omesso", "conversazione", "gestore del contesto", "nascost", "segmento")
 IT_WORDS = ("omess", "conversazione", "gestore del contesto", "nascost", "segmento", "Ricevuta", "Inizio:",
@@ -33,6 +35,7 @@ IT_WORDS = ("omess", "conversazione", "gestore del contesto", "nascost", "segmen
 # sha256 of the 26 engine requests of tests/lang_scenario.py produced by ctxproxy 0.3.0 (a139f3b): see
 # RESULT.md for how it was computed (same scenario run with PYTHONPATH pointing to a 0.3.0 checkout)
 GOLDEN_030 = os.path.join(os.path.dirname(os.path.abspath(__file__)), "data", "lang_golden_030.sha256")
+GOLDEN_112 = os.path.join(os.path.dirname(os.path.abspath(__file__)), "data", "lang_golden_issue112.sha256")
 
 
 def digest(reqs: list) -> list[str]:
@@ -60,6 +63,14 @@ class TestScenario(unittest.TestCase):
         cls.legacy_off = run_session(os.path.join(d, "legacy_off"), {"window_guard": False}, legacy_until=1)
         cls.it_off = run_session(os.path.join(d, "it_off"), {"prompt_language": "it", "window_guard": False,
                                                             "rich_receipts": False})
+        # Preserve the old byte-level oracle with only the old notes constants.
+        with pre112_notes():
+            for name in ("historical_legacy", "historical_it"):
+                os.makedirs(os.path.join(d, name))
+            cls.historical_legacy = run_session(os.path.join(d, "historical_legacy"),
+                                                {"window_guard": False}, legacy_until=1)
+            cls.historical_it = run_session(os.path.join(d, "historical_it"),
+                {"prompt_language": "it", "window_guard": False, "rich_receipts": False})
 
     @classmethod
     def tearDownClass(cls):
@@ -81,19 +92,28 @@ class TestScenario(unittest.TestCase):
     def test_old_conversation_byte_identical_to_030(self):
         with open(GOLDEN_030) as f:
             golden = f.read().split()
-        self.assertEqual(digest(self.legacy_off), golden)
+        self.assertEqual(digest(self.historical_legacy), golden)
 
     def test_prompt_language_it_is_030(self):
         with open(GOLDEN_030) as f:
             golden = f.read().split()
+        self.assertEqual(digest(self.historical_it), golden)
+
+    def test_issue112_candidate_keeps_non_notes_prefixes(self):
+        with open(GOLDEN_112) as f:
+            golden = f.read().split()
+        with open(GOLDEN_030) as f:
+            historical = f.read().split()
+        self.assertEqual(digest(self.legacy_off), golden)
         self.assertEqual(digest(self.it_off), golden)
+        self.assertEqual(golden[:18], historical[:18])
+        self.assertNotEqual(golden[18:], historical[18:])
 
     def test_guard_changes_only_notes(self):
-        """Window guard on: the only difference from 0.3.0 is the over-window notes request, now a prefix of A."""
-        with open(GOLDEN_030) as f:
-            golden = f.read().split()
+        """Same candidate instructions: guard changes only the over-window notes source, a prefix of A."""
         for on, off in ((self.legacy, self.legacy_off), (self.it, self.it_off)):
             dg = digest(on)
+            golden = digest(off)
             self.assertEqual(len(dg), len(golden))
             diff = [i for i, (a, b) in enumerate(zip(dg, golden)) if a != b]
             self.assertEqual(len(diff), 1, diff)

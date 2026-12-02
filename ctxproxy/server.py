@@ -29,6 +29,7 @@ from . import answerfix, compat
 from .core import (LEGACY_RECALL_NAME, RECALL_NAME, Config, Journal, Manager, Store, TokenCounter, content_text,
                    is_human_user)
 from .nativetools import GRAMMAR_KEY
+from .lifecycle import Lifecycle, STOP_BODY, StoppingError, managed, managed_chat
 from .paging import guard_msg, is_guarded, receipt_contaminated
 from .render import count_images, redact_images, redact_text, template_kwargs
 from .savedstate import select_model
@@ -82,6 +83,7 @@ class Proxy:
         self.mode = mode
         self.mgr = Manager(cfg, store, counter, journal)
         self.lock = threading.Lock()
+        self.lifecycle = Lifecycle()
         self.autosaver = None
         self.engine = None          # engines.Engine | None (impostato da main; None = Strata)
         self._split_skip_said = False   # issue #90: avviso «il cliente manda già il suo catalogo», una volta
@@ -95,19 +97,24 @@ class Proxy:
             base.window_guard = self.wguard
             base.saved_state.bind(journal)
 
+    @managed
     def saved_states(self) -> list:
         base = getattr(self, "base_upstream", None)
         return [base.saved_state] if base is not None else []
 
+    @managed
     def saved_state_view(self) -> dict:
         return {"suspended": [r for s in self.saved_states() for r in s.view()]}
 
+    @managed
     def saved_state_reset(self, model=None) -> dict:
         if model is not None and not isinstance(model, str):
             raise ValueError("model must be a string")
         with self.lock:                      # not while a request uses the slot
+            self.lifecycle.check()
             return {"cleared": [k for s in self.saved_states() for k in s.reset(model)]}
 
+    @managed
     def enable_autosave(self, start: bool = True):
         """Avvolge l'upstream nel Tracker (ripristino automatico) e avvia il thread di autosalvataggio."""
         from .autosave import AutoSaver, Tracker
@@ -118,7 +125,15 @@ class Proxy:
             self.autosaver.start()
         return self.autosaver
 
+    def close(self):
+        """Stop admission; close only after quiescence. False leaves stores open.
+
+        Embedders may retry after callers finish; only serve() owns fast process exit.
+        """
+        return self.lifecycle.close(lambda: [self.store])
+
     # ------------------------------------------------------------------
+    @managed_chat
     def chat(self, req: dict, hint: str | None = None, emit=None) -> tuple[int, dict, dict]:
         """-> (status, corpo risposta non-stream, header extra). Con `emit` (callable(chunk_dict|None)) la risposta
         viene anche trasmessa in streaming chunk per chunk; None = keep-alive."""
@@ -126,6 +141,7 @@ class Proxy:
         if router is not None:
             # 0.3.7 router mode: model, n_ctx and window are settled before anything is built or sent
             with self.lock:
+                self.lifecycle.check()
                 select_model(self.up, req.get("model"))
                 err = self._router_select(router, req, emit)
                 if err is not None:
@@ -135,15 +151,18 @@ class Proxy:
         if gw is not None and self.mode != "off":
             # 0.3.8 Ollama / LM Studio: the real context of the model is read before the prompt is built
             with self.lock:
+                self.lifecycle.check()
                 select_model(self.up, req.get("model"))
                 err = self._router_select(gw, req, emit, event="engine_refused")
                 if err is not None:
                     return err
                 return self._chat_managed(req, hint, emit)
         if self.mode == "off":
+            self.lifecycle.check()
             select_model(self.up, req.get("model"))
             return self._chat_off(req, emit)
         with self.lock:
+            self.lifecycle.check()
             select_model(self.up, req.get("model"))
             return self._chat_managed(req, hint, emit)
 
@@ -1199,6 +1218,7 @@ class Proxy:
 
     # ---------- giornale recall: uso dei pezzi ----------
     # ---------- pin / usa e getta dalla dashboard ----------
+    @managed
     def marks(self, conv: str) -> dict:
         pins = [{"id": i, "index": x, "text": t, "created": c, "active": bool(a)}
                 for i, x, t, c, a in self.store.pins(conv, active_only=False)]
@@ -1209,6 +1229,7 @@ class Proxy:
                 "users": [{"index": i, "text": (c or "")[:240]} for i, c in sorted(users.items())][-200:],
                 "pins_max_tokens": self.cfg.pins_max_tokens, "over_limit": used > self.cfg.pins_max_tokens}
 
+    @managed
     def mark_action(self, d: dict):
         """{"conv", "action": pin|unpin|update_pin|drop|undrop, "index"?, "id"?, "text"?}.
         pin su un messaggio qualsiasi: testo dato oppure il testo archiviato del messaggio.
@@ -1398,6 +1419,17 @@ def authorized(headers, key: str) -> bool:
 
 
 def make_handler(proxy: Proxy, client_key: str = ""):
+    def admitted(fn):
+        def call(handler):
+            try:
+                with proxy.lifecycle.operation():
+                    return fn(handler)
+            except StoppingError:
+                # Do not keep a connection aligned after refusing an unread body.
+                handler.close_connection = True
+                return handler._send(503, STOP_BODY, headers={"Connection": "close"})
+        return call
+
     class H(BaseHTTPRequestHandler):
         protocol_version = "HTTP/1.1"
 
@@ -1430,6 +1462,7 @@ def make_handler(proxy: Proxy, client_key: str = ""):
             st, hdr, data = proxy.up.raw(method, self.path, body)
             self._send(st, None, raw=data, ctype=hdr.get("Content-Type", "application/json"))
 
+        @admitted
         def do_GET(self):
             if self._refused():
                 return
@@ -1483,6 +1516,7 @@ def make_handler(proxy: Proxy, client_key: str = ""):
                 "status": status, "service": "mnemonic-proxy", "version": __version__,
                 "engine": eng.kind if eng else "strata", "upstream": up})
 
+        @admitted
         def do_POST(self):
             n = int(self.headers.get("Content-Length") or 0)
             body = self.rfile.read(n) if n else b""   # drained before the 401, so keep-alive stays aligned
@@ -1945,17 +1979,13 @@ def serve(a, raw_cfg, cfg, origin=None):
     except KeyboardInterrupt:
         pass
     finally:
-        if hasattr(proxy, "close"):
-            proxy.close()
-        else:
-            for worker in (proxy.autosaver, getattr(proxy, "archiver", None)):
-                if worker is not None:
-                    worker.stop()
-                    if worker.th is not None:
-                        worker.th.join()
+        quiescent = proxy.close()
         srv.server_close()
-        if not hasattr(proxy, "close"):
-            proxy.store.db.close()
+        if not quiescent:
+            # Fast-stop contract: SQLite and the data lock must outlive every
+            # daemon still using them. Avoid interpreter teardown and release
+            # everything together at process death, not while workers can run.
+            os._exit(0)
 
 
 if __name__ == "__main__":

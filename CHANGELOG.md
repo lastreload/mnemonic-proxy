@@ -2,6 +2,20 @@
 
 ## Unreleased
 
+- **Handoff-note provenance and coordinated fast shutdown (#112).** Both note-generation languages now
+  distinguish prior summaries, new observations and unverified assistant claims; injected notes are labeled
+  as generated summaries, not new user instructions or verified records. Authentic user constraints remain
+  binding. This is a prompt-level mitigation, not factual validation or a real-model quality guarantee.
+- First Ctrl+C stops admission and worker registration, with one shared 0.5-second quiescence budget.
+  SQLite stores close only after all admitted operations and registered workers finish. Otherwise the HTTP
+  process exits without Python teardown, leaving committed SQLite data recoverable and responses potentially
+  truncated. In-process `close()` returns `False` and leaves stores open when busy. Profile autosave observes
+  stop while waiting for the dispatcher lock; the disconnected-prepare serialization fix (#109) is preserved.
+  See [shutdown contract](docs/shutdown.md).
+- `strata_state_lost` now records expected/observed request counters, model and a process-local Tracker ID.
+  Counter tolerance and restore policy are unchanged. Restricting the note source to the archived prefix
+  (proposal B) is **not included**; the retained tail can still overlap the summary.
+
 - **Proxy and dashboard in one Docker image (#106, contributed by @LawiK974).**
   Persist the archive in `/data`, configure optional independent engine/client key files,
   and keep the dashboard on loopback. The launcher forwards TERM/INT, stops and reaps both

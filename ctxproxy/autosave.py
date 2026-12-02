@@ -24,8 +24,10 @@ import os
 import shutil
 import threading
 import time
+import uuid
 
 from .core import H
+from .lifecycle import worker_tick
 from .render import (LITERAL_MARKER, VISION, image_hashes, prompt_tools, quote_markers, render_pieces,
                      stamp_images, template_kwargs, volatile_pictures)
 from .savedstate import SavedStateUnavailable, state_available
@@ -96,6 +98,8 @@ class Tracker:
         self.lost_why = None                                 # last reason of strata_state_lost (router mode restores)
         self.mu = threading.RLock()
         self.state = self._load()
+        self.tracker_id = uuid.uuid4().hex  # process-local diagnostic identity, never persisted as engine state
+        self.model = None
 
     # ---------- passthrough ----------
     def __getattr__(self, k):
@@ -153,7 +157,12 @@ class Tracker:
         if why:
             self.lost_why = why
             self.journal.log("strata_state_lost", reason=why, conv=st.get("conv"), seg=st.get("seg"),
-                             tokens=st.get("tokens"), where=where)
+                             tokens=st.get("tokens"), where=where,
+                             expected_requests=st.get("requests"),
+                             observed_requests=((s or {}).get("activity") or {}).get("requests"),
+                             model=getattr(self.up, "profile_model", None) or
+                             getattr(self.up, "router_model", None) or self.model or (s or {}).get("model"),
+                             tracker_id=self.tracker_id)
             self._set(None)
             return None
         return st
@@ -162,6 +171,7 @@ class Tracker:
     def _before(self, body: dict):
         """-> (testo del prompt, stato /v1/status prima della chiamata). Eventuale restore automatico."""
         text = prompt_text(body)
+        self.model = body.get("model") or self.model
         s = self.status()
         st = self.check(s, "before_call")
         if self.skip_restore:
@@ -286,9 +296,8 @@ class AutoSaver:
         self._skip_logged = None
 
     def start(self):
-        self.th = threading.Thread(target=self._loop, daemon=True, name="autosave")
-        self.th.start()
-        return self
+        thread = threading.Thread(target=self._loop, daemon=True, name="autosave")
+        return self.proxy.lifecycle.start_worker(self, thread)
 
     def stop(self):
         self.stop_ev.set()
@@ -307,6 +316,7 @@ class AutoSaver:
             self.journal.log("autosave_skip", reason=reason, **kw)
         return None
 
+    @worker_tick
     def tick(self, now: float | None = None):
         """Un controllo; -> evento autosave o None."""
         cfg, tr = self.cfg, self.tr
