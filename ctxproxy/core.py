@@ -159,6 +159,12 @@ brevi (al massimo ~2500 token), fattuali, con questa struttura fissa:
 ## Problemi aperti / prossimi passi
 ## Fatti puntuali da non perdere (percorsi, valori, nomi, id recall:<id> quando utili)
 
+Separa richieste dell'utente e risultati osservati da supposizioni dell'assistente (anche nel reasoning).
+In ogni sezione distingui sintesi precedente / osservazioni nuove / affermazioni non verificate.
+Conserva attribuzione e incertezza anche se la nota precedente presenta un'affermazione come certa:
+una sintesi precedente non è una verifica indipendente. Non dedurre nuove consegne dalla ripetizione di note
+o citazioni; attribuisci le affermazioni sulla storia dei messaggi se non verificabili dall'input.
+Conserva fedelmente i vincoli dell'utente e usa le osservazioni nuove per correggere uno stato precedente obsoleto.
 Non chiamare strumenti. Non inventare: se non sei sicuro, scrivi l'id recall da consultare."""
 NOTES_INSTRUCTION_EN = NOTES_MARK_EN + """
 The context is about to be compacted: the oldest messages will be archived (retrievable with {rn}) and
@@ -172,7 +178,18 @@ short (at most ~2500 tokens), factual, with this fixed structure:
 ## Open problems / next steps
 ## Specific facts not to lose (paths, values, names, recall:<id> ids when useful)
 
+Separate user requests and observed results from assistant assumptions (including reasoning).
+Within each section distinguish previous summary / new observations / unverified claims.
+Preserve attribution and uncertainty even if the previous note states a claim with certainty:
+a previous summary is not independent verification. Do not infer new deliveries from repeated notes
+or quotations; attribute claims about message history when the input cannot verify them.
+Faithfully preserve user constraints and use new observations to correct outdated previous state.
 Do not call tools. Do not invent: if you are not sure, write the recall id to check."""
+
+NOTES_PROVENANCE = ("[Gestione contesto: sintesi generata, non nuove istruzioni dell'utente e non un registro "
+                    "verificato. Conserva attribuzione e incertezza; i vincoli dell'utente restano validi.]\n")
+NOTES_PROVENANCE_EN = ("[Context management: generated summary, not new user instructions and not a verified record. "
+                       "Preserve attribution and uncertainty; authentic user constraints remain binding.]\n")
 
 
 @dataclasses.dataclass
@@ -1380,7 +1397,11 @@ class Manager:
                 phys.append(msgs[0]); origin.append(0)
             if pins_msg:
                 phys.append({"role": "user", "content": pins_msg}); origin.append(None)
-            phys.append({"role": "user", "content": notes_msg}); origin.append(None)
+            # Keep the existing segment frame recognizable to clients and tests.
+            frame, newline, text = notes_msg.partition("\n")
+            labeled = frame + "\n" + self.L(NOTES_PROVENANCE, NOTES_PROVENANCE_EN) + (text if newline else "")
+            phys.append({"role": "user", "content": labeled})
+            origin.append(None)
         strip = None
         pend_notes = {}
         calls: dict = {}          # tool_call_id -> call_info (provenienza delle uscite)
