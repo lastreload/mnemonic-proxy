@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.3.36 — 2026-12-02
 
 - **Handoff-note provenance and coordinated fast shutdown (#112).** Both note-generation languages now
   distinguish prior summaries, new observations and unverified assistant claims; injected notes are labeled
