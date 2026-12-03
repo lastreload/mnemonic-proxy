@@ -33,7 +33,7 @@ from .router import SlotOwners
 from .upstream import Upstream
 from .lifecycle import managed, managed_chat, managed_count
 
-PROFILE_ONLY = {"tokenizer", "window_override"}
+PROFILE_ONLY = {"tokenizer", "window_override", "engine_aliases"}
 OWNERS_FILE = "profile-slot-models.json"
 
 
@@ -148,6 +148,13 @@ def load_profiles(raw_cfg: dict, cfg: Config, default_tokenizer: str | None = No
             raise ValueError("profile %r cannot nest profiles/default_profile" % name)
         if "window_override" in values and not isinstance(values["window_override"], bool):
             raise ValueError("profile %r window_override must be true or false" % name)
+        aliases = values.get("engine_aliases", [])
+        if not isinstance(aliases, list) or any(not isinstance(a, str) or not a or a != a.strip() or _pattern(a)
+                                                for a in aliases):
+            raise ValueError("profile %r engine_aliases must be a list of non-empty literal model names "
+                             "without surrounding whitespace" % name)
+        if aliases and _pattern(name):
+            raise ValueError("profile %r engine_aliases requires an exact profile, not a pattern" % name)
         tokenizer = values.get("tokenizer", default_tokenizer)
         if tokenizer is not None and not isinstance(tokenizer, str):
             raise ValueError("profile %r tokenizer must be a path string" % name)
@@ -162,6 +169,16 @@ def load_profiles(raw_cfg: dict, cfg: Config, default_tokenizer: str | None = No
                              "path/format; refusing to start with an estimated window guard. %s"
                              % (name, tokenizer, counter.kind))
         specs.append(ProfileSpec(name, values, dict(raw_cfg), tokenizer, counter))
+    alias_owners = {}
+    for spec in specs:
+        for alias in spec.values.get("engine_aliases", []):
+            owner = alias_owners.setdefault(alias, spec.name)
+            if owner != spec.name:
+                raise ValueError("engine_aliases name %r is shared by profiles %r and %r" % (alias, owner, spec.name))
+            for other in specs:
+                if other is not spec and other.matches(alias):
+                    raise ValueError("profile %r engine_aliases name %r also matches profile %r"
+                                     % (spec.name, alias, other.name))
     default = raw_cfg.get("default_profile") or ""
     if default:
         matches = [s for s in specs if s.name == default and not s.pattern]
@@ -299,14 +316,17 @@ class ProfileProxy:
     def _activate_strata(self, model: str):
         """PolyStrata has one active model. A one-token raw probe selects it before its n_ctx is read.
 
-        No managed prompt or saved state is touched by this probe. Subsequent requests for the same model do not
-        probe. Engines with per-model routing/context selection use their existing selectors instead.
+        A raw one-token probe selects the model before its n_ctx is read and can replace the engine's live prompt.
+        Reuse requires the same requested model, positive loaded evidence and a matching/absent status name or
+        an explicitly declared engine_aliases identity. Never learn aliases from a later, uncorrelated status GET.
+        Engines with per-model routing/context selection use their existing selectors instead.
         """
         if self.active_model == model:
             from .engines import _get_json
             status = _get_json(self.up, "/v1/status") or {}
             actual = status.get("model") or status.get("active_model")
-            if status.get("loaded", True) and (actual is None or actual == model):
+            aliases = self.resolve(model)[1].values.get("engine_aliases", [])
+            if status.get("loaded") is True and (actual is None or actual == model or actual in aliases):
                 return
         body = {"model": model, "max_tokens": 1, "temperature": 0, "stream": False,
                 "messages": [{"role": "user", "content": "hi"}]}
