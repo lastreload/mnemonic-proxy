@@ -1,5 +1,15 @@
 # Changelog
 
+## Unreleased
+
+- **Explicit profile engine aliases (#112).** `engine_aliases` declares the literal names Strata/PolyStrata
+  may report for the same requested model. With positive `loaded: true` evidence, stable chat and
+  `count_tokens` requests no longer send redundant one-token activation probes that can cause
+  `foreign_request` and unnecessary restores. No aliases are learned from runtime status or model catalogs.
+  Ambiguous aliases and non-empty aliases on pattern profiles fail startup. Request model IDs, archive
+  directories and Tracker counter tolerance stay unchanged. Missing/non-boolean `loaded` now requires
+  activation, including the existing matching-name path. See the [PolyStrata example](docs/configuration.md#declared-engine-aliases-stratapolystrata).
+
 ## 0.3.36 — 2026-12-02
 
 - **Handoff-note provenance and coordinated fast shutdown (#112).** Both note-generation languages now
