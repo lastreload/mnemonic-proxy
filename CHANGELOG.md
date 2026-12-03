@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.3.37 — 2026-12-03
 
 - **Explicit profile engine aliases (#112).** `engine_aliases` declares the literal names Strata/PolyStrata
   may report for the same requested model. With positive `loaded: true` evidence, stable chat and
