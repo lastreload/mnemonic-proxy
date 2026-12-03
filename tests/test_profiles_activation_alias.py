@@ -70,7 +70,7 @@ class TestActivationEvidence(unittest.TestCase):
                 self.assertEqual(proxy.up.raw.call_count, 1)
 
     def test_legacy_same_or_absent_name_keeps_original_loaded_tolerance(self):
-        # Strata before 0.1.38 omits `loaded` from /v1/status: a missing field must not force a probe per request.
+        # older Strata releases omit `loaded` from /v1/status: a missing field must not force a probe per request.
         expected = [('missing', 0), (False, 1), (None, 1), (0, 1), (1, 0), ('true', 0)]
         for name in (MODEL, None):
             for loaded, calls in expected:

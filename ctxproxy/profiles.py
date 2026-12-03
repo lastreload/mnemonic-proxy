@@ -317,8 +317,9 @@ class ProfileProxy:
         """PolyStrata has one active model. A one-token raw probe selects it before its n_ctx is read.
 
         A raw one-token probe selects the model before its n_ctx is read and can replace the engine's live prompt.
-        Reuse requires the same requested model, positive loaded evidence and a matching/absent status name or
-        an explicitly declared engine_aliases identity. Never learn aliases from a later, uncorrelated status GET.
+        Reuse requires the same requested model and either a matching/absent status name without a falsy `loaded`
+        (legacy rule, kept for older Strata that omits the field) or an explicitly declared engine_aliases identity
+        with boolean `loaded: true`. Never learn aliases from a later, uncorrelated status GET.
         Engines with per-model routing/context selection use their existing selectors instead.
         """
         if self.active_model == model:
@@ -326,8 +327,8 @@ class ProfileProxy:
             status = _get_json(self.up, "/v1/status") or {}
             actual = status.get("model") or status.get("active_model")
             aliases = self.resolve(model)[1].values.get("engine_aliases", [])
-            # Legacy reuse (same/absent name) keeps its original tolerance of a missing `loaded` field: Strata
-            # before 0.1.38 does not report it. Only the new declared-alias path requires positive evidence.
+            # Legacy reuse (same/absent name) keeps its original tolerance of a missing `loaded` field: older Strata
+            # releases do not report it. Only the new declared-alias path requires positive evidence.
             if status.get("loaded", True) and (actual is None or actual == model):
                 return
             if status.get("loaded") is True and actual in aliases:
