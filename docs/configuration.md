@@ -91,6 +91,47 @@ Limitations:
 - Strata selection may issue a one-token probe before reading the selected model's context. Pattern
   matches are validated when a concrete model is requested.
 
+### Declared engine aliases (Strata/PolyStrata)
+
+When the backend reports a different name for the **same model**, declare it in that exact profile's
+`engine_aliases` list. For example, the request and profile may use `Qwen-3.8-Flash-Next` while
+PolyStrata's `GET /v1/status` reports `"model": "qwen3.8-flash-next-gsq-rco-iq3_s"`:
+
+<!-- readme-test: illustrative; config: partial -->
+```json
+{
+  "profiles": {
+    "Qwen-3.8-Flash-Next": {
+      "engine_aliases": ["qwen3.8-flash-next-gsq-rco-iq3_s"]
+    }
+  }
+}
+```
+
+Keep sending `"model": "Qwen-3.8-Flash-Next"`; do not rename the profile to add this setting. The request
+model ID, archive digest/directory, conversation namespace and saved-file ownership do not change.
+These are metadata identities, **not additional client routing IDs**. Include only names you have verified
+belong to that same backend model; do not list a different model just to suppress activation.
+
+The proxy still activates on first use and after switching profiles. While its requested model is unchanged,
+it skips the activation probe when `status.model` (falling back to `active_model`) matches the requested name
+or is missing, as before, or when it matches a declared alias **and** the status reports a boolean
+`loaded: true`. A different, undeclared name or an unloaded model requires activation. The matching-name path
+keeps its original rule: it reuses the model unless `loaded` is present and falsy, so it still works with older
+Strata releases that do not report `loaded`.
+Stable `count_tokens` uses the same rule and does not replace the live prompt with an unnecessary probe;
+first use or switching models can still activate. Tracker still detects restarts and genuine foreign requests
+with its existing counter tolerance. Aliases are never learned from a post-activation GET or `/v1/models`.
+Separate backend HTTP operations are not atomic against external clients; this is not an engine lock.
+
+The list defaults to empty. Names are literal and case-sensitive, without wildcards or surrounding whitespace.
+A non-empty list requires an exact profile, not a pattern. Startup rejects aliases shared between profiles,
+equal to another exact profile's name, or matching another profile's pattern (conservatively even if exact
+routing would otherwise win). Duplicates within one profile are harmless. Remove the setting before using
+an older proxy version, which rejects unknown profile fields. Without profiles, this setting has no effect.
+
+### Profile qualification
+
 Qualification: one text-only backend build (`6c5afc86`), Qwen3-0.6B-Q8_0 at 32768 tokens and
 Granite4.2-3B-Q4_K_M at 49152 tokens. Four generations covered A → B → A and a proxy-only restart:
 final guard, Manager, tokenizer and backend usage agreed at 1444 / 1671 / 1472 / 1501 tokens with
