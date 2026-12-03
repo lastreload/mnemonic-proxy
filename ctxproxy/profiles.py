@@ -326,7 +326,11 @@ class ProfileProxy:
             status = _get_json(self.up, "/v1/status") or {}
             actual = status.get("model") or status.get("active_model")
             aliases = self.resolve(model)[1].values.get("engine_aliases", [])
-            if status.get("loaded") is True and (actual is None or actual == model or actual in aliases):
+            # Legacy reuse (same/absent name) keeps its original tolerance of a missing `loaded` field: Strata
+            # before 0.1.38 does not report it. Only the new declared-alias path requires positive evidence.
+            if status.get("loaded", True) and (actual is None or actual == model):
+                return
+            if status.get("loaded") is True and actual in aliases:
                 return
         body = {"model": model, "max_tokens": 1, "temperature": 0, "stream": False,
                 "messages": [{"role": "user", "content": "hi"}]}

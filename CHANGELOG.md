@@ -7,8 +7,9 @@
   `count_tokens` requests no longer send redundant one-token activation probes that can cause
   `foreign_request` and unnecessary restores. No aliases are learned from runtime status or model catalogs.
   Ambiguous aliases and non-empty aliases on pattern profiles fail startup. Request model IDs, archive
-  directories and Tracker counter tolerance stay unchanged. Missing/non-boolean `loaded` now requires
-  activation, including the existing matching-name path. See the [PolyStrata example](docs/configuration.md#declared-engine-aliases-stratapolystrata).
+  directories and Tracker counter tolerance stay unchanged. Reuse through a declared alias requires a
+  boolean `loaded: true`; the existing matching-name path keeps its original tolerance of a missing
+  `loaded` field (older Strata does not report it). See the [PolyStrata example](docs/configuration.md#declared-engine-aliases-stratapolystrata).
 
 ## 0.3.36 — 2026-12-02
 

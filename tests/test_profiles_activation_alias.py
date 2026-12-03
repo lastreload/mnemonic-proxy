@@ -57,17 +57,31 @@ class TestActivationEvidence(unittest.TestCase):
         proxy.up = SimpleNamespace(raw=Mock(return_value=(200, {}, b'{}')))
         return proxy
 
-    def test_only_boolean_loaded_true_allows_reuse(self):
-        for name in (MODEL, ALIAS, None):
-            for loaded in ('missing', False, None, 0, 1, 'true', [], {}):
+    def test_only_boolean_loaded_true_allows_alias_reuse(self):
+        # Declared alias: only a boolean `loaded: true` allows reuse.
+        for loaded in ('missing', False, None, 0, 1, 'true', [], {}):
+            with self.subTest(loaded=loaded):
+                proxy = self.proxy()
+                status = {'model': ALIAS}
+                if loaded != 'missing':
+                    status['loaded'] = loaded
+                with patch('ctxproxy.engines._get_json', return_value=status):
+                    proxy._activate_strata(MODEL)
+                self.assertEqual(proxy.up.raw.call_count, 1)
+
+    def test_legacy_same_or_absent_name_keeps_original_loaded_tolerance(self):
+        # Strata before 0.1.38 omits `loaded` from /v1/status: a missing field must not force a probe per request.
+        expected = [('missing', 0), (False, 1), (None, 1), (0, 1), (1, 0), ('true', 0)]
+        for name in (MODEL, None):
+            for loaded, calls in expected:
                 with self.subTest(name=name, loaded=loaded):
                     proxy = self.proxy()
-                    status = {'model': name}
+                    status = {} if name is None else {'model': name}
                     if loaded != 'missing':
                         status['loaded'] = loaded
                     with patch('ctxproxy.engines._get_json', return_value=status):
                         proxy._activate_strata(MODEL)
-                    self.assertEqual(proxy.up.raw.call_count, 1)
+                    self.assertEqual(proxy.up.raw.call_count, calls)
 
     def test_post_then_external_switch_never_learns_an_alias(self):
         # Original review counterexample: POST(B) succeeds, then external A wins

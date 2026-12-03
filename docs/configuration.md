@@ -114,9 +114,10 @@ These are metadata identities, **not additional client routing IDs**. Include on
 belong to that same backend model; do not list a different model just to suppress activation.
 
 The proxy still activates on first use and after switching profiles. While its requested model is unchanged,
-it skips the activation probe only with boolean `loaded: true` and a matching requested name or declared
-alias in `status.model` (falling back to `active_model`). The legacy missing-name fallback is retained with
-`loaded: true`. A different reported name, unloaded model, missing or non-boolean `loaded` requires activation.
+it skips the activation probe when `status.model` (falling back to `active_model`) matches the requested name
+or is missing, as before, or when it matches a declared alias **and** the status reports a boolean
+`loaded: true`. A different, undeclared name or an unloaded model requires activation. The matching-name path
+keeps its original tolerance of a missing `loaded` field, which Strata before 0.1.38 does not report.
 Stable `count_tokens` uses the same rule and does not replace the live prompt with an unnecessary probe;
 first use or switching models can still activate. Tracker still detects restarts and genuine foreign requests
 with its existing counter tolerance. Aliases are never learned from a post-activation GET or `/v1/models`.
