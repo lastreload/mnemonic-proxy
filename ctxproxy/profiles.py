@@ -143,7 +143,8 @@ def load_profiles(raw_cfg: dict, cfg: Config, default_tokenizer: str | None = No
             raise ValueError("profile %r must be a JSON object" % name)
         unknown = sorted(set(values) - allowed)
         if unknown:
-            raise ValueError("profile %r has unknown fields: %s" % (name, ", ".join(unknown)))
+            from .configkeys import describe
+            raise ValueError("profile %r has unknown fields: %s" % (name, describe(unknown)))
         if "profiles" in values or "default_profile" in values:
             raise ValueError("profile %r cannot nest profiles/default_profile" % name)
         if "window_override" in values and not isinstance(values["window_override"], bool):

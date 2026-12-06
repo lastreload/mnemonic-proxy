@@ -552,6 +552,13 @@ The table above covers what most setups need. These are the remaining fields of
 `ctxproxy.core.Config`, with their real defaults; they exist for tuning and for reproducing our
 measurements, and changing them is rarely necessary.
 
+A top-level key that matches no field in either table (a typo, or an option from another version) is
+ignored: the proxy prints one warning line at startup naming it (with the closest real field when there is one), and
+`mnemonic-proxy check` reports it too. A key that does not look like one of our field names (lowercase
+`snake_case`, short parts) is shown only as its length and a short hash, so a token pasted in the wrong place does
+not end up in a log. Inside a
+profile, an unknown field fails startup instead.
+
 <details>
 <summary>The remaining configuration fields</summary>
 
