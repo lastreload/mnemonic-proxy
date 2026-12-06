@@ -55,6 +55,21 @@ Limits: one model, one engine, one seed, 100 questions; the clarified run exists
 end the proxy took a median 136 s / 286 s per question (64k / 128k) vs 70 s / 102 s for the full window, mostly
 replaying the whole history through the proxy before the question.
 Per-question results, logs, scripts and analysis: [mverde73/mnemonic-proxy-agentlongbench](https://huggingface.co/datasets/mverde73/mnemonic-proxy-agentlongbench).
+Note on the published proxy config (`scripts/proxy-cfg-D.json`): it contains `"journal_recall_text": true`, a
+field that has never existed in the proxy. It was ignored silently, the same in every proxy run, so it changes
+no result; read the config without it.
+
+**These proxy runs used the recommended recall options, not the defaults.** The published config turns on
+`recall_struct`, `recall_flex` and `recall_multi`, which are off by default (they change the prompt, see
+[Configuration](configuration.md#automatic-configuration)). They matter
+here. Measured on 7 Dec 2026 with 0.3.37, same machine, engine, model, questions, sampling and window: with the
+three options off the proxy scored 47/50 at 64k but **28/50 at 128k**. On 42 128k questions chosen before the run
+(the 21 lost with the options off, plus 21 controls), turning them back on gave 33/42 against 21/42
+(16 questions better, 4 worse, exact McNemar p = 0.012): 16 of the 21 lost questions came back, the same 16/21 as
+the published 0.3.19 run. With the options off, recall falls back to the older keyword-only search; the lost
+questions are the ones that must find one specific tool output (Count Frequency and Find Duplicates on tool
+outputs). The 4 controls lost with the options on all went the same way (p = 0.125, too few to decide). Single
+runs at temperature 0.6: the same question with the same seed can change answer between runs.
 
 ## Recall, benchmarked
 

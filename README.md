@@ -41,7 +41,9 @@ Measured on our hardware, single runs ([details](docs/benchmarks.md)):
   prompt at any time.
 - **Better answers than a summary.** On 100 AgentLongBench questions about old tool outputs, the same model answered
   86 right with the proxy in a 32K window, 47 with a model-written summary and 69 with the full history in a larger
-  window. A repeat run gave 85, 57 and 75.
+  window. A repeat run gave 85, 57 and 75. The proxy runs used the recommended recall options
+  (`recall_struct`, `recall_flex`, `recall_multi`), which are off by default; without them the 128K half drops
+  sharply ([details](docs/benchmarks.md#benchmark-agentlongbench-with-a-32k-window)).
 - **Fast resume.** A 110K-token conversation comes back from disk in 1.4 s instead of about 50 s, on engines that
   can save their state.
 
