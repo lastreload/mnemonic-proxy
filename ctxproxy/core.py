@@ -307,6 +307,25 @@ class Config:
     auto_recall_max_args: int = 1        # argomenti di chiamata al massimo per iniezione
     auto_recall_hint: bool = False       # indizio (una riga con id/messaggi) al posto dei pezzi inseriti
     auto_recall_hint_k: int = 5          # candidati citati nell'indizio
+    # Pre-caricamento su CORRISPONDENZA ESATTA, spento di serie. Se il messaggio dell'utente nomina
+    # LETTERALMENTE un identificatore (chiave, percorso, nome di variabile) che esiste nell'archivio NASCOSTO
+    # di questa conversazione ma non nel prompt fisico, il testo verbatim pertinente viene aggiunto IN CODA
+    # (append-only), come già fa auto_recall. Estensione dello stesso meccanismo (_auto_query /
+    # auto_candidates / _auto_recall), non un modulo parallelo: cambia solo il modo di scegliere i candidati
+    # (sottostringa letterale invece di bm25, perché un identificatore solo non supera auto_recall_min_score).
+    # Se l'identificatore ha PIÙ versioni si consegna una cronologia compatta invece di un valore solo: la più
+    # vecchia e la più nuova verbatim, le intermedie abbreviate a una riga.
+    auto_recall_exact: bool = False
+    auto_recall_exact_min_len: int = 6         # lunghezza minima di un identificatore perché conti
+    auto_recall_exact_k: int = 3               # pezzi al massimo per identificatore
+    auto_recall_exact_max_tokens: int = 1400   # tetto del messaggio aggiunto in coda
+    auto_recall_exact_piece_tokens: int = 500  # tetto per pezzo
+    auto_recall_exact_idents: int = 4          # identificatori al massimo per richiesta
+    auto_recall_exact_timeline: int = 8        # voci al massimo della cronologia compatta
+    auto_recall_exact_versions: int = 2        # da quante occorrenze distinte si passa alla cronologia
+    auto_recall_exact_end_tokens: int = 320    # tetto per ciascuna delle due versioni verbatim della cronologia
+    auto_recall_exact_window_back: int = 300   # battute prima della corrispondenza nella finestra verbatim
+    auto_recall_exact_window_fwd: int = 1200   # battute dopo la corrispondenza nella finestra verbatim
     # punti fermi / usa e getta (NEXT.md 11-12)
     pins_max_tokens: int = 8192     # tetto del blocco "Punti fermi" copiato al cambio di segmento
     # stima token
@@ -992,6 +1011,22 @@ class Store:
                 "SELECT rid, idx, role, name, content, tokens FROM archive WHERE conv=? AND instr(lower(content), "
                 "lower(?)) > 0 AND " + chain_ok() + " ORDER BY idx DESC LIMIT ?",
                 (conv, query, 10 ** 9 if max_idx is None else max_idx, limit)).fetchall()
+
+    def search_literal(self, conv: str, needle: str, limit: int = 40, max_idx: int | None = None):
+        """Pezzi che contengono `needle` come SOTTOSTRINGA letterale (pre-caricamento su corrispondenza
+        esatta). FTS5 spezza gli identificatori sui separatori, quindi una ricerca a indice non garantisce la
+        corrispondenza esatta: qui serve proprio quella. `search` sopra cerca senza distinguere maiuscole e
+        minuscole e consegna i più recenti prima; questa distingue (un identificatore è sensibile alle
+        maiuscole) e consegna in ordine di messaggio, perché la cronologia va letta dal più vecchio.
+        Stesso filtro di catena del recall. -> righe (rid, idx, role, name, content, tokens)."""
+        n = (needle or "").strip()
+        if len(n) < 3:
+            return []
+        with self.lock:
+            return self.db.execute(
+                "SELECT rid, idx, role, name, content, tokens FROM archive WHERE conv=? AND "
+                + chain_ok("idx", "rid") + " AND instr(content, ?) > 0 ORDER BY idx LIMIT ?",
+                (conv, 10 ** 9 if max_idx is None else max_idx, n, limit)).fetchall()
 
     def search_fts(self, conv: str, query: str, limit: int = 20, max_idx: int | None = None):
         """FTS5 con ranking bm25 sulle parole della domanda (OR): i pezzi con più parole/più rare prima."""
@@ -1707,7 +1742,7 @@ class Manager:
             est, per = self.estimate(phys, tools)
 
         # ---- richiamo automatico (spento di serie): pezzi nascosti pertinenti in coda, deciso una volta ----
-        if cfg.auto_recall and msgs and len(hs) == len(msgs):
+        if (cfg.auto_recall or cfg.auto_recall_exact) and msgs and len(hs) == len(msgs):
             ev = self._auto_recall(conv, msgs, hs, start, phys, est, resp)
             if ev is not None:
                 events.append(ev)
@@ -1957,6 +1992,247 @@ class Manager:
                    self.rn))
         return text, chosen
 
+    # ---------- pre-caricamento su corrispondenza esatta (auto_recall_exact, spento di serie) ----------
+    _EXACT_TOK = re.compile(r"[A-Za-z_][A-Za-z0-9_]*(?:[./\\-][A-Za-z0-9_.-]+)*")
+
+    @staticmethod
+    def _looks_identifier(tok: str, min_len: int) -> bool:
+        """An identifier, not an ordinary word: snake_case, UPPER_SNAKE, camelCase, a path or a digit inside."""
+        if len(tok) < min_len:
+            return False
+        if "_" in tok or "/" in tok or "." in tok or "-" in tok:
+            return True
+        if any(c.isdigit() for c in tok):
+            return True
+        return bool(re.search(r"[a-z][A-Z]", tok))          # camelCase
+
+    def _exact_idents(self, user: str) -> list:
+        """The identifiers named in `user`: KEY NAMES before FILE PATHS, longest first inside each class.
+
+        A plain «longest first» would put `conf/app.yaml` (13 characters) ahead of `retry_budget` (12), so
+        the path takes one of the identifier slots even when the question is about the key. A path is the
+        coarser handle of the two — through the file register it matches every operation on a whole file —
+        so it is tried last.
+        """
+        toks, order = set(), []
+        for t in self._EXACT_TOK.findall(user or ""):
+            t = t.strip(".,;:)(\"'")
+            if t in toks or not self._looks_identifier(t, self.cfg.auto_recall_exact_min_len):
+                continue
+            toks.add(t)
+            order.append(t)
+        order.sort(key=lambda t: (1 if "/" in t else 0, -len(t), t))
+        return order
+
+    def _exact_rows(self, conv, tok, hidden, already, i) -> list:
+        """The hidden archived pieces that literally contain `tok`, oldest first."""
+        rows = [r for r in self.store.search_literal(conv, tok, limit=60, max_idx=i)
+                if r[0] in hidden and r[0] not in already and r[4]]
+        if not rows:
+            # The identifier is a FILE PATH. A path lives in the call's ARGUMENTS, not inside the file's own
+            # text, so a literal search over the archived content finds nothing: without this branch the
+            # preload never fires on a question that names a file, while it does fire when the key itself is
+            # in the text. The file register `fileops`, written by `_scan_fileops` for `recall path=…`,
+            # already links a path to the arguments and the output of every operation on it: it is read here
+            # instead of adding a second index.
+            got = set()
+            for _idx, _op, _p, _out, rid_a, rid_o, _h in self.store.fileops(conv, tok, max_idx=i):
+                for rid in (rid_o, rid_a):
+                    if not rid or rid in got or rid not in hidden or rid in already:
+                        continue
+                    r = self.store.get(rid, conv)
+                    if r and r[5]:
+                        got.add(rid)
+                        rows.append((r[0], r[2], r[3], r[4], r[5], r[6]))
+            rows.sort(key=lambda r: r[1])
+        return rows
+
+    @staticmethod
+    def _exact_lines(rows, tok) -> list:
+        """One entry per occurrence: (idx, role, rid, line). The FIRST matching line of each piece."""
+        lines = []
+        for rid, idx, role, _name, content, _tk in rows:
+            for ln in content.splitlines():
+                if tok in ln:
+                    lines.append((idx, role, rid, ln.strip()[:300]))
+                    break
+        return lines
+
+    def _exact_head(self) -> str:
+        return (AUTO_HEAD + " L'utente ha nominato %s. Il testo verbatim sta nella parte NASCOSTA di questa "
+                            "conversazione (trovato dal gestore del contesto, non scritto dall'utente). "
+                            "Testo intero con %s id=<id>."
+                if self.lang == "it" else
+                AUTO_HEAD_EN + " The user named %s. The verbatim text is in the HIDDEN part of this "
+                               "conversation (found by the context manager, not written by the user). "
+                               "Full text with %s id=<id>.")
+
+    def _auto_exact(self, conv, msgs, i, hidden, already, budget) -> tuple[str, list, list]:
+        """Identifiers the user named LITERALLY that live only in the hidden archive.
+        -> (text, chosen, idents).
+
+        Append-only, like the rest of `_auto_recall`: the result becomes one extra user message at the end of
+        the physical prompt, never a rewrite of anything already there. When the same identifier has several
+        distinct occurrences (a value written and then changed), a compact TIMELINE is delivered instead of a
+        single value, because picking one of them for the model is exactly the mistake to avoid.
+
+        «Absent from the physical prompt» is decided by `hidden` (`_hidden_rids`), i.e. by the pieces the
+        proxy really hid from THIS request — not by looking for the identifier in the prompt text. The user's
+        own question always contains the identifier (that is the trigger), so a text check there would make
+        the preload fire never; and a visible OTHER occurrence of the same key is not a reason to withhold the
+        hidden one.
+
+        Two passes, not one. The first resolves the candidates without spending any budget, so the number of
+        identifiers that will really be delivered is known BEFORE the first block is built; the second builds
+        them with a share each. A single pass is first-come-first-served: the first identifier can take the
+        whole budget and leave nothing for the second, which is what turns a two-value question into half an
+        answer.
+        """
+        cfg = self.cfg
+        order = self._exact_idents(content_text(msgs[i].get("content")))
+        head = self._exact_head()
+        cands = []
+        for tok in order:
+            if len(cands) >= cfg.auto_recall_exact_idents:
+                break
+            rows = self._exact_rows(conv, tok, hidden, already, i)
+            if not rows:
+                continue
+            lines = self._exact_lines(rows, tok)
+            cands.append((tok, rows, lines, {ln for _, _, _, ln in lines}))
+        if not cands:
+            return "", [], order
+        # The real head, not `head % ("x", …)`: it carries the names of the identifiers, so with four of them
+        # a placeholder understates it by enough to push the whole message over budget. Computing it on ALL
+        # candidates is an upper bound, since some of them may still be dropped.
+        room = max(0, budget - self.tc.count(head % (", ".join("`%s`" % c[0] for c in cands), self.rn)))
+        picked, blocks, used, chosen = [], [], 0, []
+        left = len(cands)
+        for tok, rows, lines, distinct in cands:
+            # The share is recomputed at every step on what is LEFT, so an identifier that needed less than
+            # its share hands the rest to the following ones instead of wasting it.
+            share = max(0, (room - used) // left)
+            left -= 1
+            if len(distinct) >= cfg.auto_recall_exact_versions:
+                b = self._exact_timeline(tok, lines, rows, share)
+                mode = "timeline"
+            else:
+                b = self._exact_verbatim(tok, rows, share)
+                mode = "verbatim"
+            t = self.tc.count(b)
+            if not b or used + t > room:
+                continue
+            blocks.append(b)
+            used += t
+            picked.append(tok)
+            # `rid` as well as `rids`: `server.py` reads `pieces[i]["rid"]` of the auto_recall event for the
+            # per-request diagnostics.
+            chosen.append({"ident": tok, "mode": mode, "rid": rows[0][0], "pieces": len(rows),
+                           "occurrences": len(lines), "distinct": len(distinct), "tokens": t,
+                           "share": share, "rids": [r[0] for r in rows[:cfg.auto_recall_exact_k]]})
+        if not blocks:
+            return "", [], order
+        text = (head % (", ".join("`%s`" % p for p in picked), self.rn)) + "".join(blocks)
+        return text, chosen, order
+
+    def _exact_window(self, content: str, tok: str) -> str:
+        """The verbatim window around the first occurrence of `tok` in a piece.
+
+        A window and not the matching LINE: when a question asks for two values, they often sit on two
+        ADJACENT lines of the same archived piece (`[prepare] build id: BUILD_ID=…` then `[prepare] warm-up
+        p95: p95_latency_ms=…`) and only one of them contains the token the question happens to name. A
+        one-line history would therefore deliver half the answer, every time.
+        """
+        cfg = self.cfg
+        p = content.find(tok)
+        if p < 0:
+            return content[:cfg.auto_recall_exact_window_back + cfg.auto_recall_exact_window_fwd]
+        return content[max(0, p - cfg.auto_recall_exact_window_back):p + cfg.auto_recall_exact_window_fwd]
+
+    def _exact_timeline(self, tok: str, lines: list, rows: list, share: int) -> str:
+        """Compact history of one identifier: oldest and newest version VERBATIM, the rest abbreviated.
+
+        Always inside `share` tokens. What gives way first is the number of abbreviated middle lines, then
+        the size of the two verbatim ends — never the ends themselves, because between them they answer both
+        «the first value» and «the current value». Every entry carries the message number, so the model can
+        tell the order without trusting the layout.
+        """
+        cfg = self.cfg
+        if share <= 0 or not lines:
+            return ""
+        lines = sorted(lines)
+        body = {r[0]: r[4] for r in rows}
+        oldest, newest = lines[0], lines[-1]
+        middles = lines[1:-1]
+        hdr = "\n--- %s `%s` (%s)\n" % (self.L("cronologia di", "history of"), tok,
+                                        self.L("la prima e l'ultima versione per intero, le altre abbreviate",
+                                               "first and last version in full, the others abbreviated"))
+
+        def end(label, entry, cap):
+            idx, role, rid, line = entry
+            # issue #61: the copy must not look like a fresh delivery of a client control frame
+            s = quote_control_frames(self._exact_window(body.get(rid) or line, tok))
+            if self.tc.count(s) > cap:
+                s = self.fit_tokens(s, cap, exact=True)     # exact: the default margin overshoots the cap
+            return "%s · %s %d (%s) · id=%s\n%s\n" % (label, self.L("messaggio", "message"), idx + 1,
+                                                      role, rid, s)
+
+        def mid(entry):
+            idx, role, rid, line = entry
+            return "- %s %d (%s) id=%s: %s\n" % (self.L("messaggio", "message"), idx + 1, role, rid,
+                                                 quote_control_frames(line))
+
+        keep = max(0, min(len(middles), cfg.auto_recall_exact_timeline - 2))
+        cap = cfg.auto_recall_exact_end_tokens
+        while True:
+            shown = middles[:keep] if keep else []
+            omitted = len(middles) - len(shown)
+            out = [hdr, end(self.L("## versione più VECCHIA", "## OLDEST version"), oldest, cap)]
+            if shown or omitted:
+                out.append("%s\n" % self.L("## versioni intermedie (abbreviate)",
+                                           "## versions in between (abbreviated)"))
+                out.extend(mid(e) for e in shown)
+                if omitted:
+                    out.append("- %s\n" % (self.L("… %d occorrenze intermedie non mostrate (usa %s id=<id>)",
+                                                  "… %d occurrences in between not shown (use %s id=<id>)")
+                                           % (omitted, self.rn)))
+            out.append(end(self.L("## versione più NUOVA", "## NEWEST version"), newest, cap))
+            text = "".join(out)
+            if self.tc.count(text) <= share:
+                return text
+            if keep > 0:                                    # the middle gives way first
+                keep -= 1
+                continue
+            if cap > 8:                                     # then the two verbatim ends shrink together
+                cap = max(8, cap // 2)
+                continue
+            # Structural floor: two ends plus their labels do not fit in this share at all. Give back
+            # nothing rather than something over budget, so the caller skips this identifier cleanly
+            # instead of relying on its own budget check to catch an overflow.
+            return ""
+
+    def _exact_verbatim(self, tok: str, rows: list, cap: int) -> str:
+        """The verbatim window around the single occurrence of `tok`.
+
+        `cap` bounds the WHOLE block, headers included: a cap applied only to the body of each piece lets
+        the block come out bigger than the budget computed against it, which is how a divided budget leaks.
+        """
+        cfg = self.cfg
+        pieces = rows[:cfg.auto_recall_exact_k]
+        per = max(1, max(0, cap) // max(1, len(pieces)))
+        out = []
+        for rid, idx, role, _name, content, tokens in pieces:
+            # issue #61: the copy must not look like a fresh delivery of a client control frame
+            s = quote_control_frames(self._exact_window(content, tok))
+            hdr = ("\n--- id=%s · %s %d (%s) · %d token%s%s\n"
+                   % (rid, self.L("messaggio", "message"), idx + 1, role, tokens or 0,
+                      self.L("", "s"), "" if len(s) >= len(content) else self.L(" · estratto", " · excerpt")))
+            lim = min(cfg.auto_recall_exact_piece_tokens, max(1, per - self.tc.count(hdr) - 1))
+            # `exact=True`: without it `fit_tokens` reserves a flat 30-token margin for a notice that costs
+            # about 40, so the result can come out OVER its cap and silently break the divided budget.
+            out.append(hdr + (self.fit_tokens(s, lim, exact=True) if self.tc.count(s) > lim else s) + "\n")
+        return "".join(out)
+
     def _auto_recall(self, conv, msgs, hs, start, phys, est, resp) -> dict | None:
         cfg = self.cfg
         i = len(msgs) - 1
@@ -1985,9 +2261,27 @@ class Manager:
             if c.startswith(AUTO_HEADS) or c.startswith("[recall:"):
                 already.update(re.findall(r"id=([rta][0-9a-f]{12})", c))
         t0 = time.time()
-        cands = self.auto_candidates(conv, terms, hidden, already, i)
+        cands = self.auto_candidates(conv, terms, hidden, already, i) if cfg.auto_recall else []
         room = cfg.window - cfg.reserve - resp - est - 64
         budget = min(cfg.auto_recall_max_tokens, max(0, room))
+        # Exact identifier named by the user, present only in the hidden archive. Tried FIRST because it
+        # answers a literal request; it falls through to the bm25 path below when it finds nothing.
+        if cfg.auto_recall_exact and trig == "utente":
+            xbudget = min(cfg.auto_recall_exact_max_tokens, max(0, room))
+            text, xchosen, idents = self._auto_exact(conv, msgs, i, hidden, already, xbudget)
+            if xchosen:
+                used = self.tc.count(text)
+                self.store.add_insert(key, conv, [{"role": "user", "content": text}])
+                return self.journal.log("auto_recall", conv=conv, trigger=trig, index=i, mode="exact",
+                                        idents=idents[:8], injected=len(xchosen), hidden=len(hidden),
+                                        tokens=used, pieces=xchosen, budget=xbudget,
+                                        ms=round((time.time() - t0) * 1000, 1), last_user=user[:300])
+            if not cfg.auto_recall:
+                self.store.add_insert(key, conv, [])
+                return self.journal.log("auto_recall", conv=conv, trigger=trig, index=i, mode="exact",
+                                        idents=idents[:8], injected=0, hidden=len(hidden), tokens=0,
+                                        pieces=[], budget=xbudget,
+                                        ms=round((time.time() - t0) * 1000, 1), last_user=user[:300])
         if cfg.auto_recall_hint:
             text, chosen = self.auto_hint(cands, terms)
             used = self.tc.count(text) if chosen else 0

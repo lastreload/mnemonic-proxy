@@ -56,6 +56,51 @@ end the proxy took a median 136 s / 286 s per question (64k / 128k) vs 70 s / 10
 replaying the whole history through the proxy before the question.
 Per-question results, logs, scripts and analysis: [mverde73/mnemonic-proxy-agentlongbench](https://huggingface.co/datasets/mverde73/mnemonic-proxy-agentlongbench).
 
+## Exact-match preload, measured
+
+`auto_recall_exact` ([configuration](configuration.md)) is **off by default**, and these measurements are the
+reason: it buys a lot on questions that name a hidden identifier literally, and nothing at all on general
+agent traffic, where it also costs time.
+
+Qwen3.8 Flash Next GSQ-RCO IQ3_XXS on Strata 0.1.40, one RTX 4070 Ti 12 GB, temperature 0, one seed. A
+synthetic bench of agent episodes (keys and paths written, then changed, then masked by the proxy) with a
+16,384-token window; questions graded exact / partial / wrong, paired per question, exact McNemar, bootstrap
+confidence intervals over 10,000 resamples. The hypotheses and the thresholds were registered before the runs.
+
+| exact answers | without the preload | with the preload | difference [95% CI] | p |
+|---|---|---|---|---|
+| development set, 57 valid questions | 0.000 | **0.649** | +0.649 [+0.518, +0.770] | 0.00000 (37–0) |
+| held-out set, 27 valid questions, measured once | 0.000 | **0.593** | +0.593 [+0.417, +0.769] | 0.00003 (16–0) |
+
+With the `recall` tool also offered to the model — the realistic case, where the preload should save calls and
+not replace the tool — 36 valid questions: exact answers 1.000 against 0.972, `recall` calls **0.528 against
+0.972** (p = 0.00014), prompt tokens −2.5%, no confidently wrong answer in either arm. Across both sets, 84
+valid questions, the preload produced no confidently wrong answer the baseline did not also produce.
+
+On an external benchmark it is a tie. [AgentLongBench](https://github.com/euReKa025/AgentLongBench), the same
+100 clarified questions as the run [above](#benchmark-agentlongbench-with-a-32k-window), 32,768-token window,
+default proxy against default proxy plus the preload — one key of difference:
+
+| AgentLongBench, 100 questions | default | with the preload | difference [95% CI] |
+|---|---|---|---|
+| `score_official` | 0.7500 | 0.7500 | +0.0000 [−0.1200, +0.1100] (17 / 17) |
+| wall time | 6.13 h | 6.54 h | **+6.8%** |
+| prompt tokens | 127.8 M | 131.7 M | +3.1% |
+| generated tokens | 361,831 | 398,637 | +10.2% |
+
+The preload was not idle there: it fired on 82 of 100 runs with 714 injections and about 900,000 tokens of
+appended text, and moved the score by nothing. The discriminant is not how good the preload is, it is whether
+the questions of the workload **name identifiers the proxy has hidden**. When they do, turn it on; when that
+is unknown, the evidence says it costs without paying.
+
+Limits: one model, one engine, one window per bench, one run (the engine is not deterministic even at
+temperature 0); the first two sets are synthetic episodes built so that a question names a hidden identifier,
+and the external benchmark is a single external workload. Four of the eleven question shapes of the synthetic
+bench never trigger the preload in any configuration — their questions name nothing that sits in the hidden
+part — so the mechanism's reach is bounded by what the user names literally. On the 64k half of
+AgentLongBench the preload scored 0.88 against 0.94 (p = 0.45, [−0.1600, +0.0400]): not statistically
+supported, and the only adverse number of the series.
+
 ## Recall, benchmarked
 
 71 questions about past sessions, each with the known location of the evidence (including 8 with no answer in the

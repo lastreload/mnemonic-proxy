@@ -581,6 +581,17 @@ measurements, and changing them is rarely necessary.
 | `auto_recall_common_frac` | 0.4 | a term appearing in more than this share of the hits counts as common |
 | `auto_recall_max_args` | 1 | tool-call arguments at most per injection |
 | `auto_recall_hint_k` | 5 | candidates named in a hint (`auto_recall_hint`) |
+| `auto_recall_exact` | false | **exact-match preload**: when the user's message names an identifier (key, path, variable) **literally**, and that identifier exists in the hidden archive of this conversation but not in the physical prompt, the relevant verbatim text is appended to the prompt (append-only), without waiting for the model to call `recall`. Same mechanism as `auto_recall`, including the control-frame relabelling of issue #61: the only difference is how candidates are chosen — a literal substring instead of bm25, because a single identifier never passes `auto_recall_min_score`. When the identifier has several distinct occurrences, a compact **history** is delivered instead of one value: oldest and newest version verbatim, the ones in between abbreviated to one line each. Measured with a model ([Benchmarks](benchmarks.md#exact-match-preload-measured)): a large gain where questions name hidden identifiers literally, exactly neutral and 6.8% slower on AgentLongBench, hence off by default |
+| `auto_recall_exact_min_len` | 6 | shortest identifier that counts (`LOG_RETENTION_DAYS`, `conf/app.yaml`, `startGold`); plain words are skipped |
+| `auto_recall_exact_k` | 3 | pieces at most per identifier |
+| `auto_recall_exact_max_tokens` | 1400 | cap of the appended message |
+| `auto_recall_exact_piece_tokens` | 500 | cap of each verbatim piece |
+| `auto_recall_exact_idents` | 4 | identifiers at most per request, with the budget **divided** between them: key names come before file paths, longest first inside each class |
+| `auto_recall_exact_timeline` | 8 | entries at most in the compact history (the two verbatim ends included; a dropped middle is counted) |
+| `auto_recall_exact_versions` | 2 | from this many distinct occurrences on, a history is sent instead of a single piece |
+| `auto_recall_exact_end_tokens` | 320 | cap of each of the two verbatim ends of the history, before they start shrinking. The appended message always stays inside the room it is given: the middle gives way first, then the two ends, and when nothing fits nothing is appended |
+| `auto_recall_exact_window_back` | 300 | characters kept **before** the match in a verbatim window: the value a question asks for is often on the line above the one that names the identifier |
+| `auto_recall_exact_window_fwd` | 1200 | characters kept **after** the match in a verbatim window |
 | `chars_per_token` | 3.5 | characters per token when there is no tokenizer |
 | `msg_overhead` | 6 | tokens the chat template adds per message |
 | `image_tokens` | 1026 | tokens assumed for one image (`vision.max_tokens` + 2) |
