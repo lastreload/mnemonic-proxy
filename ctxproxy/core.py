@@ -1089,6 +1089,23 @@ class Store:
                 "lower(?)) > 0 AND " + chain_ok() + " ORDER BY idx DESC LIMIT ?",
                 args + (query, 10 ** 9 if max_idx is None else max_idx, limit)).fetchall()
 
+    def search_literal(self, conv: str, needle: str, limit: int = 40, max_idx: int | None = None):
+        """Pezzi che contengono `needle` come SOTTOSTRINGA letterale (pre-caricamento su corrispondenza
+        esatta). FTS5 spezza gli identificatori sui separatori, quindi una ricerca a indice non garantisce la
+        corrispondenza esatta: qui serve proprio quella. `search` sopra cerca senza distinguere maiuscole e
+        minuscole e consegna i più recenti prima; questa distingue (un identificatore è sensibile alle
+        maiuscole) e consegna in ordine di messaggio, perché la cronologia va letta dal più vecchio.
+        Stesso filtro di catena del recall. -> righe (rid, idx, role, name, content, tokens)."""
+        n = (needle or "").strip()
+        if len(n) < 3:
+            return []
+        with self.lock:
+            return self.db.execute(
+                "SELECT rid, idx, role, name, content, tokens FROM archive WHERE conv=? AND "
+                + chain_ok("idx", "rid") + " AND instr(content, ?) > 0 ORDER BY idx LIMIT ?",
+                (conv, 10 ** 9 if max_idx is None else max_idx, n, limit)).fetchall()
+
+
     def search_fts(self, conv: str, query: str, limit: int = 20, max_idx: int | None = None, *, twin: bool = False):
         """FTS5 con ranking bm25 sulle parole della domanda (OR): i pezzi con più parole/più rare prima."""
         if not self.fts:
@@ -2427,7 +2444,7 @@ class Manager:
             tail = tail_cost()
 
         # ---- richiamo automatico (spento di serie): pezzi nascosti pertinenti in coda, deciso una volta ----
-        if cfg.auto_recall and msgs and len(hs) == len(msgs):
+        if (cfg.auto_recall or cfg.auto_recall_exact) and msgs and len(hs) == len(msgs):
             ev = self._auto_recall(conv, msgs, hs, start, phys, est + tail, resp)
             if ev is not None:
                 events.append(ev)
