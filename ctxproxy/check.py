@@ -113,11 +113,25 @@ def config_error_fix(name, exc) -> str:
     return "fix the JSON file, or drop --config: the proxy works with the defaults (saved-state features off)"
 
 
+def unknown_fields_item(rep, a, raw_cfg: dict) -> None:
+    """Top-level unknown --config keys, reported once and in the same words as the startup warning."""
+    from . import configkeys
+    unknown = configkeys.unknown_fields(raw_cfg)
+    name = configkeys.safe_text(a.config)
+    if unknown:
+        rep.add(WARN, "config", "%s: unknown fields ignored: %s" % (name, configkeys.describe(unknown)),
+                "check the spelling against %s" % configkeys.WHERE)
+    else:
+        rep.add(OK, "config", "%s: %d fields, all known" % (name, len(raw_cfg)))
+
+
 def run_checks(a, raw_cfg: dict, cfg: Config, live: bool = False, config_error=None) -> Report:
     rep = Report()
     if "profiles" in raw_cfg:
         import copy
         from .profiles import load_profiles
+        if a.config and config_error is None:
+            unknown_fields_item(rep, a, raw_cfg)   # once, before the per-profile checks (which skip it)
         try:
             specs, default = load_profiles(raw_cfg, cfg, getattr(a, "tokenizer", None))
         except ValueError as e:
@@ -154,13 +168,9 @@ def run_checks(a, raw_cfg: dict, cfg: Config, live: bool = False, config_error=N
                 config_error_fix(a.config, config_error))
         config_hint = None
     elif a.config:
-        names = {f.name for f in dataclasses.fields(Config)}
-        unknown = sorted(k for k in raw_cfg if k not in names)
-        if unknown:
-            rep.add(WARN, "config", "%s: unknown fields ignored: %s" % (a.config, ", ".join(unknown)),
-                    "check the spelling against the Configuration table in the README")
-        else:
-            rep.add(OK, "config", "%s: %d fields, all known" % (a.config, len(raw_cfg)))
+        # A profile's merged config carries the top-level keys too: they were reported once by the caller.
+        if not getattr(a, "_profile_model", None):
+            unknown_fields_item(rep, a, raw_cfg)
         config_hint = None
     else:
         config_hint = rep.add(INFO, "config", "no --config: defaults (saved-state features off)",

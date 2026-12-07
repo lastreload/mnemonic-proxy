@@ -1684,6 +1684,19 @@ def load_config(a) -> tuple[dict, Config]:
     return raw_cfg, cfg
 
 
+def warn_unknown_config_fields(name, raw_cfg: dict) -> list[str]:
+    """One stderr line at startup for config keys the proxy ignores. A misspelled option, or one from another
+    version, used to be dropped without a word: the proxy ran with the default and nothing said so. Kept a
+    warning, not an error, so existing config files keep starting; `mnemonic-proxy check` reports the same."""
+    from . import configkeys
+    unknown = configkeys.unknown_fields(raw_cfg)
+    if unknown:
+        print("[mnemonic-proxy] warning: %s: unknown fields ignored: %s. Check the spelling against %s."
+              % (configkeys.safe_text(name), configkeys.describe(unknown), configkeys.WHERE),
+              file=sys.stderr, flush=True)
+    return unknown
+
+
 def config_error_line(name, exc) -> str:
     """One line about a `--config` that cannot be read: what is wrong and the three real options.
 
@@ -1806,6 +1819,7 @@ def main(argv=None):
         # 0.3.23: a --config that is not there is a one-line message with the three real options, never a
         # FileNotFoundError traceback (friction A1 of the "new user" trial).
         raise SystemExit("mnemonic-proxy: %s" % config_error_line(a.config, e)) from None
+    warn_unknown_config_fields(a.config, raw_cfg)
     # 0.3.24: where the data folder comes from has to be read BEFORE this start creates it or writes into it
     # (the folder and the journal below are created by this very process): a folder born with the automatic
     # configuration keeps its choices at every restart, an earlier folder keeps how it ran. autoconfig.origin

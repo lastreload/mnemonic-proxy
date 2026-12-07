@@ -1,5 +1,16 @@
 # Changelog
 
+## Unreleased
+
+- **Unknown config fields are reported at startup.** A top-level `--config` key that is not a known option
+  (a typo, or an option from another version) used to be dropped silently and the proxy ran with the default.
+  Startup now prints one warning line naming the ignored keys. It stays a warning so existing config files
+  keep starting; unknown keys inside a profile are still a startup error. `mnemonic-proxy check` now reports
+  top-level unknown keys exactly once, also when the config has model profiles (before, a config with only a
+  pattern profile skipped the check, and exact profiles repeated it per model). Key names that do not look
+  like one of our field names are shown as length and hash, never verbatim (also for unknown fields inside a
+  profile), at most 10 names are listed, and a close real field is suggested.
+
 ## 0.3.37 — 2026-12-03
 
 - **Explicit profile engine aliases (#112).** `engine_aliases` declares the literal names Strata/PolyStrata
