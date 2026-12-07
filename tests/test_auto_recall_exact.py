@@ -204,6 +204,27 @@ class TestDividedBudget(unittest.TestCase):
                                      {"r00000000000%d" % i for i in range(1, 5)}, set(), 4000)
         self.assertEqual(len(chosen), 2)
 
+    def test_the_number_of_identifiers_examined_is_bounded(self):
+        """Each identifier costs a literal scan of the archive, so a question that names thousands of them
+        must not turn into thousands of queries. The archive is scanned at most idents * scan times."""
+        st = _store([("r000000000001", 2, "tool", "read", "wanted_key: 1\n" + "pad\n" * 20)])
+        m = _mgr(st, auto_recall_exact_idents=2, auto_recall_exact_scan=3)
+        seen = []
+        real = m._exact_rows
+
+        def counting(conv, tok, hidden, already, i):
+            seen.append(tok)
+            return real(conv, tok, hidden, already, i)
+
+        m._exact_rows = counting
+        # 500 decoys, each longer than the real key so they are all tried first
+        decoys = " ".join("decoy_key_%06d_padding" % n for n in range(500))
+        _, chosen, order = m._auto_exact("c1", _msgs(decoys + " and wanted_key"), 25,
+                                         {"r000000000001"}, set(), 4000)
+        self.assertEqual(len(order), 501)                       # all of them are still recognised
+        self.assertLessEqual(len(seen), 2 * 3)                  # but only idents * scan are looked up
+        self.assertEqual(chosen, [])                            # the real key fell outside the scan window
+
     def test_the_whole_message_fits_any_budget(self):
         """The invariant that matters in production: whatever room is left, the preload never overruns it."""
         rows = [("r00000000000%d" % i, i * 3, "tool", "read",

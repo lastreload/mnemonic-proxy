@@ -587,6 +587,7 @@ measurements, and changing them is rarely necessary.
 | `auto_recall_exact_max_tokens` | 1400 | cap of the appended message |
 | `auto_recall_exact_piece_tokens` | 500 | cap of each verbatim piece |
 | `auto_recall_exact_idents` | 4 | identifiers at most per request, with the budget **divided** between them: key names come before file paths, longest first inside each class |
+| `auto_recall_exact_scan` | 8 | how many identifiers are examined, as a multiple of the cap above. Each one costs a literal scan of the archive, and a question that pastes a file listing can name thousands: the ordering puts the most likely first, so the work per request stays bounded |
 | `auto_recall_exact_timeline` | 8 | entries at most in the compact history (the two verbatim ends included; a dropped middle is counted) |
 | `auto_recall_exact_versions` | 2 | from this many distinct occurrences on, a history is sent instead of a single piece |
 | `auto_recall_exact_end_tokens` | 320 | cap of each of the two verbatim ends of the history, before they start shrinking. The appended message always stays inside the room it is given: the middle gives way first, then the two ends, and when nothing fits nothing is appended |

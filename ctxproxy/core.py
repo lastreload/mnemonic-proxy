@@ -321,6 +321,7 @@ class Config:
     auto_recall_exact_max_tokens: int = 1400   # tetto del messaggio aggiunto in coda
     auto_recall_exact_piece_tokens: int = 500  # tetto per pezzo
     auto_recall_exact_idents: int = 4          # identificatori al massimo per richiesta
+    auto_recall_exact_scan: int = 8            # quanti identificatori si esaminano, in multipli del tetto sopra
     auto_recall_exact_timeline: int = 8        # voci al massimo della cronologia compatta
     auto_recall_exact_versions: int = 2        # da quante occorrenze distinte si passa alla cronologia
     auto_recall_exact_end_tokens: int = 320    # tetto per ciascuna delle due versioni verbatim della cronologia
@@ -2092,7 +2093,11 @@ class Manager:
         order = self._exact_idents(content_text(msgs[i].get("content")))
         head = self._exact_head()
         cands = []
-        for tok in order:
+        # The number of identifiers EXAMINED is bounded too, not just the number delivered: each one costs a
+        # literal scan of the archive, and a question that pastes a file listing can name thousands of them.
+        # The ordering already puts the most likely candidates first, so a multiple of the delivery cap is
+        # enough to keep the behaviour while bounding the work per request.
+        for tok in order[:max(1, cfg.auto_recall_exact_idents) * cfg.auto_recall_exact_scan]:
             if len(cands) >= cfg.auto_recall_exact_idents:
                 break
             rows = self._exact_rows(conv, tok, hidden, already, i)
