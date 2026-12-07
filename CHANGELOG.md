@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.3.38 — 2026-12-07
 
 - **Unknown config fields are reported at startup.** A top-level `--config` key that is not a known option
   (a typo, or an option from another version) used to be dropped silently and the proxy ran with the default.
@@ -10,6 +10,11 @@
   pattern profile skipped the check, and exact profiles repeated it per model). Key names that do not look
   like one of our field names are shown as length and hash, never verbatim (also for unknown fields inside a
   profile), at most 10 names are listed, and a close real field is suggested.
+- **AgentLongBench docs corrected.** The published proxy runs used the recommended recall options
+  (`recall_struct`, `recall_flex`, `recall_multi`), which are off by default; the README and
+  `docs/benchmarks.md` now say so, with a new measurement: with the defaults the 128k half scored 28/50, and
+  turning the three options back on recovered 16 of the 21 lost questions (exact McNemar p = 0.012). Not a
+  regression between versions. The inert `journal_recall_text` key in the published config is noted.
 
 ## 0.3.37 — 2026-12-03
 
