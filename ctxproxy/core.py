@@ -706,7 +706,9 @@ _FAIL = re.compile(r"RETRYABLE|not found in the current file|^Error|\bError:|Tra
 # over an explicitly failed result whose body already starts with a lowercase "error:" and therefore keeps
 # its own wording (api_anthropic): a failed read must still read as a failure and must never supersede a
 # successful one (third review, functional HIGH 9). The released receipts keep the case-sensitive rule.
-_TWIN_FAIL = re.compile(_FAIL.pattern, re.M | re.I)
+# Plain error headings can contain leading whitespace and omit the colon. This remains a twin-only
+# provenance heuristic; the adapter text and the released receipt/masking behavior stay byte-identical.
+_TWIN_FAIL = re.compile(_FAIL.pattern + r"|^\s*error\b", re.M | re.I)
 
 
 def outcome(name: str, result: str, is_error: bool | None = None) -> str:
@@ -1260,17 +1262,22 @@ class Store:
         with self.lock:
             self.db.execute("UPDATE autosaves SET deleted=? WHERE file=?", (time.time(), file))
 
-    def masks_for(self, hs: list[str]) -> dict[str, tuple[str, int]]:
+    def masks_for(self, hs: list[str], conv: str | None = None) -> dict[str, tuple[str, int]]:
+        prefix = "twin:" + conv + ":" if conv else ""
         with self.lock:
-            return {h: (rid, n) for h, rid, n in self._in("SELECT h, rid, tokens FROM masks WHERE h IN (?)", hs)}
+            rows = self._in("SELECT h, rid, tokens FROM masks WHERE h IN (?)", [prefix + h for h in hs])
+        return {h[len(prefix):]: (rid, n) for h, rid, n in rows}
 
-    def masks_saved(self, hs: list[str]) -> int:
+    def masks_saved(self, hs: list[str], conv: str | None = None) -> int:
+        prefix = "twin:" + conv + ":" if conv else ""
         with self.lock:
-            r = self._in("SELECT coalesce(sum(saved), 0) FROM masks WHERE h IN (?)", hs)
+            r = self._in("SELECT coalesce(sum(saved), 0) FROM masks WHERE h IN (?)", [prefix + h for h in hs])
         return sum(x[0] or 0 for x in r)
 
-    def add_masks(self, rows: list[tuple]) -> None:
-        """rows: (h, conv, idx, rid, tokens, created[, saved])"""
+    def add_masks(self, rows: list[tuple], *, scoped=False) -> None:
+        """rows: (h, conv, idx, rid, tokens, created[, saved]); legacy OFF keys stay unchanged."""
+        if scoped:
+            rows = [("twin:" + r[1] + ":" + r[0], *r[1:]) for r in rows]
         with self.lock:
             self.db.executemany("INSERT OR IGNORE INTO masks(h, conv, idx, rid, tokens, created, saved) "
                                 "VALUES(?,?,?,?,?,?,?)", [tuple(r) + (None,) * (7 - len(r)) for r in rows])
@@ -1854,6 +1861,12 @@ class Manager:
                 return seg, cut_idx, notes_msg, kind, bool(segs)
         return None, 0, None, None, bool(segs)
 
+    def _masks_for(self, hs):
+        return self.store.masks_for(hs, self._twin_conv if self.twin else None)
+
+    def _add_masks(self, rows):
+        self.store.add_masks(rows, scoped=bool(self.twin))
+
     def build(self, msgs: list, hs: list[str], start: int, notes_msg: str | None, pins_msg: str | None = None,
               twin_state: str | None = None):
         """-> (fisico, origine) dove origine[j] = indice client del messaggio fisico j, o None (testa/interni).
@@ -1862,7 +1875,7 @@ class Manager:
         did NOT write is neutralized (``twin.neutralize``), and ``twin_state`` (index + facts + budget) is
         appended as the last message, which is the end of the stable prefix.
         """
-        masks = self.store.masks_for(hs[start:] + [h + THINK_SUFFIX for h in hs[start:]]
+        masks = self._masks_for(hs[start:] + [h + THINK_SUFFIX for h in hs[start:]]
                                      + [h + ARGS_SUFFIX for h in hs[start:]] + [h + DROP_SUFFIX for h in hs[start:]])
         inserts = self.store.inserts_for(hs[start:] + [h + AUTO_SUFFIX for h in hs[start:]],
                                          self._twin_conv if self.twin else None)
@@ -2341,14 +2354,25 @@ class Manager:
         tools = self.promote_tools(tools_base, catalog, phys, split=split)
         est, per = self.estimate(phys, tools)
         virtual, _ = self.estimate(msgs, client_tools)
+
+        def tail_cost():
+            if not self.twin:
+                return 0
+            state = self.twin_state(conv, msgs, hs, start, est)
+            if not state:
+                return 0
+            total, _ = self.estimate(phys + [{"role": "user", "content": state}], tools)
+            return max(0, total - est)
+
+        tail = tail_cost()
         if cfg.journal_tool_heads:
             ev = self.tool_heads(conv, phys, tools, base_tools, catalog, cfg.tools_paging)
             if ev is not None:
                 events.append(ev)
 
         # ---- livello 1: masking a pacchetti ----
-        if cfg.mask_enabled and est > cfg.mask_trigger:
-            ev = self._mask_batch(conv, msgs, hs, phys, origin, per, est, seg or 0)
+        if cfg.mask_enabled and est + tail > cfg.mask_trigger:
+            ev = self._mask_batch(conv, msgs, hs, phys, origin, per, est + tail, seg or 0)
             if ev:
                 phys, origin = self.build(msgs, hs, start, notes_msg, pins_msg)
                 tools = self.promote_tools(tools_base, catalog, phys, split=split)
@@ -2359,6 +2383,7 @@ class Manager:
                 self.journal.log("mask_measured", conv=conv, seg=seg or 0, est_before=est, est_after=est2,
                                  saved=est - est2, saved_planned=ev.get("tokens_saved"))
                 est = est2
+                tail = tail_cost()
                 events.append(ev)
                 if cfg.mask_anchor and upstream is not None and cfg.slot_save:
                     events.extend(self._anchor(conv, seg or 0, req, phys, origin, per, tools, ev, upstream))
@@ -2370,13 +2395,14 @@ class Manager:
         # A client's output ceiling is not evidence that the prompt needs a new segment.
         # Keep a useful generation budget, not the entire requested maximum, for switching.
         floor = max(1, min(max(cfg.response_floor, min(requested, cfg.default_response)), cfg.window // 4))
-        resp = max(floor, min(requested, cfg.window - est - cfg.reserve - 8))
+        resp = max(floor, min(requested, cfg.window - est - tail - cfg.reserve - 8))
 
         # A current tool result is normally protected by both age and recency. If it alone prevents a useful answer,
         # archive it behind the ordinary recall placeholder before considering a segment switch. The helper first
         # simulates the complete trailing tool group: a residual no-fit must not hide current evidence for nothing.
-        if cfg.mask_enabled and est + resp + cfg.reserve + 8 > cfg.window:
-            ev = self._mask_current_tools(conv, msgs, hs, phys, origin, per, est, tools, resp, seg or 0)
+        if cfg.mask_enabled and est + tail + resp + cfg.reserve + 8 > cfg.window:
+            ev = self._mask_current_tools(conv, msgs, hs, phys, origin, per, est, tools, resp, seg or 0,
+                                          tail_tokens=tail)
             if ev:
                 phys, origin = self.build(msgs, hs, start, notes_msg, pins_msg)
                 tools = self.promote_tools(tools_base, catalog, phys, split=split)
@@ -2386,21 +2412,23 @@ class Manager:
                 self.journal.log("mask_measured", conv=conv, seg=seg or 0, est_before=est, est_after=est2,
                                  saved=est - est2, saved_planned=ev.get("tokens_saved"))
                 est = est2
+                tail = tail_cost()
                 events.append(ev)
-                resp = max(floor, min(requested, cfg.window - est - cfg.reserve - 8))
+                resp = max(floor, min(requested, cfg.window - est - tail - cfg.reserve - 8))
 
-        if cfg.segments_enabled and est + resp + cfg.reserve + 8 > cfg.window and upstream is not None:
-            ev = self._switch(conv, req, msgs, hs, phys, origin, per, tools, seg or 0, upstream, est, resp)
+        if cfg.segments_enabled and est + tail + resp + cfg.reserve + 8 > cfg.window and upstream is not None:
+            ev = self._switch(conv, req, msgs, hs, phys, origin, per, tools, seg or 0, upstream, est + tail, resp)
             events.extend(ev)
             seg, start, notes_msg, _, _ = self._segment_for(conv, hs)
             pins_msg = self.store.segment_pins(conv, seg) if seg else None
             phys, origin = self.build(msgs, hs, start, notes_msg, pins_msg)
             tools = self.promote_tools(tools_base, catalog, phys, split=split)
             est, per = self.estimate(phys, tools)
+            tail = tail_cost()
 
         # ---- richiamo automatico (spento di serie): pezzi nascosti pertinenti in coda, deciso una volta ----
         if cfg.auto_recall and msgs and len(hs) == len(msgs):
-            ev = self._auto_recall(conv, msgs, hs, start, phys, est, resp)
+            ev = self._auto_recall(conv, msgs, hs, start, phys, est + tail, resp)
             if ev is not None:
                 events.append(ev)
                 if ev.get("injected"):
@@ -2441,7 +2469,7 @@ class Manager:
                     conv, requested, response_limit, cfg.window)
                 self.store.kv_set(warning_key, "1")
 
-        masks = self.store.masks_for(hs + [h + THINK_SUFFIX for h in hs] + [h + ARGS_SUFFIX for h in hs]
+        masks = self._masks_for(hs + [h + THINK_SUFFIX for h in hs] + [h + ARGS_SUFFIX for h in hs]
                                      + [h + DROP_SUFFIX for h in hs])
         inv = self._invalidation(conv, phys, tools, per, est, events)
         for ev in events:
@@ -2460,7 +2488,7 @@ class Manager:
         return Prepared(conv=conv, messages=phys, tools=tools, hs=hs, seg=seg or 0, est_tokens=est,
                         virtual_tokens=virtual, events=events, masked=len(masks), response_limit=response_limit,
                         masked_tokens=sum(n for _, n in masks.values()),
-                        masked_saved=self.store.masks_saved(list(masks)), catalog=catalog,
+                        masked_saved=self.store.masks_saved(list(masks), self._twin_conv if self.twin else None), catalog=catalog,
                         invalidated=inv, recall_name=self.rn, tools_name=self.tn, lang=self.lang,
                         recall_aliases=self.call_aliases("recall", client_tools),
                         tools_aliases=self.call_aliases("tools", client_tools),
@@ -2560,7 +2588,7 @@ class Manager:
     def _hidden_rids(self, msgs, hs, start) -> set:
         """id d'archivio dei pezzi della storia corrente che NON sono nel prompt fisico: uscite/ragionamenti/argomenti
         nascosti (tabella masks per questa catena) e messaggi prima del taglio di segmento."""
-        masks = self.store.masks_for(hs + [h + THINK_SUFFIX for h in hs] + [h + ARGS_SUFFIX for h in hs])
+        masks = self._masks_for(hs + [h + THINK_SUFFIX for h in hs] + [h + ARGS_SUFFIX for h in hs])
         out = {rid for rid, _ in masks.values()}
         if self.twin:
             marks = self.store.twin_marks(self._twin_conv)
@@ -3145,7 +3173,7 @@ class Manager:
             pieces.append({"id": rid, "indice": i, "token": n, "risparmio": sv, **meta})
         if not rows or saved < cfg.min_batch_tokens:
             return None
-        self.store.add_masks(rows)
+        self._add_masks(rows)
         first = rows[0][2]
         rest = all_cand[:skipped] + cand[len(rows):]
         frontier = min([c[0] for c in rest] + ([young] if young is not None else []), default=len(msgs))
@@ -3156,7 +3184,8 @@ class Manager:
                                 first_index=first, frontier_index=frontier, floor_index=floor, reread_est=reread,
                                 ids=[r[3] for r in rows][:50], pieces=pieces, **extra)
 
-    def _mask_current_tools(self, conv, msgs, hs, phys, origin, per, est, tools, response_budget, seg=0):
+    def _mask_current_tools(self, conv, msgs, hs, phys, origin, per, est, tools, response_budget, seg=0,
+                            *, tail_tokens=0):
         """Mask only trailing tool results, and only if doing so restores `response_budget`.
 
         The original messages are already in the verbatim archive. Simulate placeholders without writing masks so a
@@ -3175,7 +3204,7 @@ class Manager:
 
         phys_of = {i: j for j, i in enumerate(origin) if i is not None}
         current_hs = [hs[i] for i in range(first_current, len(msgs))]
-        existing = self.store.masks_for(current_hs)
+        existing = self._masks_for(current_hs)
         calls, call_aid = {}, {}
         for i, m in enumerate(msgs):
             if m.get("role") == "assistant":
@@ -3214,14 +3243,14 @@ class Manager:
             simulated[j] = changed
             simulated_est = next_est
             selected.append((i, j, rid, n, saved))
-            if simulated_est + response_budget + cfg.reserve + 8 <= cfg.window:
+            if simulated_est + tail_tokens + response_budget + cfg.reserve + 8 <= cfg.window:
                 break
-        if not selected or simulated_est + response_budget + cfg.reserve + 8 > cfg.window:
+        if not selected or simulated_est + tail_tokens + response_budget + cfg.reserve + 8 > cfg.window:
             return None
 
         now = time.time()
         rows = [(hs[i], conv, i, rid, n, now, saved) for i, _, rid, n, saved in selected]
-        self.store.add_masks(rows)
+        self._add_masks(rows)
         first = min(i for i, _, _, _, _ in selected)
         reread = sum(per[j] for j, i in enumerate(origin) if i is not None and i >= first)
         pieces = [{"id": rid, "indice": i, "token": n, "risparmio": saved, "tipo": "uscita",
@@ -3521,7 +3550,7 @@ class Manager:
         marks = self.store.twin_marks(conv)
         # The token count of a hidden block must be the SAME number in the index and in its <|mem|>
         # placeholder: both come from the masks table when there is a mask row for it.
-        all_masks = self.store.masks_for(hs + [h + THINK_SUFFIX for h in hs] + [h + ARGS_SUFFIX for h in hs])
+        all_masks = self._masks_for(hs + [h + THINK_SUFFIX for h in hs] + [h + ARGS_SUFFIX for h in hs])
         tok_by_rid = {rid: n for rid, n in all_masks.values()}
         blocks = self._twin_blocks(msgs, hidden, marks, tok_by_rid)
         cap = max(0, int(getattr(self.cfg, "twin_index_max_tokens", 0) or 0))

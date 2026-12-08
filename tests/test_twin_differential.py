@@ -213,7 +213,12 @@ class TestTwinDifferentialHarness(unittest.TestCase):
         on_path, on = self.run_dump("coverage-on", "--twin", "v1", scenario="chat-coverage-rich", turns=8, lines=60)
         on_s = on["scenarios"]["chat-coverage-rich"]
         self.assertEqual(s["driver_requests"], on_s["driver_requests"])
-        self.assertEqual(s["script"], on_s["script"])
+        # Counting the ON tail can legitimately schedule a handoff earlier. Auxiliary calls are captured
+        # and compared OFF/OFF, but OFF/ON must preserve task replies, not the placement of that handoff.
+        def task_replies(scenario):
+            return [{k: e[k] for k in ("scenario", "turn", "phase", "round", "reply")}
+                    for e in scenario["script"] if e["lane"] not in ("notes", "seal", "anchor")]
+        self.assertEqual(task_replies(s), task_replies(on_s))
         cp = self.compare(on_path, coverage_path, "--counter-proof")
         self.assertEqual(cp.returncode, 1, cp.stdout)
         coverage = s["coverage"]
@@ -252,6 +257,27 @@ class TestTwinDifferentialHarness(unittest.TestCase):
                 "assert ['X-Duplicate','b'] in r['headers']") % (SCRIPT, raw)
         cp = subprocess.run([sys.executable, "-c", code], cwd=ROOT, capture_output=True, text=True, timeout=30)
         self.assertEqual(cp.returncode, 0, cp.stdout + cp.stderr)
+
+    def test_tie_scenarios_replay_and_recall_the_tied_blocks(self):
+        for name in ("chat-tie-recall-off", "chat-tie-recall-rich"):
+            with self.subTest(scenario=name):
+                _, dump = self.run_dump(name, scenario=name)
+                s = dump["scenarios"][name]
+                archive = s["sqlite"]["archive"]
+                cols = [c[1] for c in archive["columns"]]
+                rows = [dict(zip(cols, r)) for r in archive["rows"]]
+                tied = [r for r in rows if "needle-tie" in r["content"]]
+                self.assertEqual(len(tied), 3)
+                self.assertEqual(len({r["idx"] for r in tied}), 1)
+                recalls = [e for e in s["journal"] if e.get("event") == "recall"
+                           and "needle-tie" in e.get("args", "")]
+                self.assertEqual(len(recalls), 1)
+                ids = [r["rid"] for r in recalls[0]["results"]]
+                self.assertEqual([rid[0] for rid in ids], ["a", "t"])
+                # The actual prompt must carry the same ordered hits, not just a journal count.
+                self.assertTrue(any(p.find("id=" + ids[0]) >= 0 and
+                                    p.find("id=" + ids[0]) < p.find("id=" + ids[1]) for p in s["prompts"]))
+                self.assertEqual(s["tie_coverage"]["ordered_hits"], ids)
 
     def test_clock_is_monotonic_and_call_order_observable(self):
         code = ("import runpy,time; "

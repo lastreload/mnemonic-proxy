@@ -472,11 +472,12 @@ class Proxy:
             mine = [c for c in calls if (c.get("function") or {}).get("name") in internal_names or c in blocked]
             if not mine:
                 break
+            others = [c for c in calls if c not in mine]
             if p.twin:
-                # This text may never enter client history (recall, mixed calls, final retries).
-                # Apply its marks before any branch can discard or rewrite the response.
+                # A mixed reply is returned to the client: its marks must have the same identity as the
+                # subsequent history scan. Only responses consumed entirely by the proxy are internal.
                 events = self.mgr.twin_response_marks(
-                    p.conv, msgs_c, p.hs, content_text(msg.get("content")), ordinal=rnd + 1)
+                    p.conv, msgs_c, p.hs, content_text(msg.get("content")), ordinal=0 if others else rnd + 1)
                 p.events.extend(events)
                 if any(e.get("event") == "twin_mark" for e in events):
                     # An intermediate drop/failed changes what must be hidden: the FIXED prefix has to be
@@ -484,7 +485,6 @@ class Proxy:
                     # and the index contradicts the inline marker (third review, functional HIGH 3).
                     phys0 = self._twin_rebuild_prefix(p, phys0)
                 marks_response = resp
-            others = [c for c in calls if c not in mine]
             deliver = None            # #90: turno misto servito senza rilanciare il modello (vedi sotto)
             if guard_on and final and not others and tries < FINAL_ATTEMPTS \
                     and not (msg.get("content") or "").strip():

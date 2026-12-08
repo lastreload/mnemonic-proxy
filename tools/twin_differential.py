@@ -8,8 +8,8 @@ Noise normalization is limited to seeded UUIDs and a deterministic wall clock. T
 Nth time.time() read returns epoch + N * step: creation order, elapsed decisions,
 and extra/moved clock reads remain observable. HTTP authorities are fixed INPUT
 headers, not scrubbed outputs. Captured bytes are never JSON/UTF-8 normalized.
-SQLite is compared as typed logical rows, not page/WAL layout. Only the baseline's
-absence of the three EMPTY twin extension tables is equivalent to empty tables.
+SQLite is compared as typed logical rows and complete sqlite_master schema, not page/WAL layout.
+Protocol extension tables must be absent with the protocol off; absent is not equivalent to empty.
 
 The driver replays a prewritten transcript, NEVER observed model responses.
 Replies are scripted by (scenario, turn, driver phase, internal round). Proxy
@@ -153,8 +153,8 @@ class Script:
             # three archived blocks with the SAME idx. A narrow recall budget then makes their order
             # consequential, which is the path the released query decides (functional BLOCKER 1).
             self.replies[1, "call"] = [
-                {"role": "assistant", "content": "needle-tie answer: payments replica port 47213.",
-                 "reasoning_content": "needle-tie reasoning: confirm the payments replica port 47213.",
+                {"role": "assistant", "content": "needle-tie " + "x" * 600,
+                 "reasoning_content": "needle-tie thought",
                  "tool_calls": [{"id": "call_tie", "type": "function", "function": {
                      "name": "bash",
                      "arguments": json.dumps({"command": "grep needle-tie services-01.yaml"})}}]},
@@ -384,8 +384,10 @@ def drive(run, turns, lines, stream, marks, api):
         if k == turns - 1:
             history.append(answer_message(k))
             continue
-        history.append(call_message(k))
-        history.append({"role": "tool", "tool_call_id": "call_%02d" % k,
+        scripted_call = (run.script.replies[k, "call"][0] if
+                         run.script.scenario.startswith("chat-tie-recall") and k == 1 else call_message(k))
+        history.append(copy.deepcopy(scripted_call))
+        history.append({"role": "tool", "tool_call_id": scripted_call["tool_calls"][0]["id"],
                         "content": blob("services-%02d" % k, lines) + (HOSTILE if marks and k == 0 else "")})
         post_history(run, history, stream, api, k, "answer")
         history.append(answer_message(k))
@@ -459,7 +461,7 @@ SCENARIOS += [("chat-smoke-marks", SHIPPED, "chat", False, True, ["recall", "pin
               # The order the released query gives them decides what reaches the prompt.
               ("chat-tie-recall-off", {**SHIPPED, "recall_max_tokens": 90, "mask_enabled": False},
                "chat", False, False, ["recall"]),
-              ("chat-tie-recall-rich", {**RICH, "recall_max_tokens": 90}, "chat", False, True,
+              ("chat-tie-recall-rich", {**RICH, "recall_max_tokens": 128}, "chat", False, True,
                ["recall", "pin"])]
 
 
@@ -472,6 +474,26 @@ def coverage_assertions(got, claims, twin=""):
                          (name != "auto_recall" or (e.get("injected", 0) > 0 and e.get("mode") != "hint")))
                 for name in ("mask", "switch", "auto_recall", "recall", "pin")}
     missing = [name for name in claims if not coverage[name]]
+    scenario = next((e["scenario"] for e in got["script"]), "")
+    if scenario.startswith("chat-tie-recall"):
+        archive = got["sqlite"]["archive"]
+        cols = [c[1] for c in archive["columns"]]
+        rows = [dict(zip(cols, r)) for r in archive["rows"]]
+        tied = [r for r in rows if "needle-tie" in r["content"]]
+        recalls = [e for e in got["journal"] if e.get("event") == "recall"
+                   and "needle-tie" in e.get("args", "")]
+        ids = [r["rid"] for e in recalls for r in e.get("results", [])]
+        got["tie_coverage"] = {"archived_ids": [r["rid"] for r in tied], "ordered_hits": ids}
+        # Fail closed: an emitted but unarchived special reply is not coverage of the SQL tie.
+        expected = [r["rid"] for kind in ("a", "t") for r in tied if r["rid"].startswith(kind)]
+        covered = (len(tied) == 3 and len({r["idx"] for r in tied}) == 1 and
+                   len(expected) == 2 and ids == expected and
+                   any(0 <= p.find("id=" + ids[0]) < p.find("id=" + ids[1]) for p in got["prompts"]))
+        if not covered:
+            if not twin:
+                raise AssertionError("coverage assertion failed: tied blocks and ordered recall hits: " +
+                                     repr(got["tie_coverage"]))
+            missing.append("tie_ordered_hits")
     got["coverage"], got["coverage_claims"] = coverage, claims
     got["coverage_missing"] = missing
     if missing:

@@ -471,8 +471,9 @@ adding an optional protocol:
   identical share it;
 - an ordinary mask is keyed by the fingerprint of the block, so it applies wherever that block appears.
 
-With the protocol ON all three are scoped to the conversation: recall by id refuses a foreign id, inserts
-are written under a per-conversation key, and the protocol's own marks never leave their conversation. The
+With the protocol ON all three are scoped to the conversation: recall by id refuses a foreign id, and
+both persisted inserts and ordinary masks use per-conversation keys. The protocol's own marks also stay
+within their conversation. The
 equality with the release is pinned down by tests, so repairing the released behavior stays a deliberate
 decision instead of arriving as drift. The archive's extension tables are created at activation, never by
 opening a store, so with the protocol off the SQLite schema is the released one.

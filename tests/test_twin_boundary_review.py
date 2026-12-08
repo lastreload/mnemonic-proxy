@@ -98,7 +98,7 @@ class TestAssistantBoundary(unittest.TestCase):
         h[2]['tool_calls'][0]['function']['arguments'] = json.dumps({'path': raw_path, 'content': 'x' * 400})
         p = m.prepare({'messages': h, 'max_tokens': 256})
         i = next(i for i, x in enumerate(h) if x.get('tool_calls'))
-        st.add_masks([(p.hs[i] + ARGS_SUFFIX, p.conv, i, aid_for(i, h[i]), 100, 0)])
+        st.add_masks([(p.hs[i] + ARGS_SUFFIX, p.conv, i, aid_for(i, h[i]), 100, 0)], scoped=True)
         physical, _ = m.build(h, p.hs, 0, None, twin_state='')
         result = next(x for x in physical if x.get('role') == 'tool')['content']
         self.assertIn(twin.neutralize(raw_path), result)

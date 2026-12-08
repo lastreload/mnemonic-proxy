@@ -166,6 +166,18 @@ def thinking_body(proxy, p, body: dict, phys: list, rnd: int, tools="_p", no_thi
     return send if send is not None else body
 
 
+def engine_call(body: dict, phys: list) -> tuple[dict, list]:
+    """Apply the client's thinking policy before the proxy tail, including on repair retries."""
+    from .render import drop_thinking, template_kwargs
+    if not any(m.get("_twin_state") for m in phys):
+        return body, phys  # Preserve the released retry byte-for-byte when the protocol is off.
+    if template_kwargs(body).get("preserve_thinking") is False:
+        body = {**body, "chat_template_kwargs": {**(body.get("chat_template_kwargs") or {}),
+                                                "preserve_thinking": True}}
+        phys = drop_thinking(phys)
+    return body, outbound(phys)
+
+
 def chat(proxy, p, body: dict, phys: list, rnd: int, tools="_p", no_think: bool = False) -> dict:
     """Giro non-stream verso il motore, con T se si applica (la risposta porta allora il segno _af_thinking).
     tools: quelli del giro (0.3.3: la chiamata finale per spazio non offre gli strumenti del proxy)."""
@@ -220,7 +232,8 @@ def guard(proxy, p, body: dict, phys: list, resp: dict, emit=None, tools="_p") -
         return resp
     t0 = time.time()
     try:
-        r2 = labeled_chat(proxy.up, {**send, "messages": phys, "tools": tools}, "answerfix")
+        out, msgs = engine_call(send, phys)
+        r2 = labeled_chat(proxy.up, {**out, "messages": msgs, "tools": tools}, "answerfix")
     except Exception as e:  # noqa: BLE001  (UpstreamError o rete: si tiene la risposta originale)
         proxy.journal.log("truncation_guard", conv=p.conv, word=hit[0], token=hit[1], before=text[:200],
                           used=False, error=repr(e)[:200], ms=round((time.time() - t0) * 1000))
