@@ -1,5 +1,59 @@
 # Changelog
 
+## Unreleased
+
+- **One recall scope for every path (conversation isolation).** Four defects next to PR #69, one commit each,
+  each with a test that is red on `main`:
+  - **No read outside the conversation.** `store.get(rid, conv) or store.get(rid)` in `recall_legacy`, in the
+    leaf selector and in `Recall2._row` resolved an id belonging to **another conversation** of the same
+    archive, and `around` then continued on the record's conversation (segments, linked calls). The server
+    path now has a single scope (`Manager.row_in_scope`): the current conversation plus the ids of the prefix
+    being sent **now**. The second part is needed because archive ids do not contain the conversation and the
+    insert is `INSERT OR IGNORE`: identical text at the same position stays recorded under the first owning
+    conversation while being part of the prompt we are sending. No global fallback. MCP stays an explicit
+    archive lookup: `mnemonic-mcp` resolves the conversation itself before calling recall. The same scope also
+    makes a deduplicated block reachable **by id on the paging path**, where it used to answer `not found`.
+  - **Sibling branches below `max_idx`.** `idx < max_idx` did not isolate an abandoned branch whose divergence
+    is *before* the last human message: those blocks have a low index and passed on every path (id, query/FTS,
+    file history, `mode=output`/`neighbors`/`call`, `mode=tree` map). `cur_chain` now also keeps each id's
+    index, and the scope is chain membership **where the chain has authority** (the indices the current
+    prefix covers), the old index cut elsewhere. With an empty `cur_chain` — read-only MCP, benches, direct
+    calls: no request in flight — behaviour is unchanged. Declared perimeter: an archive block of this
+    conversation that is **not** in the prefix being sent and sits at an index the prefix covers is
+    indistinguishable from an abandoned branch, so it is no longer recallable during a request.
+  - **`auto_recall` used a different limit** (the trigger index instead of the last human message): with the
+    `auto_recall_on_error` trigger the automatic hint could cite an id the manual recall refuses. Same limit
+    now, and the `auto_recall` journal event states it (`max_idx`).
+  - **Journal.** The `recall` event now carries `outcome` (`content` / `link` / `empty` / `not_found`) and
+    `max_idx`. A `mode=output` link does not count as a result: it is `link`, not an empty lookup.
+  The prompt sent to the engine is byte-identical in the cases without recall (40 requests of a
+  single-prompt session, 2 masks, 0 recalls: same hashes as `main`).
+- **The same scope for the state derived from the archive** (security review of the branch, one red test per
+  finding):
+  - **Internal events stayed in their conversation.** `inserts` — the recall call plus its result, and the
+    automatic-recall injections, replayed on every request so the physical prefix stays stable — was keyed by
+    the chain hash alone and read without the conversation. The hash does not contain the conversation, so two
+    distinct conversations with the same prefix (two sessions kept apart by the `hint`) replayed **each
+    other's recall results verbatim** in the physical prompt. The key is now `(conv, h)`, `inserts_for` takes
+    the conversation, and existing archives are migrated keeping every row with its own conversation.
+  - **Headers no longer describe another conversation or branch.** The header of an id page took the
+    conversation from the record (`r[1]`), which for a deduplicated block is the first owning conversation:
+    it showed that conversation's file path and call id. `Structure.calls()` derived call→output links from
+    **all** branches with a per-conversation cache: the header of a live output could carry the command,
+    path and arguments id of an abandoned branch. Both are now bound to the request's scope, and the cache
+    follows the current chain.
+  - **The file register authenticates both ends.** `fileops` was filtered on `rid_out` only and keyed by
+    `(conv, idx, call_id)`: with the same call id and the same generic result (`Successfully wrote file`) two
+    branches share the output id, so the abandoned branch's row survived `INSERT OR IGNORE` and hid the live
+    one — `mode=tree` and the file history showed the abandoned path. Both ids must now be in scope, and the
+    key includes `rid_args` (migrated).
+  - `mode=first` picked the reasoning of the same message without the scope filter, so with two branches it
+    could name the dead one and miss the live one.
+  Two known asymmetries are documented and left as they are: a deduplicated block is reachable **by id** but
+  not findable by `query`/FTS (every search is scoped to `conv` first), and `cur_chain` stays in the
+  connection after the request (the server serializes the whole operation; only an embedder interleaving
+  `prepare`/`recall` by itself could see a stale scope).
+
 ## 0.3.38 — 2026-12-07
 
 - **Unknown config fields are reported at startup.** A top-level `--config` key that is not a known option

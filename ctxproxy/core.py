@@ -501,16 +501,24 @@ def aid_for(idx: int, m: dict) -> str:
 
 
 def chain_ok(idx: str = "idx", rid: str = "rid") -> str:
-    """Filtro di catena del recall, come frammento SQL (stessi parametri di prima: un solo `?`).
+    """Ambito del recall come frammento SQL, uno solo per tutti i percorsi (stessi parametri: un solo `?`).
 
     `idx < ?` da solo escludeva due cose diverse con la stessa riga: i RAMI FRATELLI (modifiche,
     rigenerazioni) e la domanda in corso -- che è giusto escludere -- ma anche tutto ciò che il
     turno AGENTICO IN CORSO ha prodotto dopo l'ultimo messaggio dell'utente, cioè esattamente i
-    blocchi che il proxy ha appena mascherato e di cui ha dato l'id al modello. `cur_chain` tiene
-    gli id d'archivio del prefisso inviato ORA (meno la domanda in corso, visibile per intero):
-    un ramo fratello ha altri id (rid = hash di indice + contenuto) e resta fuori.
+    blocchi che il proxy ha appena mascherato e di cui ha dato l'id al modello (PR #69).
+
+    Non isolava però i rami fratelli SOTTO il taglio: con una rigenerazione che diverge prima
+    dell'ultimo messaggio umano, i blocchi del ramo abbandonato hanno indice basso e passavano.
+    `cur_chain` tiene gli id d'archivio del prefisso inviato ORA, con il loro indice (meno la
+    domanda in corso, visibile per intero): dove la catena ha autorità -- cioè sugli indici che il
+    prefisso di questa richiesta copre -- l'ambito è l'APPARTENENZA alla catena, e un ramo fratello
+    ha altri id (rid = hash di indice + contenuto). Sugli indici che la catena non copre, e quindi
+    anche con `cur_chain` vuota (MCP in sola lettura, banco, chiamata diretta: nessuna richiesta in
+    corso), resta esattamente il taglio per indice di prima.
     """
-    return "(%s < ? OR %s IN (SELECT rid FROM cur_chain))" % (idx, rid)
+    return ("(%s IN (SELECT rid FROM cur_chain) OR (%s < ? AND %s NOT IN (SELECT idx FROM cur_chain)))"
+            % (rid, idx, idx))
 
 
 def args_text(m: dict) -> str:
@@ -673,6 +681,19 @@ def call_info(m: dict) -> dict:
 
 _FAIL = re.compile(r"RETRYABLE|not found in the current file|^Error|\bError:|Traceback|No such file|command not found|"
                    r"exit code [1-9]|exited with code [1-9]|ENOENT|EACCES", re.M)
+
+
+RECALL_OUTCOMES = ("content", "link", "empty", "not_found")
+
+
+def mark_outcome(info: dict | None, what: str) -> None:
+    """Esito di una chiamata di recall per il giornale (`outcome`): `content` = testo d'archivio
+    consegnato, `link` = solo un puntatore o un'indicazione di navigazione (il collegamento di
+    `mode=output` NON conta come risultato), `empty` = nessun risultato, `not_found` = id fuori
+    ambito o sconosciuto. Lo scrive il punto di uscita piu' interno; `Manager.recall` mette il
+    valore di base quando nessuno lo ha dichiarato."""
+    if info is not None:
+        info["outcome"] = what
 
 
 def outcome(name: str, result: str, is_error: bool | None = None) -> str:
@@ -883,8 +904,8 @@ CREATE TABLE IF NOT EXISTS chains(h TEXT PRIMARY KEY, conv TEXT, idx INT);
 CREATE TABLE IF NOT EXISTS masks(h TEXT PRIMARY KEY, conv TEXT, idx INT, rid TEXT, tokens INT, created REAL);
 CREATE TABLE IF NOT EXISTS segments(conv TEXT, seg INT, cut_idx INT, cut_h TEXT, notes_msg TEXT, kind TEXT,
     created REAL, PRIMARY KEY(conv, seg));
-CREATE TABLE IF NOT EXISTS inserts(h TEXT PRIMARY KEY, conv TEXT, msgs TEXT, strip_content TEXT,
-    strip_reasoning TEXT, created REAL);
+CREATE TABLE IF NOT EXISTS inserts(h TEXT, conv TEXT, msgs TEXT, strip_content TEXT,
+    strip_reasoning TEXT, created REAL, PRIMARY KEY(conv, h));
 CREATE TABLE IF NOT EXISTS anchors(conv TEXT, seg INT, idx INT, phash TEXT, file TEXT, tokens INT, created REAL,
     PRIMARY KEY(conv, seg));
 CREATE TABLE IF NOT EXISTS pins(id INTEGER PRIMARY KEY AUTOINCREMENT, conv TEXT, idx INT, text TEXT, created REAL,
@@ -894,7 +915,7 @@ CREATE TABLE IF NOT EXISTS autosaves(file TEXT PRIMARY KEY, conv TEXT, seg INT, 
 CREATE TABLE IF NOT EXISTS kv(k TEXT PRIMARY KEY, v TEXT);
 CREATE TABLE IF NOT EXISTS drops(conv TEXT, idx INT, created REAL, PRIMARY KEY(conv, idx));
 CREATE TABLE IF NOT EXISTS fileops(conv TEXT, idx INT, call_id TEXT, op TEXT, path TEXT, outcome TEXT, rid_args TEXT,
-    rid_out TEXT, head TEXT, PRIMARY KEY(conv, idx, call_id));
+    rid_out TEXT, head TEXT, PRIMARY KEY(conv, idx, call_id, rid_args));
 """
 # Ricerca (GPT-ANSWER3 §ricerca): indice FTS5 a contenuto esterno sull'archivio, aggiornato da trigger.
 FTS_SCHEMA = """
@@ -920,6 +941,7 @@ class Store:
                 self.db.execute(sql)
             except sqlite3.OperationalError:
                 pass                      # colonna già presente
+        self._migrate_keys()
         self.fts = True
         try:
             self.db.executescript(FTS_SCHEMA)
@@ -931,8 +953,51 @@ class Store:
             self.fts = False              # SQLite senza FTS5: resta la ricerca per sottostringa
         # 0.3.24: id d'archivio del prefisso della richiesta in corso (vedi chain_ok). Tabella TEMP: vive
         # nella connessione, non tocca il file e non sopravvive al riavvio (è stato di una richiesta).
-        self.db.execute("CREATE TEMP TABLE IF NOT EXISTS cur_chain(rid TEXT PRIMARY KEY)")
+        self.db.execute("CREATE TEMP TABLE IF NOT EXISTS cur_chain(rid TEXT PRIMARY KEY, idx INT)")
+        self.db.execute("CREATE INDEX IF NOT EXISTS temp.cur_chain_idx ON cur_chain(idx)")
+        self.chain_epoch = 0              # cambia a ogni set_chain: invalida le cache che dipendono dall'ambito
         self.lock = threading.RLock()
+
+    def _migrate_keys(self) -> None:
+        """Chiavi primarie troppo larghe, corrette dalla revisione dell'ambito unico (0.3.39).
+
+        - `inserts` aveva `h` (hash della catena) come chiave GLOBALE e si leggeva senza conversazione.
+          L'hash non contiene la conversazione, quindi due conversazioni distinte con lo stesso prefisso
+          (per esempio due sessioni tenute separate dal `hint`) si riprendevano a vicenda gli eventi
+          interni -- cioè i risultati di recall -- verbatim nel prompt fisico. Chiave ora `(conv, h)`.
+        - `fileops` aveva `(conv, idx, call_id)`: due rami con lo stesso id di chiamata alla stessa
+          posizione si escludevano a vicenda (`INSERT OR IGNORE`), e restava la riga del ramo
+          abbandonato. Chiave ora con anche `rid_args`, che identifica il ramo.
+
+        Le righe esistenti restano, ognuna con la sua conversazione e il suo ramo.
+        """
+        for name, ddl, cols, key in (
+            ("inserts",
+             "CREATE TABLE %s(h TEXT, conv TEXT, msgs TEXT, strip_content TEXT, strip_reasoning TEXT, "
+             "created REAL, PRIMARY KEY(conv, h))",
+             "h, conv, msgs, strip_content, strip_reasoning, created", "PRIMARY KEY(conv, h)"),
+            ("fileops",
+             "CREATE TABLE %s(conv TEXT, idx INT, call_id TEXT, op TEXT, path TEXT, outcome TEXT, "
+             "rid_args TEXT, rid_out TEXT, head TEXT, PRIMARY KEY(conv, idx, call_id, rid_args))",
+             "conv, idx, call_id, op, path, outcome, rid_args, rid_out, head",
+             "PRIMARY KEY(conv, idx, call_id, rid_args)"),
+        ):
+            try:
+                sql = (self.db.execute("SELECT sql FROM sqlite_master WHERE type='table' AND name=?",
+                                       (name,)).fetchone() or [""])[0] or ""
+                if not sql or key in " ".join(sql.split()):
+                    continue
+                self.db.execute("BEGIN")
+                self.db.execute(ddl % (name + "_new"))
+                self.db.execute("INSERT OR IGNORE INTO %s_new(%s) SELECT %s FROM %s" % (name, cols, cols, name))
+                self.db.execute("DROP TABLE %s" % name)
+                self.db.execute("ALTER TABLE %s_new RENAME TO %s" % (name, name))
+                self.db.execute("COMMIT")
+            except sqlite3.Error:
+                try:
+                    self.db.execute("ROLLBACK")
+                except sqlite3.Error:
+                    pass
 
     def _in(self, sql: str, keys: list, extra: tuple = ()):
         out = []
@@ -964,17 +1029,39 @@ class Store:
         with self.lock:
             self.db.executemany("INSERT OR IGNORE INTO archive VALUES(?,?,?,?,?,?,?,?)", rows)
 
-    def set_chain(self, rids) -> None:
-        """Gli id d'archivio raggiungibili come «richiesta in corso» (vedi chain_ok): sostituiti a ogni richiesta."""
+    def set_chain(self, rows, replace: bool = True) -> None:
+        """Gli id d'archivio raggiungibili come «richiesta in corso», con il loro indice (vedi chain_ok):
+        sostituiti a ogni richiesta. Accetta coppie (rid, idx) oppure soli rid (indice -1 = nessun indice
+        coperto, cioè solo appartenenza). `replace=False` aggiunge all'ambito senza azzerarlo: serve a chi
+        popola l'archivio fuori da `prepare` (banchi, replay di tracce reali) per dichiarare che quei
+        blocchi appartengono al prefisso inviato ora."""
+        pairs = [(r, -1) if isinstance(r, str) else (r[0], r[1]) for r in rows]
         with self.lock:
-            self.db.execute("DELETE FROM cur_chain")
-            self.db.executemany("INSERT OR IGNORE INTO cur_chain VALUES(?)", [(r,) for r in rids])
+            if replace:
+                self.db.execute("DELETE FROM cur_chain")
+            self.db.executemany("INSERT OR IGNORE INTO cur_chain VALUES(?,?)", pairs)
+            # chi mette in cache qualcosa che dipende dall'ambito (recall2.Structure.calls) deve poter
+            # vedere che la catena è cambiata
+            self.chain_epoch += 1
 
     def in_chain(self, rid: str) -> bool:
         if not rid:
             return False
         with self.lock:
             return self.db.execute("SELECT 1 FROM cur_chain WHERE rid=? LIMIT 1", (rid,)).fetchone() is not None
+
+    def chain_covers(self, idx: int) -> bool:
+        """La richiesta in corso ha un proprio record a questo indice? (dove la catena ha autorità)"""
+        with self.lock:
+            return self.db.execute("SELECT 1 FROM cur_chain WHERE idx=? LIMIT 1", (idx,)).fetchone() is not None
+
+    def scope_ok(self, rid: str, idx: int, max_idx: int | None) -> bool:
+        """Lo stesso ambito di chain_ok, per i controlli in Python (lettura per id)."""
+        if self.in_chain(rid):
+            return True
+        if self.chain_covers(idx):
+            return False
+        return max_idx is None or idx < max_idx
 
     def get(self, rid: str, conv: str | None = None):
         with self.lock:
@@ -1091,13 +1178,18 @@ class Store:
             return self.db.total_changes - before
 
     def fileops(self, conv: str, path: str, max_idx: int | None = None):
+        """Storia delle operazioni su un file, nello stesso ambito del resto del recall. Devono essere in
+        ambito ENTRAMBI gli estremi della riga: con `rid_out` solo, due rami con lo stesso risultato
+        generico («Successfully wrote file») hanno lo stesso id d'uscita e la riga del ramo abbandonato
+        passava portando il suo percorso (rilievo HIGH della revisione Daybreak Blue)."""
         p = (path or "").strip()
+        mi = 10 ** 9 if max_idx is None else max_idx
         with self.lock:
             return self.db.execute(
                 "SELECT idx, op, path, outcome, rid_args, rid_out, head FROM fileops WHERE conv=? AND "
-                + chain_ok("idx", "rid_out") + " AND "
+                + chain_ok("idx", "rid_out") + " AND " + chain_ok("idx", "rid_args") + " AND "
                 "(path=? OR path LIKE ? OR ? LIKE '%' || path) ORDER BY idx",
-                (conv, 10 ** 9 if max_idx is None else max_idx, p, "%" + p, p)).fetchall()
+                (conv, mi, mi, p, "%" + p, p)).fetchall()
 
     def anchor(self, conv: str, seg: int):
         with self.lock:
@@ -1179,9 +1271,13 @@ class Store:
                             "VALUES(?,?,?,?,?,?,?)",
                             (conv, seg, cut_idx, cut_h, notes_msg, kind, time.time()))
 
-    def inserts_for(self, hs: list[str]) -> dict[str, dict]:
+    def inserts_for(self, conv: str, hs: list[str]) -> dict[str, dict]:
+        """Eventi interni da reinserire, SOLO di questa conversazione: l'hash della catena non la
+        contiene, e due sessioni con lo stesso prefisso condividono quegli hash (vedi
+        `_migrate_inserts_key`)."""
         with self.lock:
-            rows = self._in("SELECT h, msgs, strip_content, strip_reasoning FROM inserts WHERE h IN (?)", hs)
+            rows = self._in("SELECT h, msgs, strip_content, strip_reasoning FROM inserts WHERE conv=? AND h IN (?)",
+                            hs, (conv,))
         return {h: {"msgs": json.loads(m), "strip_content": sc or "", "strip_reasoning": sr or ""}
                 for h, m, sc, sr in rows}
 
@@ -1386,11 +1482,14 @@ class Manager:
                 return seg, cut_idx, notes_msg, kind, bool(segs)
         return None, 0, None, None, bool(segs)
 
-    def build(self, msgs: list, hs: list[str], start: int, notes_msg: str | None, pins_msg: str | None = None):
+    def build(self, msgs: list, hs: list[str], start: int, notes_msg: str | None, pins_msg: str | None = None,
+              conv: str = ""):
         """-> (fisico, origine) dove origine[j] = indice client del messaggio fisico j, o None (testa/interni)."""
         masks = self.store.masks_for(hs[start:] + [h + THINK_SUFFIX for h in hs[start:]]
                                      + [h + ARGS_SUFFIX for h in hs[start:]] + [h + DROP_SUFFIX for h in hs[start:]])
-        inserts = self.store.inserts_for(hs[start:] + [h + AUTO_SUFFIX for h in hs[start:]])
+        # gli eventi interni da reinserire sono SOLO quelli di questa conversazione (vedi inserts_for):
+        # senza conversazione non si reinserisce niente
+        inserts = self.store.inserts_for(conv, hs[start:] + [h + AUTO_SUFFIX for h in hs[start:]])
         phys, origin = [], []
         if notes_msg is not None:
             if msgs and msgs[0].get("role") in ("system", "developer"):
@@ -1613,7 +1712,7 @@ class Manager:
         # vede per intero: tutto il resto del prefisso resta richiamabile anche dopo l'ultimo messaggio dell'utente,
         # perché è il turno agentico in corso che lo ha appena fatto mascherare.
         cur_user = max((i for i, m in enumerate(msgs) if is_human_user(m)), default=None)
-        self.store.set_chain([r[0] for r in rows if not (r[2] == cur_user and r[3] == "user")])
+        self.store.set_chain([(r[0], r[2]) for r in rows if not (r[2] == cur_user and r[3] == "user")])
         self.kw = template_kwargs(req)
         events.extend(self._scan_marks(conv, msgs, hs))
         events.extend(self._scan_fileops(conv, msgs))
@@ -1645,7 +1744,7 @@ class Manager:
             events.append(self.journal.log("segment_miss", conv=conv,
                                            note="storia modificata prima del taglio: segmenti non applicabili"))
         pins_msg = self.store.segment_pins(conv, seg) if seg else None
-        phys, origin = self.build(msgs, hs, start, notes_msg, pins_msg)
+        phys, origin = self.build(msgs, hs, start, notes_msg, pins_msg, conv)
         tools = self.promote_tools(tools_base, catalog, phys, split=split)
         est, per = self.estimate(phys, tools)
         virtual, _ = self.estimate(msgs, client_tools)
@@ -1658,7 +1757,7 @@ class Manager:
         if cfg.mask_enabled and est > cfg.mask_trigger:
             ev = self._mask_batch(conv, msgs, hs, phys, origin, per, est, seg or 0)
             if ev:
-                phys, origin = self.build(msgs, hs, start, notes_msg, pins_msg)
+                phys, origin = self.build(msgs, hs, start, notes_msg, pins_msg, conv)
                 tools = self.promote_tools(tools_base, catalog, phys, split=split)
                 est2, per = self.estimate(phys, tools)
                 # Δ MISURATO sulla stessa richiesta con/senza il pacchetto (GPT-ANSWER3 passo 1)
@@ -1686,7 +1785,7 @@ class Manager:
         if cfg.mask_enabled and est + resp + cfg.reserve + 8 > cfg.window:
             ev = self._mask_current_tools(conv, msgs, hs, phys, origin, per, est, tools, resp, seg or 0)
             if ev:
-                phys, origin = self.build(msgs, hs, start, notes_msg, pins_msg)
+                phys, origin = self.build(msgs, hs, start, notes_msg, pins_msg, conv)
                 tools = self.promote_tools(tools_base, catalog, phys, split=split)
                 est2, per = self.estimate(phys, tools)
                 ev["tokens_saved_measured"] = est - est2
@@ -1702,7 +1801,7 @@ class Manager:
             events.extend(ev)
             seg, start, notes_msg, _, _ = self._segment_for(conv, hs)
             pins_msg = self.store.segment_pins(conv, seg) if seg else None
-            phys, origin = self.build(msgs, hs, start, notes_msg, pins_msg)
+            phys, origin = self.build(msgs, hs, start, notes_msg, pins_msg, conv)
             tools = self.promote_tools(tools_base, catalog, phys, split=split)
             est, per = self.estimate(phys, tools)
 
@@ -1712,7 +1811,7 @@ class Manager:
             if ev is not None:
                 events.append(ev)
                 if ev.get("injected"):
-                    phys, origin = self.build(msgs, hs, start, notes_msg, pins_msg)
+                    phys, origin = self.build(msgs, hs, start, notes_msg, pins_msg, conv)
                     tools = self.promote_tools(tools_base, catalog, phys, split=split)
                     est, per = self.estimate(phys, tools)
 
@@ -1975,7 +2074,7 @@ class Manager:
         if trig is None:
             return None
         key = hs[i] + AUTO_SUFFIX
-        if self.store.inserts_for([key]):
+        if self.store.inserts_for(conv, [key]):
             return None                     # già deciso a una richiesta precedente: build() lo reinserisce
         user, terms = self._auto_query(msgs, i)
         hidden = self._hidden_rids(msgs, hs, start)
@@ -1985,7 +2084,12 @@ class Manager:
             if c.startswith(AUTO_HEADS) or c.startswith("[recall:"):
                 already.update(re.findall(r"id=([rta][0-9a-f]{12})", c))
         t0 = time.time()
-        cands = self.auto_candidates(conv, terms, hidden, already, i)
+        # 0.3.39: stesso ambito del recall MANUALE. Il server passa a ogni recall `max_idx=last_user`
+        # (server.py), mentre qui il limite era l'indice dell'innesco (`i`): con l'innesco «errore» i due
+        # limiti divergevano e l'indizio automatico poteva citare un id che il recall chiamato subito dopo
+        # dal modello rifiutava. Un solo ambito, un solo limite.
+        auto_idx = max((k for k, m in enumerate(msgs) if is_human_user(m)), default=None)
+        cands = self.auto_candidates(conv, terms, hidden, already, auto_idx)
         room = cfg.window - cfg.reserve - resp - est - 64
         budget = min(cfg.auto_recall_max_tokens, max(0, room))
         if cfg.auto_recall_hint:
@@ -1995,7 +2099,7 @@ class Manager:
             return self.journal.log("auto_recall", conv=conv, trigger=trig, index=i, terms=terms, mode="hint",
                                     candidates=len(cands), hidden=len(hidden), injected=len(chosen), tokens=used,
                                     pieces=chosen, budget=budget, ms=round((time.time() - t0) * 1000, 1),
-                                    last_user=user[:300])
+                                    max_idx=auto_idx, last_user=user[:300])
         n_args = 0
         if self.lang == "it":
             head = (AUTO_HEAD + " Pezzi della parte NASCOSTA di questa conversazione che potrebbero servire per la "
@@ -2045,7 +2149,7 @@ class Manager:
         return self.journal.log("auto_recall", conv=conv, trigger=trig, index=i, terms=terms,
                                 candidates=len(cands), hidden=len(hidden), injected=len(chosen),
                                 tokens=used if chosen else 0, pieces=chosen, budget=budget,
-                                ms=round((time.time() - t0) * 1000, 1), last_user=user[:300])
+                                ms=round((time.time() - t0) * 1000, 1), max_idx=auto_idx, last_user=user[:300])
 
     # ---------- registro delle operazioni sui file ----------
     def _scan_fileops(self, conv: str, msgs: list) -> list:
@@ -2594,7 +2698,24 @@ class Manager:
                 hi = mid - 1
         return text[:lo] + note
 
-    def _recall_page(self, conv, args, max_idx, meta, max_tokens, head_fn=None):
+    def row_in_scope(self, rid: str, conv: str, max_idx: int | None = None):
+        """Record che il percorso del server può leggere, per TUTTI i percorsi del recall.
+
+        Ambito (lo stesso di `chain_ok`, qui in Python): la conversazione corrente, più gli id del
+        prefisso inviato ORA (`cur_chain`). La seconda parte serve perché gli id d'archivio non
+        contengono la conversazione e l'inserimento è `INSERT OR IGNORE`: un testo identico alla
+        stessa posizione resta registrato sotto la PRIMA conversazione proprietaria, pur essendo nel
+        prompt che stiamo mandando adesso.
+
+        Nessun ripiego globale: prima, `store.get(rid, conv) or store.get(rid)` in `recall_legacy`,
+        nel selettore a foglia e in `Recall2._row` faceva consegnare al modello il testo di un'ALTRA
+        conversazione dello stesso archivio. MCP resta consultazione esplicita dell'archivio:
+        `mcp_server.Archive.recall` risolve la conversazione da sé e lì `cur_chain` è vuota.
+        """
+        r = self.store.get(rid, conv) or (self.store.get(rid) if self.store.in_chain(rid) else None)
+        return r if r is not None and self.store.scope_ok(rid, r[2], max_idx) else None
+
+    def _recall_page(self, conv, args, max_idx, meta, max_tokens, head_fn=None, info=None):
         """One verbatim id span, including its frame in both the result and window budgets.
 
         Keep an entire remainder when it fits. Otherwise center a bounded page on the first query hit;
@@ -2604,8 +2725,9 @@ class Manager:
         rid = str(args.get("id") or "").strip().removeprefix("recall:").removeprefix("id=")
         if not rid:
             return None
-        r = self.store.get(rid, conv)
-        if r is None or (max_idx is not None and r[2] >= max_idx and not self.store.in_chain(rid)):
+        r = self.row_in_scope(rid, conv, max_idx)
+        if r is None:
+            mark_outcome(info, "not_found")
             return self.L("recall: id %s non trovato", "recall: id %s not found") % rid
         text = r[5] or ""
         try:
@@ -2638,6 +2760,7 @@ class Manager:
                     terms = re.findall(r"\w+", q)
                     hits = [m for t in terms for m in re.finditer(re.escape(t), text[start:], re.IGNORECASE)]
                 if not hits:
+                    mark_outcome(info, "empty")
                     return self.L("[recall:%s — nessuna corrispondenza per %r da offset=%d; totale=%d]",
                                   "[recall:%s — no match for %r from offset=%d; total=%d]") % (rid, q, start, len(text))
                 pos = start + min(m.start() for m in hits)
@@ -2657,13 +2780,14 @@ class Manager:
             a, b = span(lo)
             if b == a or self.tc.count(render(a, b)) > cap:
                 # Leave a nonempty notice for the server's no-room handling, not a silent empty result.
+                mark_outcome(info, "empty")
                 return self.L("recall: spazio insufficiente; continua con id=%s offset=%d (totale=%d)",
                               "recall: insufficient space; continue with id=%s offset=%d (total=%d)") % (rid, start, len(text))
         if meta is not None:
             meta.append({"rid": rid, "idx": r[2], "rank": 0, "tokens": r[6], "offset": a, "chars": b - a})
         return render(a, b)
 
-    def _recall_lines(self, rid, r, text, q, meta, head_fn) -> str:
+    def _recall_lines(self, rid, r, text, q, meta, head_fn, info=None) -> str:
         lines = text.splitlines()
         low = q.lower()
         hit = [i for i, l in enumerate(lines) if low in l.lower()]
@@ -2671,6 +2795,7 @@ class Manager:
         if not hit and terms:
             hit = [i for i, l in enumerate(lines) if all(t in l.lower() for t in terms)]
         if not hit:
+            mark_outcome(info, "empty")
             return (self.L("[recall:%s \u2014 nessuna riga contiene %r; il testo ha %d righe, %d caratteri: usa offset]",
                            "[recall:%s \u2014 no line contains %r; the text has %d lines, %d characters: use offset]")
                     % (rid, q, len(lines), len(text)))
@@ -2699,11 +2824,13 @@ class Manager:
         return fitted
 
     def recall(self, conv: str, args, max_idx: int | None = None, meta: list | None = None,
-               max_tokens: int | None = None) -> str:
+               max_tokens: int | None = None, info: dict | None = None) -> str:
         """id (testo esatto, solo della conversazione corrente), path (storia delle operazioni sul file), query
-        (FTS5 bm25 + sottostringa esatta per percorsi/identificatori). Filtro di catena: max_idx esclude la domanda
-        corrente e i rami successivi; l'archivio è per conversazione. Tetto: recall_max_tokens.
+        (FTS5 bm25 + sottostringa esatta per percorsi/identificatori). Ambito del richiamo: appartenenza al
+        prefisso inviato ora e, dove la catena non ha autorità, max_idx (esclude la domanda corrente e i rami
+        successivi); l'archivio è per conversazione. Tetto: recall_max_tokens.
         meta (facoltativo): riceve un dict per pezzo restituito {rid, idx, rank, tokens} (giornale recall).
+        info (facoltativo): riceve `outcome` (content / link / empty / not_found) e `max_idx` per il giornale.
         max_tokens: remaining context budget for an id page or the optional leaf selector."""
         if isinstance(args, str):
             try:
@@ -2711,25 +2838,31 @@ class Manager:
             except ValueError:
                 args = {"query": args}
         args = args if isinstance(args, dict) else {"query": str(args)}
-        return quote_control_frames(self._recall(conv, args, max_idx, meta, max_tokens))
+        out = self._recall(conv, args, max_idx, meta, max_tokens, info)
+        if info is not None:
+            info["max_idx"] = max_idx
+            if not info.get("outcome"):
+                # nessun punto d'uscita si è dichiarato: testo d'archivio se è stato restituito un pezzo
+                info["outcome"] = "content" if meta else "empty"
+        return quote_control_frames(out)
 
-    def _recall(self, conv: str, args: dict, max_idx, meta, max_tokens) -> str:
+    def _recall(self, conv: str, args: dict, max_idx, meta, max_tokens, info=None) -> str:
         """Scelta del motore di recall (il risultato passa da quote_control_frames in `recall`)."""
         if self.cfg.recall_struct or self.cfg.recall_multi or self.cfg.recall_flex:
             if getattr(self, "_recall2", None) is None:
                 from .recall2 import Recall2
                 self._recall2 = Recall2(self)
             # Recall2.recall tries the leaf selector first when recall_leaf_select is on
-            return self._recall2.recall(conv, args, max_idx, meta, max_tokens=max_tokens)
+            return self._recall2.recall(conv, args, max_idx, meta, max_tokens=max_tokens, info=info)
         if getattr(self.cfg, "recall_leaf_select", False):
             out = self._leaf_recall(conv, args, max_idx, meta, max_tokens)
             if out is not None:
                 return out
         if max_tokens is not None:
-            out = self._recall_page(conv, args, max_idx, meta, max_tokens)
+            out = self._recall_page(conv, args, max_idx, meta, max_tokens, info=info)
             if out is not None:
                 return out
-        return self.recall_legacy(conv, args, max_idx, meta)
+        return self.recall_legacy(conv, args, max_idx, meta, info=info)
 
     _LEAF_RID = re.compile(r"\b([rta][0-9a-f]{12})\b")
 
@@ -2763,10 +2896,10 @@ class Manager:
             return None
 
         if rid:
-            r = self.store.get(rid, conv) or self.store.get(rid)
+            r = self.row_in_scope(rid, conv, max_idx)
             if r is None:
                 m = self._LEAF_RID.search(rid)
-                r = (self.store.get(m.group(1), conv) or self.store.get(m.group(1))) if m else None
+                r = self.row_in_scope(m.group(1), conv, max_idx) if m else None
             if r is None and question:
                 # id che non esiste (testo, numero, id senza 'r'): dichiarato nell'intestazione
                 r = by_question()
@@ -2829,7 +2962,7 @@ class Manager:
         return self.tc.count(head) + self.tc.count(tail) + 2
 
     def recall_legacy(self, conv: str, args: dict, max_idx: int | None = None, meta: list | None = None,
-                      head_fn=None) -> str:
+                      head_fn=None, info=None) -> str:
         """recall di serie (id / path / query). head_fn: intestazione alternativa per id (recall2)."""
         rid = str(args.get("id") or "").strip().removeprefix("recall:").removeprefix("id=")
         try:
@@ -2838,8 +2971,9 @@ class Manager:
             off = 0
         lim = self.cfg.recall_max_chars
         if rid:
-            r = self.store.get(rid, conv) or self.store.get(rid)
+            r = self.row_in_scope(rid, conv, max_idx)
             if r is None:
+                mark_outcome(info, "not_found")
                 return self.L("recall: id %s non trovato nell'archivio (gli id validi sono quelli scritti dal gestore "
                               "del contesto; prova con query o path)",
                               "recall: id %s not found in the archive (valid ids are the ones written by the context "
@@ -2850,7 +2984,7 @@ class Manager:
                 # 0.3.0 (t_5de89914): id + query = solo le righe di QUESTO testo che contengono la query (con una
                 # riga di contesto), non il pezzo dall'inizio. A finestra piccola il pezzo dall'offset non arrivava
                 # mai alla riga cercata.
-                return self._recall_lines(rid, r, text, q, meta, head_fn)
+                return self._recall_lines(rid, r, text, q, meta, head_fn, info=info)
             chunk = text[off:off + lim]
             raw = chunk
             if getattr(self.cfg, "recall_leaf_select", False):
@@ -2886,6 +3020,7 @@ class Manager:
         if path:
             ops = self.store.fileops(conv, path, max_idx=max_idx)
             if not ops:
+                mark_outcome(info, "empty")
                 return self.L("recall: nessuna operazione registrata sul file %r",
                               "recall: no operation recorded on the file %r") % path
             out = [self.L("[recall: storia del file %r, %d operazioni, dalla più vecchia; per lo stato attuale "
@@ -2901,6 +3036,7 @@ class Manager:
             return self.fit_tokens("\n".join(out), self.cfg.recall_max_tokens)
         q = str(args.get("query") or "").strip()
         if not q:
+            mark_outcome(info, "empty")
             return self.L("recall: serve id, path oppure query", "recall: id, path or query is required")
         exact = self.store.search(conv, q, limit=6, max_idx=max_idx)
         fts = self.store.search_fts(conv, q, limit=12, max_idx=max_idx)
@@ -2910,6 +3046,7 @@ class Manager:
                 seen.add(h[0])
                 hits.append((h, h in exact))
         if not hits:
+            mark_outcome(info, "empty")
             return self.L("recall: nessun risultato per %r", "recall: no results for %r") % q
         terms = [t.lower() for t in re.findall(r"\w+", q) if len(t) > 1]
         out = [self.L("[recall: %d risultati per %r (prima i testi che contengono la frase esatta, poi per "
