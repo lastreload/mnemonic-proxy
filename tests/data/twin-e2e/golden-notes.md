@@ -11,6 +11,10 @@ Every baseline has an explicit comparison in `tests/test_twin_e2e.py`.
 PYTHONDONTWRITEBYTECODE=1 python3 -m unittest -v tests.test_twin_e2e tests.test_twin_golden
 ```
 
+The baselines are compared as exact UTF-8 bytes, so they must never be line-ending converted on
+checkout: `.gitattributes` marks this directory `-text`. Without that, a Windows checkout rewrites
+every byte comparison here into a failure.
+
 Tests do not create or update source baselines. Missing baselines fail. Runtime
 captures are temporary by default. To retain actual output, set
 `CTX_TWIN_EVIDENCE` to an explicit directory outside the repository. A capture

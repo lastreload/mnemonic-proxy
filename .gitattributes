@@ -2,3 +2,5 @@
 # the tested chat template must stay byte-identical to the pack's file (tests/test_vision_real_template.py)
 tests/fixtures/pack_chat_template.jinja -text
 tests/fixtures/spark_chat_template.jinja -text
+# the end-to-end baselines are compared as exact UTF-8 bytes (tests/test_twin_e2e.py)
+tests/data/twin-e2e/** -text
