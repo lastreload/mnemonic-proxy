@@ -297,10 +297,10 @@ class Recall2:
     def role(self, role: str) -> str:
         return (ROLE_EN if self.en else ROLE_IT).get(role, role)
 
-    def _row(self, rid, conv):
+    def _row(self, rid, conv, max_idx=None):
         # un solo ambito per tutti i percorsi: conversazione corrente + prefisso inviato ora, nessun
-        # ripiego globale (vedi Manager.row_in_scope)
-        r = self.mgr.row_in_scope(rid, conv)
+        # ripiego globale e nessun ramo fratello (vedi Manager.row_in_scope / core.chain_ok)
+        r = self.mgr.row_in_scope(rid, conv, max_idx)
         return r  # (rid, conv, idx, role, name, content, tokens)
 
     def head(self, rid, idx, role, tokens, conv, cuts, extra="", strong=None, span=None, total=None):
@@ -761,8 +761,8 @@ class Recall2:
 
     # ------------------------------------------------------------ attorno a un id
     def around(self, conv, rid, mode, args, max_idx, meta) -> str:
-        r = self._row(rid, conv)
-        if not r or (max_idx is not None and r[2] >= max_idx and not self.st.in_chain(rid)):
+        r = self._row(rid, conv, max_idx)
+        if not r:
             # 0.3.24: stessa regola di _recall_page. Prima `around` non applicava NESSUN filtro di catena,
             # perciò un id di argomenti (a…) del turno in corso rispondeva e l'id dell'uscita (r…) no:
             # l'asimmetria che il modello aggirava a tentoni (vedi chain_ok).
@@ -787,7 +787,7 @@ class Recall2:
             lines = [self.L("[recall: uscite delle chiamate id=%s (messaggio %d)]",
                             "[recall: outputs of calls id=%s (message %d)]") % (rid, idx + 1)]
             for o in outs:
-                ro = self._row(o, conv)
+                ro = self._row(o, conv, max_idx)
                 if ro:
                     info = by_out.get(o) or {}
                     lines.append("%s\n%s" % (self.head(o, ro[2], ro[3], ro[6], conv, cuts), _short(ro[5] or "", 700)))
@@ -801,7 +801,8 @@ class Recall2:
                 src_idx = (by_out.get(rid) or {}).get("call_idx")
             with self.st.lock:
                 tr = self.st.db.execute("SELECT rid, idx, role, content, tokens FROM archive WHERE conv=? AND idx=? "
-                                        "AND role=?", (conv, src_idx, want)).fetchone() if src_idx is not None else None
+                                        "AND role=? AND " + chain_ok(),
+                                        (conv, src_idx, want, max_idx)).fetchone() if src_idx is not None else None
             if not tr:
                 return self.L("recall: nessun %s nello stesso messaggio di id=%s",
                               "recall: no %s in the same message as id=%s") % (self.role(want), rid)
@@ -841,13 +842,15 @@ class Recall2:
         hi = max_idx - 1 if hi is None else min(hi, max_idx - 1)
         with self.st.lock:
             users = self.st.db.execute("SELECT idx, content FROM archive WHERE conv=? AND role='user' AND idx BETWEEN ? "
-                                       "AND ? ORDER BY idx", (conv, lo, hi)).fetchall()
+                                       "AND ? AND " + chain_ok() + " ORDER BY idx", (conv, lo, hi, max_idx)).fetchall()
             fops = self.st.db.execute("SELECT idx, op, path, outcome FROM fileops WHERE conv=? AND idx BETWEEN ? AND ? "
-                                      "ORDER BY idx", (conv, lo, hi)).fetchall()
+                                      "AND " + chain_ok("idx", "rid_out") + " ORDER BY idx",
+                                      (conv, lo, hi, max_idx)).fetchall()
         by_out, _ = self.sx.calls(conv)
         with self.st.lock:
             tools = self.st.db.execute("SELECT rid, idx, content FROM archive WHERE conv=? AND role='tool' AND idx "
-                                       "BETWEEN ? AND ? ORDER BY idx", (conv, lo, hi)).fetchall()
+                                       "BETWEEN ? AND ? AND " + chain_ok() + " ORDER BY idx",
+                                       (conv, lo, hi, max_idx)).fetchall()
         human = [(i, c) for i, c in users if not (c or "").lstrip().startswith("<background-task")]
         starts = [i for i, _ in human] or [lo]
         if starts[0] > lo:

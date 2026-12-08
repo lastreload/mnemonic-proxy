@@ -501,16 +501,24 @@ def aid_for(idx: int, m: dict) -> str:
 
 
 def chain_ok(idx: str = "idx", rid: str = "rid") -> str:
-    """Filtro di catena del recall, come frammento SQL (stessi parametri di prima: un solo `?`).
+    """Ambito del recall come frammento SQL, uno solo per tutti i percorsi (stessi parametri: un solo `?`).
 
     `idx < ?` da solo escludeva due cose diverse con la stessa riga: i RAMI FRATELLI (modifiche,
     rigenerazioni) e la domanda in corso -- che è giusto escludere -- ma anche tutto ciò che il
     turno AGENTICO IN CORSO ha prodotto dopo l'ultimo messaggio dell'utente, cioè esattamente i
-    blocchi che il proxy ha appena mascherato e di cui ha dato l'id al modello. `cur_chain` tiene
-    gli id d'archivio del prefisso inviato ORA (meno la domanda in corso, visibile per intero):
-    un ramo fratello ha altri id (rid = hash di indice + contenuto) e resta fuori.
+    blocchi che il proxy ha appena mascherato e di cui ha dato l'id al modello (PR #69).
+
+    Non isolava però i rami fratelli SOTTO il taglio: con una rigenerazione che diverge prima
+    dell'ultimo messaggio umano, i blocchi del ramo abbandonato hanno indice basso e passavano.
+    `cur_chain` tiene gli id d'archivio del prefisso inviato ORA, con il loro indice (meno la
+    domanda in corso, visibile per intero): dove la catena ha autorità -- cioè sugli indici che il
+    prefisso di questa richiesta copre -- l'ambito è l'APPARTENENZA alla catena, e un ramo fratello
+    ha altri id (rid = hash di indice + contenuto). Sugli indici che la catena non copre, e quindi
+    anche con `cur_chain` vuota (MCP in sola lettura, banco, chiamata diretta: nessuna richiesta in
+    corso), resta esattamente il taglio per indice di prima.
     """
-    return "(%s < ? OR %s IN (SELECT rid FROM cur_chain))" % (idx, rid)
+    return ("(%s IN (SELECT rid FROM cur_chain) OR (%s < ? AND %s NOT IN (SELECT idx FROM cur_chain)))"
+            % (rid, idx, idx))
 
 
 def args_text(m: dict) -> str:
@@ -931,7 +939,8 @@ class Store:
             self.fts = False              # SQLite senza FTS5: resta la ricerca per sottostringa
         # 0.3.24: id d'archivio del prefisso della richiesta in corso (vedi chain_ok). Tabella TEMP: vive
         # nella connessione, non tocca il file e non sopravvive al riavvio (è stato di una richiesta).
-        self.db.execute("CREATE TEMP TABLE IF NOT EXISTS cur_chain(rid TEXT PRIMARY KEY)")
+        self.db.execute("CREATE TEMP TABLE IF NOT EXISTS cur_chain(rid TEXT PRIMARY KEY, idx INT)")
+        self.db.execute("CREATE INDEX IF NOT EXISTS temp.cur_chain_idx ON cur_chain(idx)")
         self.lock = threading.RLock()
 
     def _in(self, sql: str, keys: list, extra: tuple = ()):
@@ -964,17 +973,36 @@ class Store:
         with self.lock:
             self.db.executemany("INSERT OR IGNORE INTO archive VALUES(?,?,?,?,?,?,?,?)", rows)
 
-    def set_chain(self, rids) -> None:
-        """Gli id d'archivio raggiungibili come «richiesta in corso» (vedi chain_ok): sostituiti a ogni richiesta."""
+    def set_chain(self, rows, replace: bool = True) -> None:
+        """Gli id d'archivio raggiungibili come «richiesta in corso», con il loro indice (vedi chain_ok):
+        sostituiti a ogni richiesta. Accetta coppie (rid, idx) oppure soli rid (indice -1 = nessun indice
+        coperto, cioè solo appartenenza). `replace=False` aggiunge all'ambito senza azzerarlo: serve a chi
+        popola l'archivio fuori da `prepare` (banchi, replay di tracce reali) per dichiarare che quei
+        blocchi appartengono al prefisso inviato ora."""
+        pairs = [(r, -1) if isinstance(r, str) else (r[0], r[1]) for r in rows]
         with self.lock:
-            self.db.execute("DELETE FROM cur_chain")
-            self.db.executemany("INSERT OR IGNORE INTO cur_chain VALUES(?)", [(r,) for r in rids])
+            if replace:
+                self.db.execute("DELETE FROM cur_chain")
+            self.db.executemany("INSERT OR IGNORE INTO cur_chain VALUES(?,?)", pairs)
 
     def in_chain(self, rid: str) -> bool:
         if not rid:
             return False
         with self.lock:
             return self.db.execute("SELECT 1 FROM cur_chain WHERE rid=? LIMIT 1", (rid,)).fetchone() is not None
+
+    def chain_covers(self, idx: int) -> bool:
+        """La richiesta in corso ha un proprio record a questo indice? (dove la catena ha autorità)"""
+        with self.lock:
+            return self.db.execute("SELECT 1 FROM cur_chain WHERE idx=? LIMIT 1", (idx,)).fetchone() is not None
+
+    def scope_ok(self, rid: str, idx: int, max_idx: int | None) -> bool:
+        """Lo stesso ambito di chain_ok, per i controlli in Python (lettura per id)."""
+        if self.in_chain(rid):
+            return True
+        if self.chain_covers(idx):
+            return False
+        return max_idx is None or idx < max_idx
 
     def get(self, rid: str, conv: str | None = None):
         with self.lock:
@@ -1613,7 +1641,7 @@ class Manager:
         # vede per intero: tutto il resto del prefisso resta richiamabile anche dopo l'ultimo messaggio dell'utente,
         # perché è il turno agentico in corso che lo ha appena fatto mascherare.
         cur_user = max((i for i, m in enumerate(msgs) if is_human_user(m)), default=None)
-        self.store.set_chain([r[0] for r in rows if not (r[2] == cur_user and r[3] == "user")])
+        self.store.set_chain([(r[0], r[2]) for r in rows if not (r[2] == cur_user and r[3] == "user")])
         self.kw = template_kwargs(req)
         events.extend(self._scan_marks(conv, msgs, hs))
         events.extend(self._scan_fileops(conv, msgs))
@@ -2594,20 +2622,22 @@ class Manager:
                 hi = mid - 1
         return text[:lo] + note
 
-    def row_in_scope(self, rid: str, conv: str):
+    def row_in_scope(self, rid: str, conv: str, max_idx: int | None = None):
         """Record che il percorso del server può leggere, per TUTTI i percorsi del recall.
 
-        Ambito: la conversazione corrente, più gli id del prefisso inviato ORA (`cur_chain`). La
-        seconda parte serve perché gli id d'archivio non contengono la conversazione e l'inserimento
-        è `INSERT OR IGNORE`: un testo identico alla stessa posizione resta registrato sotto la PRIMA
-        conversazione proprietaria, pur essendo nel prompt che stiamo mandando adesso.
+        Ambito (lo stesso di `chain_ok`, qui in Python): la conversazione corrente, più gli id del
+        prefisso inviato ORA (`cur_chain`). La seconda parte serve perché gli id d'archivio non
+        contengono la conversazione e l'inserimento è `INSERT OR IGNORE`: un testo identico alla
+        stessa posizione resta registrato sotto la PRIMA conversazione proprietaria, pur essendo nel
+        prompt che stiamo mandando adesso.
 
         Nessun ripiego globale: prima, `store.get(rid, conv) or store.get(rid)` in `recall_legacy`,
         nel selettore a foglia e in `Recall2._row` faceva consegnare al modello il testo di un'ALTRA
         conversazione dello stesso archivio. MCP resta consultazione esplicita dell'archivio:
         `mcp_server.Archive.recall` risolve la conversazione da sé e lì `cur_chain` è vuota.
         """
-        return self.store.get(rid, conv) or (self.store.get(rid) if self.store.in_chain(rid) else None)
+        r = self.store.get(rid, conv) or (self.store.get(rid) if self.store.in_chain(rid) else None)
+        return r if r is not None and self.store.scope_ok(rid, r[2], max_idx) else None
 
     def _recall_page(self, conv, args, max_idx, meta, max_tokens, head_fn=None):
         """One verbatim id span, including its frame in both the result and window budgets.
@@ -2619,8 +2649,8 @@ class Manager:
         rid = str(args.get("id") or "").strip().removeprefix("recall:").removeprefix("id=")
         if not rid:
             return None
-        r = self.row_in_scope(rid, conv)
-        if r is None or (max_idx is not None and r[2] >= max_idx and not self.store.in_chain(rid)):
+        r = self.row_in_scope(rid, conv, max_idx)
+        if r is None:
             return self.L("recall: id %s non trovato", "recall: id %s not found") % rid
         text = r[5] or ""
         try:
@@ -2778,10 +2808,10 @@ class Manager:
             return None
 
         if rid:
-            r = self.row_in_scope(rid, conv)
+            r = self.row_in_scope(rid, conv, max_idx)
             if r is None:
                 m = self._LEAF_RID.search(rid)
-                r = self.row_in_scope(m.group(1), conv) if m else None
+                r = self.row_in_scope(m.group(1), conv, max_idx) if m else None
             if r is None and question:
                 # id che non esiste (testo, numero, id senza 'r'): dichiarato nell'intestazione
                 r = by_question()
@@ -2853,7 +2883,7 @@ class Manager:
             off = 0
         lim = self.cfg.recall_max_chars
         if rid:
-            r = self.row_in_scope(rid, conv)
+            r = self.row_in_scope(rid, conv, max_idx)
             if r is None:
                 return self.L("recall: id %s non trovato nell'archivio (gli id validi sono quelli scritti dal gestore "
                               "del contesto; prova con query o path)",

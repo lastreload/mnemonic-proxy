@@ -50,6 +50,16 @@ def read_round(k: int, size: int, path: str, needle: str = "", body: str | None 
             {"role": "tool", "tool_call_id": cid, "content": text}]
 
 
+def write_round(k: int, path: str):
+    """Una scrittura e il suo esito: le operazioni diverse da `read` sono quelle che compaiono in mode=tree."""
+    cid = "wcall_%d_%s" % (k, path)
+    return [{"role": "assistant", "content": "", "reasoning_content": "write %s" % path,
+             "tool_calls": [{"id": cid, "type": "function",
+                             "function": {"name": "write",
+                                          "arguments": json.dumps({"path": path, "content": "x" * 200})}}]},
+            {"role": "tool", "tool_call_id": cid, "content": "Successfully wrote %s" % path}]
+
+
 def turn(system: dict, question: str, n_rounds: int, path: str, size: int = 3500, first=None):
     """Un messaggio umano e poi n_rounds di traffico di strumenti: la forma di un agente senza interazione."""
     msgs = [system, {"role": "user", "content": question}]
@@ -194,6 +204,120 @@ class TestDedupedIdStaysReachable(Base):
             out = self.mgr.recall(pb.conv, dict(args), max_idx=lub, max_tokens=4000)
             self.assertNotIn("not found", out, args)
             self.assertIn("SHARED-OUTPUT-c41a", out, args)
+
+
+# ------------------------------------------------------- 2. rami fratelli sotto l'ultimo messaggio umano
+
+
+def branch_pair(n_rounds: int = 10, diverge_at_round: int = 2):
+    """Due versioni della stessa conversazione che divergono PRIMA dell'ultimo messaggio umano.
+
+    Prefisso comune: sistema, prima domanda, i primi `diverge_at_round` giri. Poi il primo invio
+    legge src/core.py e il secondo (rigenerazione) legge src/other.py; entrambi arrivano alla
+    SECONDA domanda umana e proseguono. Così i blocchi del ramo abbandonato hanno un indice
+    MINORE dell'ultimo messaggio umano e il taglio `idx < max_idx` da solo li lascia passare.
+    """
+    head = [SYSTEM_A, {"role": "user", "content": "Read the sources and report"}]
+    for k in range(diverge_at_round):
+        head += read_round(k, 3500, "src/core.py")
+    first, second = list(head), list(head)
+    for k in range(diverge_at_round, n_rounds):
+        first += read_round(k, 3500, "src/core.py")
+        second += read_round(k, 3500, "src/other.py")
+    first += write_round(0, "docs/dead.md")
+    second += write_round(0, "docs/live.md")
+    for msgs, path in ((first, "src/core.py"), (second, "src/other.py")):
+        msgs.append({"role": "user", "content": "Now write the summary"})
+        for k in range(n_rounds, n_rounds + 3):
+            msgs += read_round(k, 3500, path)
+    return first, second
+
+
+class TestSiblingBranchBelowLastUser(Base):
+    """Il taglio per indice non isola i rami fratelli: con la divergenza prima dell'ultimo messaggio
+    umano, i blocchi del ramo abbandonato hanno `idx < max_idx` e passavano."""
+
+    def regenerated(self):
+        first, second = branch_pair()
+        p1, _ = self.prepared(first)
+        p2, lu2 = self.prepared(second)
+        self.assertEqual(p1.conv, p2.conv, "la rigenerazione deve restare nella stessa conversazione")
+        self.assertTrue(lu2 is not None and lu2 > 6, "l'ultimo messaggio umano deve stare DOPO la divergenza")
+        return first, second, p2, lu2
+
+    def test_abandoned_branch_block_below_last_user_is_not_returned(self):
+        first, second, p2, lu2 = self.regenerated()
+        dead, live = rid_for(7, first[7]), rid_for(7, second[7])
+        self.assertNotEqual(dead, live)
+        self.assertLess(self.store.get(dead, p2.conv)[2], lu2, "il blocco morto deve stare sotto max_idx")
+        self.assertNotIn("not found", self.mgr.recall(p2.conv, {"id": live}, max_idx=lu2, max_tokens=4000))
+        out = self.mgr.recall(p2.conv, {"id": dead}, max_idx=lu2, max_tokens=4000)
+        self.assertIn("not found", out)
+        self.assertNotIn("line 3 of src/core.py", out)
+
+    def test_query_does_not_reach_the_abandoned_branch(self):
+        first, second, p2, lu2 = self.regenerated()
+        hits: list = []
+        out = self.mgr.recall(p2.conv, {"query": "line 3 of src/core.py"}, max_idx=lu2, meta=hits, max_tokens=4000)
+        dead = {rid_for(i, m) for i, m in enumerate(first) if i >= 6}
+        self.assertEqual([h for h in hits if h.get("rid") in dead], [], out[:400])
+
+    def test_path_timeline_does_not_list_the_abandoned_branch(self):
+        first, second, p2, lu2 = self.regenerated()
+        ops = self.store.fileops(p2.conv, "src/core.py", max_idx=lu2)
+        self.assertTrue(ops, "le letture del prefisso comune devono restare visibili")
+        self.assertEqual([i for i, *_ in ops if i >= 6], [],
+                         "nessuna operazione del ramo abbandonato nella storia del file")
+
+    def test_shared_prefix_stays_reachable(self):
+        """Guardia: la correzione non deve togliere i blocchi del prefisso COMUNE ai due rami."""
+        first, second, p2, lu2 = self.regenerated()
+        shared = rid_for(3, second[3])
+        self.assertEqual(shared, rid_for(3, first[3]))
+        out = self.mgr.recall(p2.conv, {"id": shared}, max_idx=lu2, max_tokens=4000)
+        self.assertNotIn("not found", out)
+        self.assertIn("line 0 of src/core.py", out)
+
+
+class TestSiblingBranchBelowLastUserStructured(Base):
+    cfg_over = {"recall_struct": True, "recall_multi": True, "recall_flex": True}
+
+    def test_structured_paths_agree_with_the_paging_path(self):
+        first, second = branch_pair()
+        p1, _ = self.prepared(first)
+        p2, lu2 = self.prepared(second)
+        self.assertEqual(p1.conv, p2.conv)
+        dead_args, dead_out = aid_for(6, first[6]), rid_for(7, first[7])
+        for args in ({"id": dead_out}, {"id": dead_out, "mode": "output"},
+                     {"id": dead_args, "mode": "output"}, {"id": dead_out, "mode": "neighbors"},
+                     {"id": dead_out, "mode": "call"}):
+            out = self.mgr.recall(p2.conv, dict(args), max_idx=lu2, max_tokens=4000)
+            self.assertNotIn("line 3 of src/core.py", out, args)
+        live = rid_for(7, second[7])
+        self.assertNotIn("not found", self.mgr.recall(p2.conv, {"id": live}, max_idx=lu2, max_tokens=4000))
+
+    def test_tree_map_does_not_show_the_abandoned_branch(self):
+        first, second = branch_pair()
+        self.prepared(first)
+        p2, lu2 = self.prepared(second)
+        out = self.mgr.recall(p2.conv, {"mode": "tree"}, max_idx=lu2, max_tokens=4000)
+        self.assertIn("docs/live.md", out, out)
+        self.assertNotIn("docs/dead.md", out, "la mappa della sessione mostra una scrittura del ramo abbandonato")
+
+
+class TestArchiveConsultationKeepsTheIndexCut(Base):
+    """Senza una richiesta in corso (`cur_chain` vuota: MCP in sola lettura, banco, chiamata diretta)
+    l'ambito resta quello di prima, il taglio per indice: la correzione non cambia la consultazione
+    esplicita dell'archivio."""
+
+    def test_empty_chain_falls_back_to_the_index_cut(self):
+        first, second = branch_pair()
+        p1, _ = self.prepared(first)
+        p2, lu2 = self.prepared(second)
+        dead = rid_for(7, first[7])
+        self.store.set_chain([])
+        self.assertNotIn("not found", self.mgr.recall(p2.conv, {"id": dead}, max_idx=lu2, max_tokens=4000))
+        self.assertIn("not found", self.mgr.recall(p2.conv, {"id": dead}, max_idx=4, max_tokens=4000))
 
 
 if __name__ == "__main__":

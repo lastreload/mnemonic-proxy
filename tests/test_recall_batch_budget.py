@@ -35,12 +35,23 @@ def run_batch(args, *, filler=26000, rounds=None, proxy_cls=Proxy, ceiling=6000,
 
         eng = FakeEngine(policy, n_ctx=32768)
         store = core.Store(':memory:')
+
+        class Declared(proxy_cls):
+            """L'archivio del banco è popolato a mano: questi id SONO i blocchi del prefisso inviato in
+            questa richiesta (le uscite mascherate della traccia reale), e l'ambito del recall è
+            l'appartenenza al prefisso (core.chain_ok), ricalcolato a ogni prepare. Qui si dichiarano."""
+
+            def _prepare(self, req, hint, emit):
+                p = super()._prepare(req, hint, emit)
+                store.set_chain([(r['rid'], 0) for r in ROWS], replace=False)
+                return p
+
         try:
             cfg = core.Config(recall_struct=True, recall_flex=True, recall_multi=True, window=32768,
                               response_floor=4096, slot_save=False, recall_max_tokens=ceiling,
                               window_guard=guard, max_recall_rounds=max_rounds)
             tc = core.TokenCounter(chars_per_token=cpt)
-            px = proxy_cls(cfg, Upstream(eng.start()), store, core.Journal(str(pathlib.Path(d, 'j'))), tc)
+            px = Declared(cfg, Upstream(eng.start()), store, core.Journal(str(pathlib.Path(d, 'j'))), tc)
             history = [{'role': 'system', 'content': 'You are an assistant.' + ' x' * filler},
                        {'role': 'user', 'content': 'Check rounds 18 and 24 for 0726.'}]
             req = {'model': 'm', 'messages': history, 'max_tokens': 4096}

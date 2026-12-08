@@ -121,12 +121,23 @@ class TestFakeEnginePaging(unittest.TestCase):
             eng = FakeEngine(policy, flavor='strata', n_ctx=window)
             url = eng.start()
             store = core.Store(':memory:')
+
+            class Declared(Proxy):
+                """L'uscita del banco è archiviata a mano: è il blocco mascherato del prefisso inviato in
+                questa richiesta, e l'ambito del recall è l'appartenenza al prefisso (core.chain_ok),
+                ricalcolato a ogni prepare. Qui si dichiara, senza toccare il prefisso fisico."""
+
+                def _prepare(self, req, hint, emit):
+                    p = super()._prepare(req, hint, emit)
+                    store.set_chain([(RID, 0)], replace=False)
+                    return p
+
             try:
                 cfg = core.Config(recall_struct=True, recall_flex=True, recall_multi=True,
                                   window=window, reserve=2048, response_floor=4096, slot_save=False)
                 # Match the high token density of the actual numeric JSON without an optional tokenizer dependency.
                 tc = core.TokenCounter(chars_per_token=len(case['text']) / case['tokens'])
-                proxy = Proxy(cfg, Upstream(url), store, core.Journal(str(pathlib.Path(d) / 'j.jsonl')), tc)
+                proxy = Declared(cfg, Upstream(url), store, core.Journal(str(pathlib.Path(d) / 'j.jsonl')), tc)
                 history = [{'role': 'system', 'content': 'You are an assistant.' + ' x' * filler},
                            {'role': 'user', 'content': 'Read the archived output.'}]
                 # Archive under the conversation produced by prepare, without changing its physical prefix.
