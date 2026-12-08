@@ -1,0 +1,14 @@
+{
+ "off": {
+  "active_tokens_est": 2330,
+  "cause": null,
+  "invalidated": 0,
+  "state_tokens": 0
+ },
+ "on": {
+  "active_tokens_est": 2138,
+  "cause": "altro",
+  "invalidated": 242,
+  "state_tokens": 247
+ }
+}

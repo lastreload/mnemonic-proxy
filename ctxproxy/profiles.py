@@ -467,7 +467,7 @@ class ProfileProxy:
                                % (model, "; ".join(e for e, _ in problems)), "invalid_profile_window")
 
     @managed_chat
-    def chat(self, req: dict, hint: str | None = None, emit=None):
+    def chat(self, req: dict, hint: str | None = None, emit=None, twin: str | None = None):
         try:
             model, spec, used_default = self.resolve(req.get("model"))
         except ProfileError as e:
@@ -490,7 +490,7 @@ class ProfileProxy:
                                      profile=spec.name)
                 self.journal.log("model_profile", model=model, profile=spec.name, default=used_default,
                                  window=child.cfg.window)
-                return child.chat(routed, hint, emit)
+                return child.chat(routed, hint, emit, twin)
             except ProfileError as e:
                 self.journal.log("model_profile_refused", model=model, status=e.status, error=e.message[:300])
                 return _error(e)

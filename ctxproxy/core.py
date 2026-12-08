@@ -35,6 +35,7 @@ from .savedstate import state_available
 from .toolheads import EVENT as TOOL_HEADS_EVENT, fingerprint as tools_fingerprint, payload as tool_heads_payload
 from .window import find_guard, notes_source, labeled_chat
 from .tooldefs import ToolShortener
+from . import twin as twinp
 
 # Nomi degli strumenti del proxy (0.2.0: neutri rispetto al motore). Le conversazioni nate prima della 0.2.0 tengono i
 # nomi vecchi (strata_recall / strata_tools): il nome entra nel prefisso stabile del prompt (elenco strumenti e
@@ -397,6 +398,18 @@ class Config:
     # ENGINES-RESULT.md. Used only to check that a state file fits in the free RAM before the saved-state
     # options are switched on by themselves: a floor, not a promise, which is why it is a field.
     state_kb_per_token: float = 19.5
+    # ---- 0.3.39 twin protocol v1 (twin.py, docs/twin-protocol.md) ----------------------------------------
+    # Extra functions for TWIN models: models trained (or fine-tuned) on the proxy's own marker dialect.
+    # Everything is OPT-IN and per conversation: with twin_protocol empty and no accepted handshake header
+    # the physical prompt is byte-identical to 0.3.38 (tests/test_default_identity.py,
+    # tests/test_twin_identity.py). A non-twin model never sees a single character of difference.
+    twin_protocol: str = ""              # "v1" = on for NEW conversations; anything else = off + journal event
+    twin_accept_header: bool = False     # accept the "X-Mnemonic-Twin: v1" request header as a handshake
+    twin_index_max_tokens: int = 1200    # ceiling of the hidden-block index (oldest lines are dropped first)
+    twin_facts_max_tokens: int = 800     # ceiling of the facts register
+    twin_keywords: int = 4               # rare terms per placeholder (0 = none, 5 = maximum)
+    twin_budget_bucket: int = 5          # percentage points of the budget line's quantization (prefix cache)
+    twin_strip_marks: bool = False       # remove the model's own marks from the text sent to the CLIENT
 
     @classmethod
     def from_dict(cls, d: dict) -> "Config":
@@ -895,6 +908,11 @@ CREATE TABLE IF NOT EXISTS kv(k TEXT PRIMARY KEY, v TEXT);
 CREATE TABLE IF NOT EXISTS drops(conv TEXT, idx INT, created REAL, PRIMARY KEY(conv, idx));
 CREATE TABLE IF NOT EXISTS fileops(conv TEXT, idx INT, call_id TEXT, op TEXT, path TEXT, outcome TEXT, rid_args TEXT,
     rid_out TEXT, head TEXT, PRIMARY KEY(conv, idx, call_id));
+CREATE TABLE IF NOT EXISTS twin_facts(id INTEGER PRIMARY KEY AUTOINCREMENT, conv TEXT, key TEXT, value TEXT,
+    src TEXT, idx INT, created REAL, active INT DEFAULT 1);
+CREATE INDEX IF NOT EXISTS twin_facts_conv ON twin_facts(conv, key);
+CREATE TABLE IF NOT EXISTS twin_marks(conv TEXT, rid TEXT, kind TEXT, idx INT, created REAL,
+    PRIMARY KEY(conv, rid, kind));
 """
 # Ricerca (GPT-ANSWER3 §ricerca): indice FTS5 a contenuto esterno sull'archivio, aggiornato da trigger.
 FTS_SCHEMA = """
@@ -902,6 +920,7 @@ CREATE VIRTUAL TABLE IF NOT EXISTS archive_fts USING fts5(content, content='arch
     tokenize='unicode61 remove_diacritics 2');
 CREATE TRIGGER IF NOT EXISTS archive_ai AFTER INSERT ON archive BEGIN
     INSERT INTO archive_fts(rowid, content) VALUES (new.rowid, new.content); END;
+CREATE VIRTUAL TABLE IF NOT EXISTS archive_vocab USING fts5vocab(archive_fts, 'row');
 """
 MIGRATIONS = ["ALTER TABLE masks ADD COLUMN saved INT", "ALTER TABLE segments ADD COLUMN pins_msg TEXT"]
 
@@ -1195,6 +1214,57 @@ class Store:
         with self.lock:
             return self.db.execute("SELECT 1 FROM chains WHERE conv=? LIMIT 1", (conv,)).fetchone() is not None
 
+    # ---------- twin protocol v1 (twin.py) ----------
+    def twin_facts(self, conv: str, active_only: bool = True):
+        """-> [(id, key, value, src, idx, created, active)] ordered by key (stable prefix)."""
+        with self.lock:
+            return self.db.execute("SELECT id, key, value, src, idx, created, active FROM twin_facts WHERE conv=?" +
+                                   (" AND active=1" if active_only else "") + " ORDER BY key, id", (conv,)).fetchall()
+
+    def twin_fact_seen(self, conv: str, idx: int, key: str, value: str, src: str) -> bool:
+        """Has this exact mark (same message, same triple) already been applied? Keeps the scan idempotent."""
+        with self.lock:
+            return self.db.execute("SELECT 1 FROM twin_facts WHERE conv=? AND idx=? AND key=? AND value=? AND src=? "
+                                   "LIMIT 1", (conv, idx, key, value, src)).fetchone() is not None
+
+    def twin_add_fact(self, conv: str, key: str, value: str, src: str, idx: int) -> tuple:
+        """Record a fact in force. A fact with the same key replaces the previous one, which stays in the
+        archive with active=0 (nothing is ever deleted). -> (new id, number of superseded rows)."""
+        with self.lock:
+            n = self.db.execute("UPDATE twin_facts SET active=0 WHERE conv=? AND key=? AND active=1",
+                                (conv, key)).rowcount
+            cur = self.db.execute("INSERT INTO twin_facts(conv, key, value, src, idx, created, active) "
+                                  "VALUES(?,?,?,?,?,?,1)", (conv, key, value, src, idx, time.time()))
+            return cur.lastrowid, max(0, n or 0)
+
+    def twin_marks(self, conv: str) -> dict:
+        """-> {rid: kind} for the drop/failed marks accepted in this conversation."""
+        with self.lock:
+            return {rid: kind for rid, kind in
+                    self.db.execute("SELECT rid, kind FROM twin_marks WHERE conv=?", (conv,)).fetchall()}
+
+    def twin_add_mark(self, conv: str, rid: str, kind: str, idx: int) -> bool:
+        """-> True when the mark is new (so the caller logs it once)."""
+        with self.lock:
+            cur = self.db.execute("INSERT OR IGNORE INTO twin_marks(conv, rid, kind, idx, created) VALUES(?,?,?,?,?)",
+                                  (conv, rid, kind, idx, time.time()))
+            return bool(cur.rowcount)
+
+    def term_docs(self, terms: list[str]) -> dict:
+        """Document frequency of the given terms over the FTS index ALREADY built on the archive.
+
+        ``archive_vocab`` is an fts5vocab view of ``archive_fts``: no new index, no new model, just the term
+        statistics SQLite keeps for bm25. A term the index does not know gets 0.
+        """
+        if not self.fts or not terms:
+            return {}
+        with self.lock:
+            try:
+                rows = self._in("SELECT term, doc FROM archive_vocab WHERE term IN (?)", list(terms))
+            except sqlite3.OperationalError:
+                return {}
+        return {t: int(d or 0) for t, d in rows}
+
     def stats(self, conv: str) -> dict:
         with self.lock:
             a = self.db.execute("SELECT count(*), coalesce(sum(tokens),0) FROM archive WHERE conv=?", (conv,)).fetchone()
@@ -1229,6 +1299,7 @@ class Prepared:
     # reso + schemi COMPLETI dei caricati. `tools` sopra resta la lista RESA nel prompt, cioè quella che contano
     # la finestra, la stima e l'invalidazione. None = separazione non attiva (nessun campo nuovo nel corpo).
     grammar_tools: list | None = None
+    twin: str = ""                     # twin protocol version in force in this conversation ("" = off)
 
 
 class Manager:
@@ -1255,6 +1326,13 @@ class Manager:
         self.question = ""           # ultima domanda dell'utente (recall_leaf_select), impostata dal server
         # ProfileProxy sets the concrete model here. Empty preserves the legacy hashes and conversation ids.
         self.conversation_namespace = ""
+        # twin protocol v1: version in force in the CURRENT conversation ("" = off), state block and keyword
+        # cache of the current request. All set by prepare; nothing is read anywhere else.
+        self.twin = ""
+        self._twin_state = ""
+        self._twin_keys: dict = {}       # rid -> keywords already computed in this request
+        self._twin_super: dict = {}      # rid -> rid that superseded it, in this request
+        self._twin_prov: dict = {}       # rid -> provenance, in this request
 
     def L(self, it: str, en: str) -> str:
         """Testo nella lingua della conversazione corrente."""
@@ -1283,6 +1361,109 @@ class Manager:
         rich = bool(self.cfg.rich_receipts) and not existed
         self.store.kv_set(key, "rich" if rich else "plain")
         return rich
+
+    # ---------- twin protocol v1 ----------
+    def twin_mode(self, conv: str, existed: bool, header=None) -> str:
+        """Protocol version in force for this conversation: ``"v1"`` or ``""``.
+
+        Same rule as the language and the receipts: the choice is made at the FIRST request and remembered
+        (kv), so a conversation already archived never changes prefix. A conversation that has an archive but
+        no recorded choice was born before the protocol existed and stays off forever.
+
+        Handshake: ``Config.twin_protocol`` (global or per profile) or, with ``twin_accept_header`` on, the
+        ``X-Mnemonic-Twin`` request header. An unknown value = protocol off plus one journal event.
+        """
+        key = twinp.KV_PREFIX + conv
+        v = self.store.kv_get(key)
+        if v is not None:
+            return twinp.VERSION if v == twinp.VERSION else ""
+        mode, source = "", ""
+        want = str(self.cfg.twin_protocol or "").strip()
+        if want:
+            mode, source = twinp.normalize(want), "config"
+            if not mode:
+                self.journal.log("twin_unknown_version", conv=conv, source="config", value=want[:40],
+                                 known=[twinp.VERSION],
+                                 note="twin_protocol: unknown version; the protocol stays off")
+        if not mode and self.cfg.twin_accept_header and str(header or "").strip():
+            mode, source = twinp.normalize(header), "header"
+            if not mode:
+                self.journal.log("twin_unknown_version", conv=conv, source="header", value=str(header)[:40],
+                                 known=[twinp.VERSION],
+                                 note="%s: unknown version; the protocol stays off" % twinp.HEADER)
+        if mode and existed:
+            # The conversation predates this choice: its prefix must not change under it.
+            self.journal.log("twin_legacy_conversation", conv=conv, version=mode, source=source,
+                             note="conversation already archived without the protocol: it stays off")
+            mode = ""
+        self.store.kv_set(key, mode or twinp.OFF)
+        if mode:
+            self.journal.log("twin_on", conv=conv, version=mode, source=source)
+        return mode
+
+    @staticmethod
+    def twin_prov(role: str, text: str, name: str = "") -> str:
+        """Provenance of an archived block, from its role and its own text. Deterministic, no semantics.
+
+        ``tool`` -> ``tool_error`` when :func:`outcome` reads a failure in the text, else ``tool_verified``;
+        ``user`` -> ``user``; ``assistant`` and its reasoning/arguments -> ``assistant``; a block the proxy
+        itself generated (handoff notes) -> ``note``. ``pin`` is used only by the pins block.
+        """
+        if role == "tool":
+            return "tool_error" if outcome(name or "", text or "") == "fallito" else "tool_verified"
+        if role == "user":
+            return "user"
+        return "assistant"
+
+    def twin_keywords(self, rid: str, text: str) -> list:
+        """The rarest terms of a block (``twin_keywords``), memoized for the current request."""
+        n = max(0, min(5, int(getattr(self.cfg, "twin_keywords", 0) or 0)))
+        if not n or not text:
+            return []
+        if rid in self._twin_keys:
+            return self._twin_keys[rid]
+        cand = twinp.terms_of(text)
+        if not cand:
+            self._twin_keys[rid] = []
+            return []
+        # Only the terms of THIS block are ever asked for, and only their frequency comes back: no text of
+        # another conversation can reach the prompt through this path.
+        probe = sorted(cand, key=lambda t: (-cand[t], t))[:400]
+        df = self.store.term_docs(probe)
+        out = twinp.keywords(text, lambda t: df.get(t, 0), n)
+        self._twin_keys[rid] = out
+        return out
+
+    def twin_supersede(self, msgs: list) -> dict:
+        """``{rid of a tool output: rid of the output that superseded it}`` for the whole client history.
+
+        Deterministic criterion only (:func:`ctxproxy.twin.supersede_key`): the same normalized path, or the
+        same command run by the same tool. The id recorded is the MOST RECENT observation of that resource.
+        An operation whose outcome reads as a failure never supersedes anything (it observed nothing new),
+        and a resource we cannot identify is never marked.
+        """
+        calls, seen = {}, {}
+        out: dict = {}
+        for i, m in enumerate(msgs):
+            if m.get("role") == "assistant":
+                calls.update(call_info(m))
+                continue
+            if m.get("role") != "tool":
+                continue
+            info = calls.get(m.get("tool_call_id"))
+            if not info:
+                continue
+            key = twinp.supersede_key(info["name"], info["path"], info["cmd"])
+            if key is None:
+                continue
+            text = content_text(m.get("content"))
+            rid = rid_for(i, m)
+            if outcome(info["name"], text) == "fallito":
+                continue                      # a failed re-read/re-run is not a newer version of anything
+            for older in seen.get(key, ()):
+                out[older] = rid
+            seen.setdefault(key, []).append(rid)
+        return out
 
     # ---------- stima ----------
     def piece_tokens(self, text: str) -> int:
@@ -1367,9 +1548,23 @@ class Manager:
         return self.tools_tokens(tools) + sum(per) + 3, per
 
     # ---------- costruzione del prompt fisico ----------
-    def out_placeholder(self, info: dict | None, orig: str, n: int, rid: str, rid_args: str | None = None) -> str:
+    def out_placeholder(self, info: dict | None, orig: str, n: int, rid: str, rid_args: str | None = None,
+                        kind: str = "tool", superseded: str = "") -> str:
         """Segnaposto di un'uscita nascosta: ricevuta tipizzata (paging.typed_receipt) o, se il tipo non è
-        riconosciuto o l'opzione è spenta, l'inizio vero dell'uscita. Funzione pura: stesso pezzo -> stesso testo."""
+        riconosciuto o l'opzione è spenta, l'inizio vero dell'uscita. Funzione pura: stesso pezzo -> stesso testo.
+
+        Twin protocol v1 on: the same information in the compact structured form the twin model is trained on
+        (``<|mem …|>``), with provenance, keywords and, when the criterion is certain, ``superseded``. The id
+        is the same archive id, so ``recall id=…`` works unchanged from the new form.
+        """
+        if self.twin:
+            name = (info or {}).get("name") or ""
+            prov = self.twin_prov("tool" if kind == "tool" else "assistant", orig, name)
+            # `src` quotes the call's own arguments (a path, a command). twin.quote is the stronger guarantee
+            # here than the escape: any value containing "|" is quoted AND its pipes are encoded, so foreign
+            # text inside a field can neither close the marker nor open a new one.
+            return twinp.mem(rid, kind, n, prov, src=origin_text(info, "en") if info else "",
+                             keys=self.twin_keywords(rid, orig), superseded=superseded)
         if self.cfg.typed_receipts:
             failed = outcome((info or {}).get("name") or "", orig) == "fallito"
             kind, rec = typed_receipt(info, orig, failed, rid_args, self.rn, self.lang, self.rich)
@@ -1386,15 +1581,26 @@ class Manager:
                 return seg, cut_idx, notes_msg, kind, bool(segs)
         return None, 0, None, None, bool(segs)
 
-    def build(self, msgs: list, hs: list[str], start: int, notes_msg: str | None, pins_msg: str | None = None):
-        """-> (fisico, origine) dove origine[j] = indice client del messaggio fisico j, o None (testa/interni)."""
+    def build(self, msgs: list, hs: list[str], start: int, notes_msg: str | None, pins_msg: str | None = None,
+              twin_state: str | None = None):
+        """-> (fisico, origine) dove origine[j] = indice client del messaggio fisico j, o None (testa/interni).
+
+        Twin protocol v1 on: the constant handshake line opens the proxy's own block, every content the proxy
+        did NOT write is neutralized (``twin.neutralize``), and ``twin_state`` (index + facts + budget) is
+        appended as the last message, which is the end of the stable prefix.
+        """
         masks = self.store.masks_for(hs[start:] + [h + THINK_SUFFIX for h in hs[start:]]
                                      + [h + ARGS_SUFFIX for h in hs[start:]] + [h + DROP_SUFFIX for h in hs[start:]])
         inserts = self.store.inserts_for(hs[start:] + [h + AUTO_SUFFIX for h in hs[start:]])
+        if twin_state is None:
+            twin_state = self._twin_state        # set once per request by prepare, after the final estimate
+        sup = self.twin_supersede(msgs) if self.twin else {}
         phys, origin = [], []
         if notes_msg is not None:
             if msgs and msgs[0].get("role") in ("system", "developer"):
-                phys.append(msgs[0]); origin.append(0)
+                phys.append(self._twin_safe(msgs[0])); origin.append(0)
+            if self.twin:
+                phys.append({"role": "user", "content": twinp.HANDSHAKE}); origin.append(None)
             if pins_msg:
                 phys.append({"role": "user", "content": pins_msg}); origin.append(None)
             # Keep the existing segment frame recognizable to clients and tests.
@@ -1402,6 +1608,13 @@ class Manager:
             labeled = frame + "\n" + self.L(NOTES_PROVENANCE, NOTES_PROVENANCE_EN) + (text if newline else "")
             phys.append({"role": "user", "content": labeled})
             origin.append(None)
+        elif self.twin:
+            # Segment 0: the handshake opens the proxy's block right after the client's system message, so it
+            # is a CONSTANT at a fixed position and never invalidates anything after the first request.
+            if msgs and msgs[0].get("role") in ("system", "developer") and start == 0:
+                phys.append(self._twin_safe(msgs[0])); origin.append(0)
+                start = max(start, 1)
+            phys.append({"role": "user", "content": twinp.HANDSHAKE}); origin.append(None)
         strip = None
         pend_notes = {}
         calls: dict = {}          # tool_call_id -> call_info (provenienza delle uscite)
@@ -1411,6 +1624,10 @@ class Manager:
             m = msgs[i]
             if i < hidden_to:
                 continue
+            if self.twin:
+                # Security: anything the proxy did not write is neutralized BEFORE any composition, so no
+                # user text, tool output, file or web content can impersonate a message of the proxy.
+                m = self._twin_safe(m)
             if m.get("role") == "assistant":
                 calls.update(call_info(m))
                 if m.get("tool_calls"):
@@ -1420,6 +1637,8 @@ class Manager:
             if dk and is_human_user(m):
                 end = self.exchange_end(msgs, i)
                 fx = self.exchange_receipts(msgs, i, end, self.lang)
+                if self.twin:
+                    fx = twinp.neutralize(fx)   # the receipts quote the calls' own arguments
                 n_hidden = sum(self.msg_tokens(x, False) for x in msgs[i + 1:end])
                 m = {**m, "content": self._image_note(content_text(m.get("content"))) +
                      self.L(DROP_NOTE, DROP_NOTE_EN).format(n=n_hidden, fx=fx or self.L("nessuna chiamata", "no calls"),
@@ -1435,12 +1654,15 @@ class Manager:
                 info = calls.get(m.get("tool_call_id"))
                 orig = content_text(msgs[i].get("content"))
                 m = {**m, "content": self.out_placeholder(info, orig, mk[1], mk[0],
-                                                          call_aid.get(m.get("tool_call_id")))}
+                                                          call_aid.get(m.get("tool_call_id")),
+                                                          superseded=sup.get(mk[0], ""))}
             if m.get("role") == "tool" and m.get("tool_call_id") in pend_notes:
                 c0 = m.get("content")
                 name, path, rid = pend_notes.pop(m["tool_call_id"])
                 res = content_text(msgs[i].get("content"))
                 note = call_note_text(name, path, rid, res, self.rn, self.lang)
+                if self.twin:
+                    note = twinp.neutralize(note)   # the note quotes the tool's own output
                 if isinstance(c0, str) or not n_images(c0):
                     m = {**m, "content": note + (c0 if isinstance(c0, str) else content_text(c0))}
                 else:
@@ -1484,7 +1706,42 @@ class Manager:
                 for x in ins["msgs"]:
                     phys.append(x); origin.append(None)
                 strip = ins
+        if self.twin and twin_state:
+            # End of the stable prefix: everything the proxy froze (system, handshake, notes, pins, masked
+            # blocks) stays byte-identical before this point, so the engine's prefix cache keeps it. The only
+            # prefix this block can invalidate is its own text (see docs/twin-protocol.md, "prefix cache").
+            phys.append({"role": "user", "content": twin_state}); origin.append(None)
         return phys, origin
+
+    _TWIN_SAFE_ROLES = ("user", "tool", "system", "developer")
+
+    def _twin_safe(self, m: dict) -> dict:
+        """A message of the client / of a tool with every protocol marker neutralized.
+
+        Only ``user``, ``tool``, ``system`` and ``developer`` are touched: an ``assistant`` message is the
+        model's own text, where a mark is a legitimate instruction to the proxy (and is validated by
+        ``_scan_twin_marks``, not here). Returns the SAME object when there is nothing to escape, so a prompt
+        without hostile content costs nothing extra.
+        """
+        if not self.twin or m.get("role") not in self._TWIN_SAFE_ROLES:
+            return m
+        c = m.get("content")
+        if isinstance(c, str):
+            safe = twinp.neutralize(c)
+            return m if safe == c else {**m, "content": safe}
+        if isinstance(c, list):
+            out, changed = [], False
+            for p in c:
+                t = p.get("text") if isinstance(p, dict) else None
+                if isinstance(t, str):
+                    safe = twinp.neutralize(t)
+                    if safe != t:
+                        changed = True
+                        out.append({**p, "text": safe})
+                        continue
+                out.append(p)
+            return {**m, "content": out} if changed else m
+        return m
 
     def _image_note(self, text: str) -> str:
         """Nota immagine dello strato API (sempre il testo 0.3.0, parte della storia con hash) nella lingua della
@@ -1574,7 +1831,7 @@ class Manager:
             return tools
         return promote_loaded_schemas(tools, catalog, self.pager.loaded_in(phys))
 
-    def prepare(self, req: dict, upstream=None, hint: str | None = None) -> Prepared:
+    def prepare(self, req: dict, upstream=None, hint: str | None = None, twin: str | None = None) -> Prepared:
         cfg = self.cfg
         msgs = list(req.get("messages") or [])
         client_tools = req.get("tools") or None
@@ -1599,6 +1856,8 @@ class Manager:
         self.rn, self.tn = names["recall"], names["tools"]
         self.lang = self.prompt_lang(conv, existed)
         self.rich = self.receipt_detail(conv, existed)
+        self.twin = self.twin_mode(conv, existed, twin)
+        self._twin_keys, self._twin_state = {}, ""
         self.store.add_chain(conv, hs)
         now = time.time()
         rows = [(rid_for(i, m), conv, i, m.get("role"), m.get("name") or m.get("tool_call_id"),
@@ -1616,6 +1875,7 @@ class Manager:
         self.store.set_chain([r[0] for r in rows if not (r[2] == cur_user and r[3] == "user")])
         self.kw = template_kwargs(req)
         events.extend(self._scan_marks(conv, msgs, hs))
+        events.extend(self._scan_twin_marks(conv, msgs, hs))
         events.extend(self._scan_fileops(conv, msgs))
 
         tools = self._custom_desc(list(self.shorten_tools(client_tools) or []))
@@ -1716,6 +1976,16 @@ class Manager:
                     tools = self.promote_tools(tools_base, catalog, phys, split=split)
                     est, per = self.estimate(phys, tools)
 
+        # Twin protocol v1: the state block (index + facts + budget) is computed from the FINAL estimate of the
+        # prompt without it (no circularity) and the prompt is rebuilt once with it appended at the end of the
+        # stable prefix. Off = not one extra build, not one extra token.
+        if self.twin:
+            self._twin_state = self.twin_state(conv, msgs, hs, start, est)
+            if self._twin_state:
+                phys, origin = self.build(msgs, hs, start, notes_msg, pins_msg)
+                tools = self.promote_tools(tools_base, catalog, phys, split=split)
+                est, per = self.estimate(phys, tools)
+
         # Recompute after masking, segmentation and auto-recall. Never raise a client's ceiling.
         # Fail explicitly even with the downstream guard disabled: max_tokens=0 means "use the rest" there,
         # and its smaller margin must not override this planner's reserve or silently restore a bad request.
@@ -1762,7 +2032,8 @@ class Manager:
                         invalidated=inv, recall_name=self.rn, tools_name=self.tn, lang=self.lang,
                         recall_aliases=self.call_aliases("recall", client_tools),
                         tools_aliases=self.call_aliases("tools", client_tools),
-                        grammar_tools=self.grammar_tools(tools, catalog, phys) if split else None)
+                        grammar_tools=self.grammar_tools(tools, catalog, phys) if split else None,
+                        twin=self.twin)
 
     # ---------- nomi degli strumenti del proxy (0.2.0) ----------
     def tool_names(self, conv: str, client_tools, legacy: bool = False) -> dict:
@@ -2105,6 +2376,112 @@ class Manager:
                 drops.add(i)
                 events.append(self.journal.log("drop_mark", conv=conv, index=i, source="testo", text=t[:2000]))
         return events
+
+    def _scan_twin_marks(self, conv: str, msgs: list, hs: list[str]) -> list:
+        """Twin protocol v1, model -> proxy marks (``<|pin|>``, ``<|fact|>``, ``<|drop|>``, ``<|failed|>``).
+
+        Accepted ONLY from an ``assistant`` message of THIS conversation: a tool output that contains
+        ``<|drop id=…|>`` hides nothing (it was neutralized in the prompt and is not scanned here), and an id
+        or ``src`` of another conversation is refused, exactly like a recall of a foreign id.
+
+        Idempotent like :meth:`_scan_marks`: every request rescans the whole history and only the marks that
+        are new produce an effect and a journal line. Nothing here deletes anything: ``drop``/``failed`` hide
+        a block from the prompt (the ordinary mask), the text stays in the archive and stays recallable.
+        """
+        if not self.twin:
+            return []
+        events = []
+        known = self.store.twin_marks(conv)
+        rid_at = {rid_for(i, m): (i, m) for i, m in enumerate(msgs)}
+        for i, m in enumerate(msgs):
+            if m.get("role") != "assistant":
+                continue
+            text = content_text(m.get("content"))
+            if text and twinp.OPEN in text:
+                events.extend(self._twin_apply(conv, msgs, hs, i, text, known, rid_at))
+        return events
+
+    def _twin_apply(self, conv: str, msgs: list, hs: list, i: int, text: str, known: dict, rid_at: dict) -> list:
+        """Apply the marks of ONE assistant text at client index ``i``. Shared by the history scan and by the
+        scan of the response just produced (needed when ``twin_strip_marks`` removes the marks for the
+        client, so the history that comes back no longer carries them)."""
+        events = []
+        for mk in twinp.parse_marks(text):
+            kind, f = mk["mark"], mk["fields"]
+            if kind == "fact":
+                events.extend(self._twin_fact(conv, i, f))
+                continue
+            if kind == "pin":
+                events.extend(self._twin_pin(conv, i, f))
+                continue
+            # drop / failed: hide an archived block from the prompt
+            rid = (f.get("id") or "").strip().removeprefix("recall:")
+            row = self.store.get(rid, conv) if rid else None
+            if row is None:
+                events.append(self.journal.log("twin_mark_refused", conv=conv, index=i, mark=kind,
+                                               id=rid[:40], reason="id not in this conversation"))
+                continue
+            pos = rid_at.get(rid)
+            if pos is None or pos[1].get("role") != "tool" or pos[0] >= len(hs):
+                events.append(self.journal.log("twin_mark_refused", conv=conv, index=i, mark=kind, id=rid,
+                                               reason="only a tool output of the current history can be hidden"))
+                continue
+            if known.get(rid) == kind:
+                continue
+            j, tm = pos
+            self.store.add_masks([(hs[j], conv, j, rid, self.msg_tokens(tm, False), time.time())])
+            self.store.twin_add_mark(conv, rid, kind, i)
+            known[rid] = kind
+            events.append(self.journal.log("twin_mark", conv=conv, index=i, mark=kind, id=rid, target=j,
+                                           tokens=self.msg_tokens(tm, False),
+                                           note="hidden from the prompt; the text stays in the archive"))
+        return events
+
+    def twin_response_marks(self, conv: str, msgs: list, hs: list, text: str) -> list:
+        """Marks of the answer the model has just produced, at the index it will occupy in the client's
+        history. Same validation and same idempotency as the history scan: when the client sends the message
+        back, the scan finds the marks already applied and does nothing."""
+        if not self.twin or not text or twinp.OPEN not in text:
+            return []
+        rid_at = {rid_for(i, m): (i, m) for i, m in enumerate(msgs)}
+        return self._twin_apply(conv, msgs, hs, len(msgs), text, self.store.twin_marks(conv), rid_at)
+
+    def _twin_fact(self, conv: str, i: int, f: dict) -> list:
+        """One ``<|fact key=… value=… src=…|>``. The citation is MANDATORY: a fact without a ``src`` that
+        resolves inside this conversation is refused and written to the journal."""
+        key, value, src = (f.get("key") or "").strip(), (f.get("value") or "").strip(), \
+            (f.get("src") or "").strip().removeprefix("recall:")
+        if not key or not value:
+            return [self.journal.log("twin_fact_refused", conv=conv, index=i, key=key[:60],
+                                     reason="key and value are both required")]
+        if not src:
+            return [self.journal.log("twin_fact_refused", conv=conv, index=i, key=key[:60],
+                                     reason="missing src: a fact must cite the block it comes from")]
+        if self.store.get(src, conv) is None:
+            return [self.journal.log("twin_fact_refused", conv=conv, index=i, key=key[:60], src=src[:40],
+                                     reason="src not in this conversation")]
+        if self.store.twin_fact_seen(conv, i, key, value, src):
+            return []
+        fid, replaced = self.store.twin_add_fact(conv, key, value, src, i)
+        return [self.journal.log("twin_fact", conv=conv, index=i, id=fid, key=key[:60],
+                                 tokens=self.tc.count(value), src=src, replaced=replaced)]
+
+    def _twin_pin(self, conv: str, i: int, f: dict) -> list:
+        """One ``<|pin id=…|>`` (the archived text of that block) or ``<|pin text="…"|>`` (that literal text).
+        Reuses the existing pins: the same table, the same block, the same ceiling."""
+        text = (f.get("text") or "").strip()
+        if not text:
+            rid = (f.get("id") or "").strip().removeprefix("recall:")
+            row = self.store.get(rid, conv) if rid else None
+            if row is None:
+                return [self.journal.log("twin_mark_refused", conv=conv, index=i, mark="pin", id=rid[:40],
+                                         reason="id not in this conversation")]
+            text = head_text(row[5] or "", 2000)
+        if not text or self.store.has_pin(conv, i, text):
+            return []
+        pid = self.store.add_pin(conv, i, text)
+        return [self.journal.log("pin", conv=conv, id=pid, index=i, source="twin", text=text,
+                                 tokens=self.tc.count(text))]
 
     def _mask_batch(self, conv, msgs, hs, phys, origin, per, est, seg=0):
         cfg = self.cfg
@@ -2572,6 +2949,105 @@ class Manager:
                               over_limit=bool(dropped))
         return "\n".join(head + lines), ev
 
+    # ---------- twin protocol v1: index, facts register, budget ----------
+    def twin_state(self, conv: str, msgs: list, hs: list[str], start: int, est: int) -> str:
+        """The proxy's state block: hidden-block index, facts in force, budget line.
+
+        Deterministic function of the conversation and of ``est`` (the estimate of the physical prompt WITHOUT
+        this block, so there is no circularity): the same request always produces the same text, which is what
+        lets the engine keep its prefix cache.
+        """
+        if not self.twin:
+            return ""
+        hidden = self._hidden_rids(msgs, hs, start)
+        marks = self.store.twin_marks(conv)
+        # The token count of a hidden block must be the SAME number in the index and in its <|mem|>
+        # placeholder: both come from the masks table when there is a mask row for it.
+        all_masks = self.store.masks_for(hs + [h + THINK_SUFFIX for h in hs] + [h + ARGS_SUFFIX for h in hs])
+        tok_by_rid = {rid: n for rid, n in all_masks.values()}
+        blocks = self._twin_blocks(msgs, hidden, marks, tok_by_rid)
+        lines, used, omitted = [], 0, 0
+        cap = max(0, int(getattr(self.cfg, "twin_index_max_tokens", 0) or 0))
+        for b in blocks:                                  # already most recent first
+            line = twinp.index_line(b["id"], b["kind"], b["tok"], b["prov"], b["keys"], b["superseded"])
+            n = self.tc.count(line)
+            if used + n > cap:
+                omitted += 1
+                continue
+            lines.append(line)
+            used += n
+        parts = []
+        idx = twinp.index_block(lines, omitted)
+        if idx:
+            parts.append(idx)
+        facts = self.twin_facts_block(conv)
+        if facts:
+            parts.append(facts)
+        archived = twinp.round_k(sum(b["tok"] for b in blocks))
+        pct = twinp.bucket(100.0 * est / max(1, int(self.cfg.window)), getattr(self.cfg, "twin_budget_bucket", 5))
+        parts.append(twinp.budget(pct, len(blocks), archived))
+        out = "\n".join(parts)
+        self.journal.log("twin_state", conv=conv, hidden=len(blocks), index_lines=len(lines),
+                         index_omitted=omitted, index_tokens=used, used_pct=pct, archived=archived,
+                         tokens=self.tc.count(out), block_hash=H(out)[:16])
+        return out
+
+    def _twin_blocks(self, msgs: list, hidden: set, marks: dict, tok_by_rid: dict | None = None) -> list:
+        """Descriptor of every hidden block of the current history, most recent first.
+
+        One row per archive id that is NOT in the physical prompt: a masked tool output, a masked reasoning or
+        tool-arguments block, or any message before a segment cut. ``prov`` comes from the role and the text
+        (:meth:`twin_prov`); a block the model marked ``failed`` is reported as ``tool_error`` whatever its
+        text says, because the model is the one that observed the failure. ``tok_by_rid`` carries the counts
+        already recorded in the masks table, so the index and the placeholder show the same number.
+        """
+        sup = self.twin_supersede(msgs)
+        toks = tok_by_rid or {}
+        calls: dict = {}
+        rows = []
+        for i, m in enumerate(msgs):
+            role = m.get("role")
+            if role == "assistant":
+                calls.update(call_info(m))
+            cands = [(rid_for(i, m), "msg" if role != "tool" else "tool", role, content_text(m.get("content")))]
+            if role == "assistant":
+                if m.get("reasoning_content"):
+                    cands.append((tid_for(i, m), "think", "assistant", m["reasoning_content"]))
+                if m.get("tool_calls"):
+                    cands.append((aid_for(i, m), "args", "assistant", args_text(m)))
+            for rid, kind, r, text in cands:
+                if rid not in hidden:
+                    continue
+                name = (calls.get(m.get("tool_call_id")) or {}).get("name", "") if kind == "tool" else ""
+                prov = self.twin_prov("tool" if kind == "tool" else (r or ""), text, name)
+                if marks.get(rid) == "failed":
+                    prov = "tool_error"
+                rows.append({"id": rid, "kind": kind, "idx": i,
+                             "tok": int(toks.get(rid, self.tc.count(text or ""))),
+                             "prov": prov, "keys": self.twin_keywords(rid, text or ""),
+                             "superseded": sup.get(rid, "")})
+        rows.sort(key=lambda r: (-r["idx"], r["id"]))
+        return rows
+
+    def twin_facts_block(self, conv: str) -> str:
+        """The facts register: every fact in force, each with its mandatory citation. Over
+        ``twin_facts_max_tokens`` the least recently updated facts are dropped (and counted)."""
+        rows = self.store.twin_facts(conv)
+        if not rows:
+            return ""
+        cap = max(0, int(getattr(self.cfg, "twin_facts_max_tokens", 0) or 0))
+        keep, used, omitted = [], 0, 0
+        for fid, key, value, src, _idx, _created, _active in sorted(rows, key=lambda r: -r[0]):
+            line = twinp.fact_line(key, value, src)
+            n = self.tc.count(line)
+            if used + n > cap:
+                omitted += 1
+                continue
+            keep.append((key, line))
+            used += n
+        keep.sort()                                       # rendered by key: stable between requests
+        return twinp.facts_block([line for _, line in keep], omitted)
+
     # ---------- recall ----------
     def fit_tokens(self, text: str, max_tokens: int, exact: bool = False) -> str:
         """Taglia un testo a max_tokens (conteggio del contatore) con indicazione esplicita.
@@ -2711,7 +3187,35 @@ class Manager:
             except ValueError:
                 args = {"query": args}
         args = args if isinstance(args, dict) else {"query": str(args)}
-        return quote_control_frames(self._recall(conv, args, max_idx, meta, max_tokens))
+        if not self.twin:
+            return quote_control_frames(self._recall(conv, args, max_idx, meta, max_tokens))
+        # Twin protocol v1: the blocks come back with their provenance, and the archived text is neutralized
+        # like any other foreign content (a marker stored in the archive must not come back as a live one).
+        mine: list = [] if meta is None else meta
+        before = len(mine)
+        body = twinp.neutralize(quote_control_frames(self._recall(conv, args, max_idx, mine, max_tokens)))
+        head = self.twin_recall_head(conv, mine[before:])
+        return (head + "\n" + body) if head else body
+
+    def twin_recall_head(self, conv: str, meta: list) -> str:
+        """Provenance header of a recall result: one ``<|mem …|>`` for a single block, an ``<|index|>`` of the
+        returned blocks when there are several. Empty when the engine returned no identified block."""
+        rows = []
+        for e in meta or []:
+            rid = e.get("rid")
+            r = self.store.get(rid, conv) if rid else None
+            if r is None:
+                continue
+            role, text = r[3], r[5] or ""
+            kind = {"tool": "tool", "assistant-reasoning": "think", "assistant-tool-args": "args"}.get(role, "msg")
+            base = "tool" if kind == "tool" else (role or "")
+            rows.append((rid, kind, int(r[6] or 0), self.twin_prov(base, text), self.twin_keywords(rid, text)))
+        if not rows:
+            return ""
+        if len(rows) == 1:
+            rid, kind, tok, prov, keys = rows[0]
+            return twinp.mem(rid, kind, tok, prov, src="", keys=keys)
+        return twinp.index_block([twinp.index_line(*r) for r in rows])
 
     def _recall(self, conv: str, args: dict, max_idx, meta, max_tokens) -> str:
         """Scelta del motore di recall (il risultato passa da quote_control_frames in `recall`)."""

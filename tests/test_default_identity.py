@@ -197,6 +197,27 @@ class TestDefaultIdentity(unittest.TestCase):
         self.assertFalse(c.recall_leaf_select)
         self.assertFalse(c.answer_thinking_after_recall)
         self.assertFalse(c.truncation_guard)
+        # 0.3.39 twin protocol v1: every new option off, so nothing of it can reach a prompt by default
+        self.assertEqual(c.twin_protocol, "")
+        self.assertFalse(c.twin_accept_header)
+        self.assertFalse(c.twin_strip_marks)
+
+    def test_twin_protocol_off_changes_nothing_the_engine_receives(self):
+        """0.3.39: with the twin protocol off the requests the engine gets are identical, byte for byte, to
+        the ones a tree without the protocol sends — and no marker of the protocol appears anywhere."""
+        from ctxproxy import twin
+        with open(GOLDEN, encoding="utf-8") as f:
+            g = json.load(f)
+        text = g["inputs"]["formats"]["yaml"][0]
+        base = server_round(text, n_ctx=131072)
+        explicit_off = server_round(text, {"twin_protocol": "", "twin_accept_header": False}, n_ctx=131072)
+        base.pop("_guard"), base.pop("_exact")
+        explicit_off.pop("_guard"), explicit_off.pop("_exact")
+        self.assertEqual(base, explicit_off)
+        reqs = base["_requests"]
+        for marker in (twin.HANDSHAKE, "<|mem ", "<|index|>", "<|facts|>", "<|budget "):
+            self.assertNotIn(marker, reqs, marker)
+        self.assertNotIn("<\\\\|", reqs, "nothing is escaped when the protocol is off")
 
     def test_recall_and_server_byte_identical_to_0_3_2(self):
         with open(GOLDEN, encoding="utf-8") as f:

@@ -33,6 +33,7 @@ from .lifecycle import Lifecycle, STOP_BODY, StoppingError, managed, managed_cha
 from .paging import guard_msg, is_guarded, receipt_contaminated
 from .render import count_images, redact_images, redact_text, template_kwargs
 from .savedstate import select_model
+from . import twin as twinp
 from .upstream import Upstream, UpstreamError
 from .window import (ALL_BANDS, CALL_ALLOWANCE, FINAL_NOTE_EN, FINAL_NOTE_IT, LIMIT_NOTE_EN, LIMIT_NOTE_IT,
                      NO_ROOM_EN, NO_ROOM_IT, NOTICE_MIN, RESULT_MIN, RESULT_R, SEARCH_BANDS, SearchState,
@@ -134,9 +135,13 @@ class Proxy:
 
     # ------------------------------------------------------------------
     @managed_chat
-    def chat(self, req: dict, hint: str | None = None, emit=None) -> tuple[int, dict, dict]:
+    def chat(self, req: dict, hint: str | None = None, emit=None, twin: str | None = None) -> tuple[int, dict, dict]:
         """-> (status, corpo risposta non-stream, header extra). Con `emit` (callable(chunk_dict|None)) la risposta
-        viene anche trasmessa in streaming chunk per chunk; None = keep-alive."""
+        viene anche trasmessa in streaming chunk per chunk; None = keep-alive.
+
+        twin: value of the X-Mnemonic-Twin request header (twin protocol v1 handshake), honoured only with
+        Config.twin_accept_header on; see ctxproxy/twin.py.
+        """
         router = getattr(self.engine or getattr(self.up, "engine", None), "router_state", None)
         if router is not None:
             # 0.3.7 router mode: model, n_ctx and window are settled before anything is built or sent
@@ -146,7 +151,8 @@ class Proxy:
                 err = self._router_select(router, req, emit)
                 if err is not None:
                     return err
-                return self._chat_off(req, emit) if self.mode == "off" else self._chat_managed(req, hint, emit)
+                return self._chat_off(req, emit) if self.mode == "off" \
+                    else self._chat_managed(req, hint, emit, twin)
         gw = getattr(self.engine, "ctx_state", None) if self.engine is not None else None
         if gw is not None and self.mode != "off":
             # 0.3.8 Ollama / LM Studio: the real context of the model is read before the prompt is built
@@ -156,7 +162,7 @@ class Proxy:
                 err = self._router_select(gw, req, emit, event="engine_refused")
                 if err is not None:
                     return err
-                return self._chat_managed(req, hint, emit)
+                return self._chat_managed(req, hint, emit, twin)
         if self.mode == "off":
             self.lifecycle.check()
             select_model(self.up, req.get("model"))
@@ -164,7 +170,7 @@ class Proxy:
         with self.lock:
             self.lifecycle.check()
             select_model(self.up, req.get("model"))
-            return self._chat_managed(req, hint, emit)
+            return self._chat_managed(req, hint, emit, twin)
 
     def _router_select(self, router, req: dict, emit=None, event: str = "router_refused"):
         from .enginectx import EngineCtxError
@@ -243,15 +249,15 @@ class Proxy:
                   "choices": [{"index": 0, "delta": {}, "finish_reason": r["choices"][0].get("finish_reason")}]})
         return 200, r, {}
 
-    def _prepare(self, req, hint, emit):
+    def _prepare(self, req, hint, emit, twin=None):
         """prepare() può durare (pacchetto mask + ancora, switch con note): in streaming tiene viva la connessione."""
         if emit is None:
-            return self.mgr.prepare(req, upstream=self.up, hint=hint)
+            return self.mgr.prepare(req, upstream=self.up, hint=hint, twin=twin)
         box = {}
 
         def run():
             try:
-                box["p"] = self.mgr.prepare(req, upstream=self.up, hint=hint)
+                box["p"] = self.mgr.prepare(req, upstream=self.up, hint=hint, twin=twin)
             except BaseException as e:  # noqa: BLE001
                 box["e"] = e
         t = threading.Thread(target=run, daemon=True)
@@ -269,11 +275,11 @@ class Proxy:
             raise box["e"]
         return box["p"]
 
-    def _chat_managed(self, req, hint, emit=None):
+    def _chat_managed(self, req, hint, emit=None, twin=None):
         t0 = time.time()
         rid_req = "q" + uuid.uuid4().hex[:10]
         try:
-            p = self._prepare(req, hint, emit)
+            p = self._prepare(req, hint, emit, twin)
         except WindowExceeded as e:
             return e.status, _err_body(e), {}
         if hasattr(self.up, "ctx"):
@@ -294,6 +300,10 @@ class Proxy:
             # selettore a sotto-blocco foglia: guida = ultima domanda dell'utente (intera), dichiarata nell'estratto
             self.mgr.question = content_text(msgs_c[last_user].get("content")) if last_user is not None else ""
         stream_state = {"sent_role": False, "client_calls": 0} if emit else None
+        if stream_state is not None and p.twin and self.cfg.twin_strip_marks:
+            # twin_strip_marks: the model's marks must not reach the client, not even split across two SSE
+            # chunks (twin.MarkFilter holds back any possible beginning of a marker).
+            stream_state["twin_strip"] = True
         guard_on = bool(getattr(self.cfg, "window_guard", True))
         phys0 = list(phys)          # P0: prompt prepared before the loop (masking, segments)
         loop: list[dict] = []       # what the loop adds (calls, reasoning, results): removable, see window.py
@@ -610,6 +620,14 @@ class Proxy:
                 self._emit_delta(emit, stream_state, resp, {"content": notice})
         if internal and p.hs:
             self.mgr.remember_internal(p.conv, p.hs[-1], internal, "".join(strip_c), "".join(strip_r))
+        # Twin protocol v1: the marks of the answer just produced are applied NOW, at the index the message
+        # will occupy in the client's history, so they work even when twin_strip_marks removes them from the
+        # copy the client gets back. Idempotent: the next request's history scan finds them already applied.
+        if p.twin:
+            answer = content_text(msg.get("content"))
+            p.events.extend(self.mgr.twin_response_marks(p.conv, msgs_c, p.hs, answer))
+            if self.cfg.twin_strip_marks and answer:
+                msg["content"] = twinp.strip_marks(answer)
         if recall_logs:
             self._recall_use(p.conv, rid_req, recall_logs, resp["choices"][0]["message"])
         st = self.store.stats(p.conv)
@@ -1069,6 +1087,7 @@ class Proxy:
         # Once ordinary prose is known it streams normally; quoted examples are not calls.
         held_content = ""
         holding_content = bool(state.get("final"))
+        mf = twinp.MarkFilter() if state.get("twin_strip") else None
         sent_c, sent_r = [], []
         calls: dict[int, dict] = {}      # indice upstream -> {id, name, args, mine, cidx}
         holding = False                  # dalla prima trattenuta: le chiamate nuove del client si bufferizzano
@@ -1101,6 +1120,8 @@ class Proxy:
                             public = ""
                         else:
                             public, held_content, holding_content = held_content, "", False
+                    if mf is not None:
+                        public = mf.feed(public)
                     if public:
                         out["content"] = public
                         sent_c.append(public)
@@ -1150,8 +1171,18 @@ class Proxy:
         client_calls = any(not c["mine"] for c in calls.values())
         if held_content and (client_calls or not internal_call_text(
                 held_content, state.get("internal", (RECALL_NAME, LEGACY_RECALL_NAME)))):
-            self._emit_delta(emit, state, meta, {"content": held_content})
-            sent_c.append(held_content)
+            if mf is not None:
+                held_content = mf.feed(held_content)
+            if held_content:
+                self._emit_delta(emit, state, meta, {"content": held_content})
+                sent_c.append(held_content)
+        if mf is not None:
+            # End of the stream: whatever the filter was holding is plain text (an unterminated marker is
+            # text, not a mark) and must reach the client.
+            tail = mf.flush()
+            if tail:
+                self._emit_delta(emit, state, meta, {"content": tail})
+                sent_c.append(tail)
         # Chiamate trattenute dalla guardia (solo se pulite) e chiamate del client bufferizzate perché
         # arrivate dopo una trattenuta: inoltrate intere, in ordine di indice del motore (i buchi di indice
         # non contano, l'ordine sì), così il client le riceve nell'ordine in cui il modello le ha emesse.
@@ -1570,16 +1601,17 @@ def make_handler(proxy: Proxy, client_key: str = ""):
             except ValueError:
                 return self._send(400, {"error": {"message": "invalid JSON"}})
             hint = self.headers.get("X-Strata-Conversation") or req.get("prompt_cache_key")
+            twin = self.headers.get(twinp.HEADER)
             if not req.get("stream"):
                 try:
-                    st, resp, hdr = proxy.chat(req, hint)
+                    st, resp, hdr = proxy.chat(req, hint, twin=twin)
                 except Exception as e:  # noqa: BLE001
                     proxy.journal.log("proxy_error", error=repr(e)[:500])
                     return self._send(500, {"error": {"message": "proxy: %r" % e}})
                 return self._send(st, resp, hdr)
-            return self._stream(req, hint)
+            return self._stream(req, hint, twin)
 
-        def _stream(self, req, hint):
+        def _stream(self, req, hint, twin=None):
             """Header SSE subito, poi i chunk man mano che arrivano da Strata. Gli errori dopo l'header viaggiano
             come evento SSE {"error": ...} (l'SDK OpenAI li solleva come APIError)."""
             self.send_response(200)
@@ -1604,7 +1636,7 @@ def make_handler(proxy: Proxy, client_key: str = ""):
                     raise ClientGone()
 
             try:
-                st, resp, _ = proxy.chat(req, hint, emit=emit)
+                st, resp, _ = proxy.chat(req, hint, emit=emit, twin=twin)
                 if st != 200:
                     emit({"error": {"message": json.dumps(resp, ensure_ascii=False)[:2000], "code": st}})
                 emit_done = b"data: [DONE]\n\n"
