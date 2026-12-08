@@ -36,6 +36,7 @@ from .toolheads import EVENT as TOOL_HEADS_EVENT, fingerprint as tools_fingerpri
 from .window import find_guard, notes_source, labeled_chat
 from .tooldefs import ToolShortener
 from . import twin as twinp
+from . import uncertain
 
 
 class TwinRefused(twinp.Refused):
@@ -46,7 +47,12 @@ class TwinRefused(twinp.Refused):
 # (a recall result, a loaded tool definition, a constant notice). Trust belongs to this tag, never to a
 # role: the window's own receipts quote the model's call arguments and must be encoded like any raw text.
 TWIN_RENDERED = "_twin_rendered"
-
+# A message the proxy composed WHOLE: its own text plus quoted parts it has ALREADY neutralized while
+# composing it (the uncertainty alarm's injection: a provenance header written here, archived excerpts
+# escaped after the cut). Encoding it a second time at the physical boundary would escape the proxy's own
+# header too, so the model would stop reading it as provenance. Only ever set by the proxy, next to
+# TWIN_RENDERED, and consumed with it: neither tag reaches the engine's request body.
+TWIN_COMPOSED = "_twin_composed"
 # Fixed v1 ingestion ceilings, independent of user-configurable rendering budgets.
 TWIN_MARKS_PER_MESSAGE = 64
 TWIN_MARKS_PER_SCAN = 512
@@ -426,6 +432,23 @@ class Config:
     twin_keywords: int = 4               # rare terms per placeholder (0 = none, 5 = maximum)
     twin_budget_bucket: int = 5          # percentage points of the budget line's quantization (prefix cache)
     twin_strip_marks: bool = False       # remove the model's own marks from the text sent to the CLIENT
+    # ---- 0.3.39 uncertainty alarm (uncertain.py, docs/twin-protocol.md#uncertainty-alarm) ----------------
+    # Token-probability driven recall, for TWIN conversations only and only when the engine reports the
+    # probabilities. Off by default; with it off not one field is added to the request body.
+    twin_uncertain: str = ""             # "" = off | "observe" (journal only) | "act" (recall + regenerate)
+    twin_uncertain_logprobs: str = "auto"  # auto = only engines that document the fields | on | off
+    twin_uncertain_p: float = 0.4        # low confidence when the top-1 probability is under this
+    twin_uncertain_margin: float = 0.15  # ...or when the top1-top2 margin is under this (an OR)
+    twin_uncertain_top: int = 5          # top_logprobs asked of the engine (2..20; the margin needs two)
+    twin_uncertain_max_recalls: int = 1  # interventions per turn ("act"); 0 = never intervene
+    twin_uncertain_k: int = 2            # archived blocks injected per intervention
+    twin_uncertain_max_tokens: int = 1200   # ceiling of the injected message
+    twin_uncertain_piece_tokens: int = 600  # ceiling of one injected block
+    twin_uncertain_min_score: float = 8.0   # bm25 threshold (-bm25, as auto_recall)
+    twin_uncertain_min_terms: int = 2    # distinct non-common query terms a block must match
+    twin_uncertain_terms: int = 8        # query terms taken from the span and its context
+    twin_uncertain_context: int = 160    # characters of context around a span, for the search terms
+    twin_uncertain_abort: bool = False   # cut the engine's generation at the first suspect factual token
 
     @classmethod
     def from_dict(cls, d: dict) -> "Config":
@@ -1294,9 +1317,18 @@ class Store:
                             (conv, seg, cut_idx, cut_h, notes_msg, kind, time.time()))
 
     def inserts_for(self, hs: list[str], conv: str | None = None) -> dict[str, dict]:
-        # Twin inserts have their own conversation namespace. Legacy OFF keys and writes stay unchanged:
-        # the global off-mode key is a behavior of the release the protocol deliberately does not change
-        # (see docs/twin-protocol.md, "what the protocol does not change").
+        """Internal events remembered for these history hashes, OF THIS CONVERSATION.
+
+        The hash is computed on the public history, so two conversations whose visible history is identical
+        share it (a reasoning block, for instance, does not enter it). Without the conversation namespace
+        one conversation's remembered events — a recall result, an automatic recall, an uncertainty
+        injection: all of them archived TEXT — would be replayed into the other's prompt. The namespace is
+        therefore a conversation boundary, not an optimization.
+
+        Twin inserts have their own conversation namespace. Legacy OFF keys and writes stay unchanged:
+        the global off-mode key is a behavior of the release the protocol deliberately does not change
+        (see docs/twin-protocol.md, "what the protocol does not change").
+        """
         prefix = "twin:" + conv + ":" if conv else ""
         with self.lock:
             rows = self._in("SELECT h, msgs, strip_content, strip_reasoning FROM inserts WHERE h IN (?)",
@@ -1494,6 +1526,11 @@ class Prepared:
     # Arguments of the LAST build() of this request, so the fixed prefix can be rebuilt when an
     # intermediate mark changes what must be hidden (third review, functional HIGH 3).
     build_args: tuple | None = None
+    # 0.3.39 uncertainty alarm: what `_hidden_rids` needs to find the blocks hidden from THIS prompt. The
+    # history the proxy worked on and the first client index inside the current segment; nothing is read
+    # from them unless the alarm is on.
+    client_msgs: list = dataclasses.field(default_factory=list, repr=False, compare=False)
+    start: int = 0
 
 
 class Manager:
@@ -2071,11 +2108,13 @@ class Manager:
         The tag, not the role. The window replaces a result it removed for space with a receipt that quotes
         the call's own arguments (``window.remove_piece``), and the model wrote those arguments: a receipt is
         raw text at this boundary, exactly like a client tool message, even though its role is ``tool``.
-        The tag is consumed here, so it never reaches the engine's request body.
+        A message carrying ``TWIN_COMPOSED`` is raw for the same reason whatever its role: the proxy wrote
+        every character of it and neutralized the parts it quoted while composing it.
+        The tags are consumed here, so they never reach the engine's request body.
         """
         if m.get(TWIN_RENDERED):
-            bare = {k: v for k, v in m.items() if k != TWIN_RENDERED}
-            if bare.get("role") == "tool":
+            bare = {k: v for k, v in m.items() if k not in (TWIN_RENDERED, TWIN_COMPOSED)}
+            if bare.get("role") == "tool" or m.get(TWIN_COMPOSED):
                 return bare
             return self._twin_safe(bare)
         return self._twin_safe(m)
@@ -2446,6 +2485,33 @@ class Manager:
                 tools = self.promote_tools(tools_base, catalog, phys, split=split)
                 est, per = self.estimate(phys, tools)
 
+        # Alarm recalls are optional replay, not user input. An insert that fit on its original turn
+        # must not turn a later otherwise-admissible request into a context error. Shed only derived
+        # alarm messages, only while the opt-in feature is active; keep the stored copy for roomier turns.
+        if self.twin and uncertain.normalize_mode(cfg.twin_uncertain):
+            skipped = 0
+            before = est
+            replay_margin = max(cfg.reserve, int(cfg.window_margin or 0) if cfg.window_guard else 0)
+            for i in range(len(phys) - 1, -1, -1):
+                if est + floor + replay_margin + 8 <= cfg.window:
+                    break
+                m = phys[i]
+                if origin[i] is None and m.get("role") == "user" and \
+                        content_text(m.get("content")).startswith(uncertain.HEADS):
+                    del phys[i]
+                    del origin[i]
+                    skipped += 1
+                    est, per = self.estimate(phys, tools)
+            if skipped:
+                # The budget describes the surviving prompt, not the optional inserts just omitted.
+                if self._twin_state and phys and phys[-1].get("content") == self._twin_state:
+                    base_est, _ = self.estimate(phys[:-1], tools)
+                    self._twin_state = self.twin_state(conv, msgs, hs, start, base_est)
+                    phys[-1] = {"role": "user", "content": self._twin_state}
+                    est, per = self.estimate(phys, tools)
+                events.append(self.journal.log("twin_uncertain_replay_skipped", conv=conv,
+                    messages=skipped, tokens=max(0, before - est), reason="budget"))
+
         # Recompute after masking, segmentation and auto-recall. Never raise a client's ceiling.
         # Fail explicitly even with the downstream guard disabled: max_tokens=0 means "use the rest" there,
         # and its smaller margin must not override this planner's reserve or silently restore a bad request.
@@ -2494,7 +2560,8 @@ class Manager:
                         tools_aliases=self.call_aliases("tools", client_tools),
                         grammar_tools=self.grammar_tools(tools, catalog, phys) if split else None,
                         twin=self.twin, kw_tools=kw_tools,
-                        build_args=(msgs, hs, start, notes_msg, pins_msg))
+                        build_args=(msgs, hs, start, notes_msg, pins_msg),
+                        client_msgs=msgs, start=start)
 
     # ---------- nomi degli strumenti del proxy (0.2.0) ----------
     def tool_names(self, conv: str, client_tools, legacy: bool = False) -> dict:
@@ -2632,11 +2699,17 @@ class Manager:
         terms = query_terms(user, files[-4:][::-1], errors[-2:], last_cmd)
         return user, terms
 
-    def auto_candidates(self, conv, terms, hidden, already, max_idx) -> list:
+    def auto_candidates(self, conv, terms, hidden, already, max_idx, min_score=None, min_terms=None) -> list:
         """Candidati del richiamo automatico: pezzi NASCOSTI con score = -bm25 (più alto = migliore) sopra
         auto_recall_min_score e almeno auto_recall_min_terms termini non comuni. -> [(rid, idx, role, name,
-        content, tokens, score, matched)] in ordine di score."""
+        content, tokens, score, matched)] in ordine di score.
+
+        0.3.39: `min_score`/`min_terms` sostituiscono le due soglie di configurazione per chi chiama con le
+        proprie (l'allarme incertezza); None = le soglie di `auto_recall`, cioè il comportamento di prima.
+        """
         cfg = self.cfg
+        min_score = cfg.auto_recall_min_score if min_score is None else float(min_score)
+        min_terms = cfg.auto_recall_min_terms if min_terms is None else int(min_terms)
         hits = self.store.search_fts_scored(conv, terms, limit=80, max_idx=max_idx,
                                             twin=bool(self.twin)) if hidden and terms else []
         pre = []
@@ -2655,7 +2728,7 @@ class Manager:
         cands, seen_txt = [], set()
         for rid, idx, role, name, content, tokens, score, matched in pre:
             distinct = [t for t in matched if t not in common]
-            if score < cfg.auto_recall_min_score or len(distinct) < cfg.auto_recall_min_terms:
+            if score < min_score or len(distinct) < min_terms:
                 continue
             h = hashlib.sha1(content.strip().encode("utf-8", "replace")).hexdigest()
             if h in seen_txt:                       # stesso testo già scelto (comandi ripetuti identici)
@@ -2784,6 +2857,115 @@ class Manager:
                                 candidates=len(cands), hidden=len(hidden), injected=len(chosen),
                                 tokens=used if chosen else 0, pieces=chosen, budget=budget,
                                 ms=round((time.time() - t0) * 1000, 1), last_user=user[:300])
+
+    # ---------- 0.3.39 allarme incertezza (uncertain.py) ----------
+    def uncertain_df(self, texts):
+        """Frequenza documentale dei termini dei testi dati, come callable `termine -> conteggio`.
+
+        Solo i termini DI QUESTI testi vengono chiesti, e torna solo la loro frequenza: nessun testo di
+        un'altra conversazione può arrivare al prompt per questa strada (come `twin_keywords`).
+        """
+        cand: dict = {}
+        for t in texts or ():
+            for term, n in twinp.terms_of(t or "").items():
+                cand[term] = cand.get(term, 0) + n
+        if not cand:
+            return lambda t: 0
+        probe = sorted(cand, key=lambda x: (-cand[x], x))[:400]
+        df = self.store.term_docs(probe)
+        return lambda t: df.get(t, 0)
+
+    def uncertain_recall(self, conv, msgs, hs, start, span, context, budget, already=(), max_idx=None):
+        """Un richiamo mirato per UNO span incerto e fattuale. -> (messaggio da inserire | None, info).
+
+        La ricerca è lo stesso bm25 del richiamo automatico (`auto_candidates`), sui soli pezzi **nascosti**
+        di **questa** conversazione, con le proprie soglie (`twin_uncertain_min_score`/`_min_terms`). Ogni
+        pezzo inserito porta l'intestazione di provenienza del protocollo v1 (`<|mem …|>`), così il modello
+        lo legge esattamente come legge un risultato di `recall`, e il testo d'archivio passa dalle stesse
+        difese (`quote_control_frames` + `twin.neutralize`).
+
+        `info` è ciò che va nel giornale: span, termini, candidati, pezzi scelti, motivo di un non-intervento.
+        """
+        cfg = self.cfg
+        t0 = time.time()
+        # The query is an OR over the span's own terms and the terms around it, and PRECISION comes from the
+        # per-block threshold on distinct non-common matches, not from a short query: a 160-character context
+        # holds a handful of terms, and dropping one can drop the only discriminating one. Document frequency
+        # orders them (rarest first) so a long context keeps the best ones, but the budget is generous.
+        terms = uncertain.query_terms(span.text, context, self.uncertain_df([span.text, context]),
+                                      max(2, int(cfg.twin_uncertain_terms or 8)))
+        hidden = self._hidden_rids(msgs, hs, start)
+        info = {"span": span.summary(), "terms": terms, "hidden": len(hidden), "candidates": 0,
+                "injected": 0, "tokens": 0, "pieces": [], "budget": int(budget)}
+
+        def done(reason):
+            info["reason"] = reason
+            info["ms"] = round((time.time() - t0) * 1000, 1)
+            return None, info
+
+        if not terms:
+            return done("no_terms")
+        if not hidden:
+            return done("nothing_hidden")
+        cands = self.auto_candidates(conv, terms, hidden, set(already or ()), max_idx,
+                                     min_score=cfg.twin_uncertain_min_score,
+                                     min_terms=cfg.twin_uncertain_min_terms)
+        info["candidates"] = len(cands)
+        if not cands:
+            return done("no_candidates")
+        k = max(1, int(cfg.twin_uncertain_k or 1))
+        piece = max(64, int(cfg.twin_uncertain_piece_tokens or 64))
+        text = uncertain.head(self.lang, span.kind, span.text, self.rn)
+        blocks, used, chosen = [], self.tc.count(text), []
+        for rid, idx, role, name, content, tokens, score, matched in cands[:k * 3]:
+            if len(chosen) >= k:
+                break
+            low = content.lower()
+            p = min([low.find(t) for t in matched if low.find(t) >= 0], default=0)
+            s = content[max(0, p - 200):p + 1200]
+            s = quote_control_frames(s)         # la copia non deve sembrare una consegna nuova (issue #61)
+            kind = {"tool": "tool", "assistant-reasoning": "think",
+                    "assistant-tool-args": "args"}.get(role, "msg")
+            base = "tool" if kind == "tool" else (role or "")
+            mem = twinp.mem(rid, kind, int(tokens or 0), self.twin_prov(base, content, name),
+                            keys=self.twin_keywords(rid, content))
+            body = self.fit_tokens(s, piece, exact=True) if self.tc.count(s) > piece else s
+            if not any(t in body.lower() for t in matched):
+                # il taglio ha portato via ogni termine che aveva fatto scattare la ricerca: il pezzo non
+                # porta la prova che serviva, e un intervento senza prove non si fa
+                continue
+            if self.twin:
+                # L'escape va DOPO il taglio (come in `_auto_recall`): tagliare dentro una parola che
+                # comincia come un marcatore (`<|pinned` -> `<|pin`) creerebbe un'apertura viva che la
+                # neutralizzazione fatta prima del taglio, giustamente, non aveva toccato. L'intestazione
+                # `<|mem …|>` la scrive il proxy e resta intatta.
+                body = twinp.neutralize(body)
+            if self.tc.count(body) > piece:
+                continue                         # escaping and the notice count against the excerpt ceiling
+            b = "\n" + mem + "\n" + body
+            t = self.tc.count(b)
+            if used + t > budget:
+                continue
+            blocks.append(b)
+            used += t
+            chosen.append({"rid": rid, "idx": idx, "role": role, "score": round(score, 2), "tokens": t,
+                           "matched": matched[:8]})
+        if not chosen:
+            return done("no_room")
+        # il tetto si verifica sul messaggio ASSEMBLATO, non sulla somma dei pezzi: il contatore non è
+        # additivo (un token può stare a cavallo di due pezzi), e il tetto dichiarato deve valere davvero
+        while len(blocks) > 1 and self.tc.count(text + "".join(blocks)) > budget:
+            blocks.pop()
+            chosen.pop()
+        used = self.tc.count(text + "".join(blocks))
+        if used > budget:
+            return done("no_room")
+        info.update(injected=len(chosen), tokens=used, pieces=chosen, reason="injected",
+                    ms=round((time.time() - t0) * 1000, 1))
+        # Composed here, whole: the `<|mem …|>` headers are the proxy's own markers and the excerpts are
+        # already neutralized, so the physical boundary must not encode this message a second time.
+        tags = {TWIN_RENDERED: True, TWIN_COMPOSED: True} if self.twin else {}
+        return {"role": "user", "content": text + "".join(blocks), **tags}, info
 
     # ---------- registro delle operazioni sui file ----------
     def _scan_fileops(self, conv: str, msgs: list) -> list:

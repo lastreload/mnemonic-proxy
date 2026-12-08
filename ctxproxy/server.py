@@ -34,6 +34,7 @@ from .paging import guard_msg, is_guarded, receipt_contaminated
 from .render import TWIN_STATE, count_images, drop_thinking, redact_images, redact_text, template_kwargs
 from .savedstate import select_model
 from . import twin as twinp
+from . import uncertain
 from .upstream import Upstream, UpstreamError
 from .window import (ALL_BANDS, CALL_ALLOWANCE, FINAL_NOTE_EN, FINAL_NOTE_IT, LIMIT_NOTE_EN, LIMIT_NOTE_IT,
                      NO_ROOM_EN, NO_ROOM_IT, NOTICE_MIN, RESULT_MIN, RESULT_R, SEARCH_BANDS, SearchState,
@@ -151,6 +152,9 @@ class Proxy:
         self.engine = None          # engines.Engine | None (impostato da main; None = Strata)
         self._split_skip_said = False   # issue #90: avviso «il cliente manda già il suo catalogo», una volta
         self._twin_tail = None          # twin protocol v1: the state block of the round being planned
+        # 0.3.39 uncertainty alarm: "" = the engine question has not been asked yet, "ask" = the probability
+        # fields go in the body, "off" = never (undocumented engine, or the engine refused or ignored them)
+        self._probs = ""
         # 0.3.3: window guard on the innermost Upstream (wrappers - Tracker, ArchivingUpstream - delegate to it)
         self.wguard = WindowGuard(cfg, self.mgr, journal)
         base = upstream
@@ -382,6 +386,10 @@ class Proxy:
             # twin_strip_marks: the model's marks must not reach the client, not even split across two SSE
             # chunks (twin.MarkFilter holds back any possible beginning of a marker).
             stream_state["twin_strip"] = True
+        self._uncertain_stream_state(p, stream_state, body)
+        # 0.3.39 uncertainty alarm, per turn: interventions already made, blocks already injected, and the
+        # chain filter of the search (the same max_idx the explicit recall uses)
+        st_u = {"done": 0, "rids": set(), "max_idx": last_user, "redos": 0}
         guard_on = bool(getattr(self.cfg, "window_guard", True))
         # Twin protocol v1, third review: trust at the physical boundary belongs to a tag on the messages the
         # proxy ITSELF rendered (recall results, loaded definitions, constant notices), never to role "tool".
@@ -445,17 +453,20 @@ class Proxy:
             if stream_state is not None:
                 stream_state["internal"] = self._internal_names(p, phys)
                 stream_state["final"] = final
+                stream_state["twin_last"] = self._last_round(rnd)
             self.wguard.where = "final" if final else ("answer" if rnd == 0 else "recall_round")
             try:
-                if emit:
-                    resp = self._round({**answerfix.stream_body(self, p, body_r, phys, rnd, tools_r, no_think),
-                                        "messages": answerfix.outbound(phys), "tools": tools_r},
-                                       emit, stream_state)
-                else:
-                    resp = answerfix.chat(self, p, body_r, phys, rnd, tools_r, no_think)
+                resp = self._run_round(p, body_r, phys, rnd, tools_r, no_think, emit, stream_state)
             except UpstreamError as e:
-                self.journal.log("upstream_error", conv=p.conv, status=e.status, error=str(e)[:300])
-                return e.status, _err_body(e), {}
+                retry = self._uncertain_fallback(p, e, body_r, rnd, self._uncertain_mymove(p, body))
+                if retry is None:
+                    self.journal.log("upstream_error", conv=p.conv, status=e.status, error=str(e)[:300])
+                    return e.status, _err_body(e), {}
+                try:
+                    resp = self._run_round(p, retry, phys, rnd, tools_r, no_think, emit, stream_state)
+                except UpstreamError as e2:
+                    self.journal.log("upstream_error", conv=p.conv, status=e2.status, error=str(e2)[:300])
+                    return e2.status, _err_body(e2), {}
             except ClientGone:
                 self.journal.log("client_disconnect", conv=p.conv, round=rnd, req=rid_req,
                                  ms=round((time.time() - t0) * 1000))
@@ -470,7 +481,29 @@ class Proxy:
             blocked = [c for c in calls if self.cfg.receipt_guard and receipt_contaminated(
                 (c.get("function") or {}).get("name"), (c.get("function") or {}).get("arguments"))]
             mine = [c for c in calls if (c.get("function") or {}).get("name") in internal_names or c in blocked]
+            # 0.3.39 uncertainty alarm, decided on the answer this round produced and BEFORE anything of it
+            # is published: either the round is run again (a recall went in, or an incomplete generation has
+            # to be made whole), or whatever was held back for that decision is released now.
+            again, inj = self._uncertain_gate(p, resp, body, phys, rnd, st_u, emit, stream_state,
+                                              calls, bool(mine), final)
+            if again == "recall":
+                # Where the message goes depends on the window guard: with the guard on the round's own
+                # messages live in `loop` and the physical prompt is rebuilt from it; with the guard off
+                # the loop appends straight to `phys` and to the internal copy.
+                if guard_on:
+                    loop.append(inj)
+                    phys = phys0 + clean(loop)
+                else:
+                    phys = phys + [inj]
+                    internal.append(inj)
+                continue
+            if again == "redo":
+                continue
+            if again == "failed":
+                return 502, {"error": {"message": "upstream stream ended without a terminal choice",
+                                       "type": "upstream_error"}}, {}
             if not mine:
+                self._publish_held(emit, stream_state, resp)
                 break
             others = [c for c in calls if c not in mine]
             if p.twin:
@@ -728,6 +761,9 @@ class Proxy:
                 del strip_c[n_strip:]
                 del strip_r[n_strip:]
                 break
+        # Only the surviving response is published. A discarded recall can end the loop without another
+        # generation; its text is then final, unlike a round whose internal call actually regenerates.
+        self._publish_held(emit, stream_state, resp)
         if guard_on:
             internal = clean(loop)
         # controllo post-risposta (K) e pulizia del ragionamento di T/K (answerfix.py)
@@ -780,6 +816,11 @@ class Proxy:
         resp["strata_context"] = ctx
         for k in ("_sent_content", "_sent_reasoning"):
             resp.pop(k, None)
+        if self._uncertain_mode(p):
+            # Only the alarm's own round metadata is private. With the alarm off these names belong to
+            # whoever runs the engine: a vendor extension of the response travels on as it did before.
+            for k in ("_twin_probs", "_twin_prob_metadata", "_twin_held", "_twin_aborted"):
+                resp.pop(k, None)
         hdr = {"X-Strata-Context": "seg=%d active=%s virtual=%d masked=%d recalls=%d cached=%s" % (
             p.seg, u.get("prompt_tokens"), p.virtual_tokens, p.masked, len(recalls), ctx["cached_tokens"])}
         if emit:
@@ -888,6 +929,7 @@ class Proxy:
         """Corpo del giro con l'array di grammatica agganciato (campo privato, rimosso da Upstream prima
         dell'invio). Se il CLIENTE manda già `chat_template_kwargs.tools`, il suo catalogo non si sovrascrive:
         la separazione salta per questa richiesta, e lo dice."""
+        body = self._uncertain_body(p, body)
         if grammar is None:
             return body
         ctk = body.get("chat_template_kwargs")
@@ -899,6 +941,317 @@ class Proxy:
                                       "schemas not promoted")
             return body
         return {**body, GRAMMAR_KEY: grammar}
+
+    # ---------- 0.3.39 uncertainty alarm (uncertain.py, docs/twin-protocol.md) ----------
+    def _uncertain_mode(self, p) -> str:
+        """The alarm's mode for THIS request: ``""`` (off), ``"observe"`` or ``"act"``.
+
+        Off unless the conversation speaks the twin protocol: the alarm asks the engine for something extra
+        and may add a message to the prompt, and neither may happen to a conversation that did not opt in.
+        """
+        if not getattr(p, "twin", ""):
+            return ""
+        if self._probs == "off":
+            return ""
+        return uncertain.normalize_mode(getattr(self.cfg, "twin_uncertain", ""))
+
+    def _uncertain_asking(self, p) -> bool:
+        """True when this request may carry ``logprobs``/``top_logprobs``. Asks the engine question ONCE.
+
+        The question is not "does this engine support it" (no endpoint says so) but "is this an engine whose
+        documentation defines the fields": on any other engine an unknown field could be refused and a
+        working turn must not be risked on a guess. ``twin_uncertain_logprobs: "on"`` asks anyway.
+        """
+        if not self._uncertain_mode(p):
+            return False
+        if self._probs == "":
+            eng = self.engine or getattr(self.up, "engine", None)
+            kind = str(getattr(eng, "kind", "") or "")
+            # `on` means on, whatever the engine is (the user takes that decision, and the refusal
+            # fallback below protects the turn anyway); `auto` needs a known, documented kind.
+            ok = uncertain.can_ask(kind, getattr(self.cfg, "twin_uncertain_logprobs", "auto"))
+            self._probs = "ask" if ok else "off"
+            if not ok:
+                self.journal.log("twin_uncertain_off", conv=p.conv, engine=kind or None,
+                                 reason="engine_logprobs_undocumented" if kind else "engine_unknown",
+                                 mode=uncertain.normalize_mode(self.cfg.twin_uncertain),
+                                 known=list(uncertain.ASK_KINDS),
+                                 note="the uncertainty alarm needs logprobs/top_logprobs on "
+                                      "/v1/chat/completions; set twin_uncertain_logprobs=\"on\" to ask anyway")
+        return self._probs == "ask"
+
+    def _uncertain_body(self, p, body: dict) -> dict:
+        """The two probability fields, and only when they are due. -> the body (the SAME object when not).
+
+        With the protocol off, the alarm off, or an engine the proxy does not ask, the body comes back
+        untouched: the request the engine receives is byte-identical to a build without this function. A
+        client that asked for the probabilities itself keeps its own values.
+        """
+        if not self._uncertain_asking(p):
+            return body
+        if any(k in body for k in ("logprobs", "top_logprobs")):
+            return body
+        return {**body, **uncertain.ask_fields(getattr(self.cfg, "twin_uncertain_top", 5))}
+
+    def _uncertain_stream_state(self, p, state, body) -> None:
+        """Set the streaming flags of the alarm on a fresh ``stream_state``.
+
+        ``twin_probs``: the proxy asked for the token probabilities, so the round collects them. Without
+        this flag the streaming loop does not even look, which is what keeps the feature-off path identical.
+        ``twin_hold``: in ``act`` the text of a round that could still be replaced is NOT forwarded (see
+        ``_publish_held``), so the client can never receive text that is afterwards contradicted.
+        ``twin_watch``: with ``twin_uncertain_abort`` the round is cut at the first locally suspect token.
+        """
+        if state is None or not self._uncertain_mymove(p, body):
+            return
+        state["twin_probs"] = True
+        if self._uncertain_mode(p) != "act":
+            return
+        if int(getattr(self.cfg, "twin_uncertain_max_recalls", 0) or 0) <= 0:
+            return
+        state["twin_hold"] = True
+        state["twin_integrity"] = True  # a capability downgrade cannot make an incomplete retry a success
+        if getattr(self.cfg, "twin_uncertain_abort", False):
+            state["twin_watch"] = (float(self.cfg.twin_uncertain_p), float(self.cfg.twin_uncertain_margin))
+
+    def _uncertain_mymove(self, p, body: dict) -> bool:
+        """Are the probability fields of this request the PROXY's doing, rather than the client's?
+
+        Everything the alarm does off its own bat — turning itself off, retrying a refused round, stripping
+        the fields out of the client's copy — is allowed only here. A client that asks for ``logprobs``
+        itself owns them: the proxy neither takes them away nor draws conclusions from them.
+        """
+        if not isinstance(body, dict) or any(k in body for k in ("logprobs", "top_logprobs")):
+            return False
+        return bool(self._uncertain_mode(p)) and self._uncertain_asking(p)
+
+    def _uncertain_probs(self, resp) -> list:
+        """Token probabilities of one round, from either path (the stream collects them chunk by chunk)."""
+        if not isinstance(resp, dict):
+            return []
+        got = resp.get("_twin_probs")
+        return list(got) if got else uncertain.read_probs(resp)
+
+    def _uncertain_strip(self, p, body: dict, resp) -> None:
+        """Take the probabilities the PROXY asked for out of the client's copy of the answer.
+
+        In ``observe`` the reply the client gets must be the reply it would have got with the feature off,
+        and ``choices[].logprobs`` is part of the reply. A client that asked for them keeps them
+        (``_uncertain_mymove`` is False), together with its own ``top_logprobs``.
+        """
+        if not isinstance(resp, dict) or not self._uncertain_mymove(p, body):
+            return
+        resp.pop("completion_probabilities", None)
+        for ch in resp.get("choices") or ():
+            if isinstance(ch, dict):
+                ch.pop("logprobs", None)
+                ch.pop("completion_probabilities", None)
+
+    def _uncertain_fallback(self, p, err, body_r: dict, rnd: int, mymove: bool):
+        """An engine that REFUSED a request carrying the probability fields -> the body to retry once.
+
+        None = not our business: the caller reports the error as it always did. The turn must not be lost
+        because of a field the proxy added on its own initiative, so the alarm turns itself off and the same
+        round is sent again without it. ``mymove`` False (the client asked for the fields, or this request
+        is not a twin request at all) always means None: the proxy never silences another client's option.
+        """
+        if not mymove or self._probs != "ask" or body_r.get("logprobs") is None:
+            return None
+        if int(getattr(err, "status", 0) or 0) not in (400, 404, 405, 413, 422, 501):
+            return None
+        self._probs = "off"
+        self.journal.log("twin_uncertain_off", conv=p.conv, reason="engine_refused", round=rnd,
+                         status=int(getattr(err, "status", 0) or 0), error=str(err)[:200],
+                         note="the engine refused a request carrying logprobs: the round is sent again "
+                              "without it and the alarm stays off")
+        return {k: v for k, v in body_r.items() if k not in ("logprobs", "top_logprobs")}
+
+    def _uncertain_confirm(self, p, resp, probs, mymove: bool) -> bool:
+        """Did the engine really answer with the probabilities? False turns the alarm off for the process.
+
+        Only an answer that HAS text counts: an answer made of tool calls alone carries no content token,
+        so an empty list there says nothing about the engine. And only a request where the PROXY asked
+        counts: a client that sent ``logprobs: false`` would otherwise turn the feature off for everybody.
+        """
+        if probs or resp.get("_twin_prob_metadata"):
+            return True
+        msg = ((resp.get("choices") or [{}])[0].get("message") or {}) if isinstance(resp, dict) else {}
+        if msg.get("tool_calls") or not content_text(msg.get("content")).strip():
+            return True
+        if not mymove:
+            return False
+        self._probs = "off"
+        self.journal.log("twin_uncertain_off", conv=p.conv, reason="engine_no_probs",
+                         engine=getattr(self.engine or getattr(self.up, "engine", None), "kind", None),
+                         note="the engine answered a request carrying logprobs without any token "
+                              "probability: the alarm stays off")
+        return False
+
+    def _publish_held(self, emit, state, resp) -> None:
+        """Release the text a held round kept back (``twin_hold``), in generation order.
+
+        Called the moment the round is known NOT to be replaced. What is published is recorded in
+        ``_sent_*`` exactly as if it had been streamed, so the internal copy the proxy remembers stays right.
+        With ``twin_strip_marks`` the marks go here too: the whole text is in hand, so nothing can be split
+        across chunks.
+        """
+        if state is None or not isinstance(resp, dict):
+            return
+        held = resp.pop("_twin_held", None)
+        if not held:
+            return
+        for key in ("reasoning_content", "content"):
+            text = held.get(key) or ""
+            if key == "content" and text and state.get("twin_strip"):
+                text = twinp.strip_marks(text)
+            if not text:
+                continue
+            self._emit_delta(emit, state, resp, {key: text})
+            k = "_sent_reasoning" if key == "reasoning_content" else "_sent_content"
+            resp[k] = (resp.get(k) or "") + text
+
+    def _uncertain_gate(self, p, resp, body, phys, rnd, st_u, emit, state, calls, mine, final):
+        """The alarm for one round. -> ``("", None)`` = nothing to do, or a reason to run the round again:
+
+        ``("recall", msg)``  a recall was built: the caller puts ``msg`` in the round's messages and
+                             regenerates. The caller appends it, because where it goes depends on whether
+                             the window guard is on (``loop``) or off (``phys``/``internal``).
+        ``("redo", None)``   the generation was CUT on a suspicion (``twin_uncertain_abort``) or came back
+                             without a terminal choice. What arrived is incomplete, so it must not be
+                             published: the round is made again, in full, with the watch off.
+        """
+        if not self._uncertain_mode(p) and not (state or {}).get("twin_integrity"):
+            return "", None
+        delivered_calls = bool(resp.pop("_twin_delivered_calls", False))
+        got = (None if resp.get("_twin_truncated") else
+               self._uncertain_decide(p, resp, body, phys, rnd, st_u, emit, state, calls, mine, final))
+        if got is not None:
+            return "recall", got
+        if isinstance(resp, dict) and resp.pop("_twin_aborted", False):
+            truncated = bool(resp.pop("_twin_truncated", False))
+            # Bounded: one redo per turn. Otherwise an engine that always truncates, or always looks
+            # suspect, would burn the whole round budget on regenerations.
+            if (delivered_calls or resp.get("_sent_content") or resp.get("_sent_reasoning")
+                    or st_u["redos"] >= 1 or self._last_round(rnd)):
+                self.journal.log("twin_uncertain_redo", conv=p.conv, round=rnd, used=False,
+                                 reason="truncated" if truncated else "abort_without_recall",
+                                 note="no redo left: incomplete output is refused, never published as success")
+                resp.pop("_twin_held", None)
+                return "failed", None
+            st_u["redos"] += 1
+            if state is not None:
+                state.pop("twin_watch", None)
+            resp.pop("_twin_held", None)
+            self.journal.log("twin_uncertain_redo", conv=p.conv, round=rnd, used=True,
+                             reason="truncated" if truncated else "abort_without_recall",
+                             note="the generation is incomplete and no recall followed: the round is "
+                                  "generated again, with the abort watch off")
+            return "redo", None
+        return "", None
+
+    def _last_round(self, rnd: int) -> bool:
+        """True when `rnd` is the last iteration the managed loop will run: nothing could regenerate."""
+        return rnd >= int(self.cfg.max_recall_rounds) + 2
+
+    def _uncertain_decide(self, p, resp, body, phys, rnd, st_u, emit, state, calls, mine, final):
+        """The recall message for this round, or None. Every decision is journaled.
+
+        Order:
+
+        1. mode off, or the engine gave no probabilities -> nothing (and the capability is confirmed once);
+        2. ``observe`` -> the low-confidence spans go in the journal and the answer is left ALONE;
+        3. ``act``: only a pure text answer (no tool call at all: a call the client already received cannot
+           be taken back, and a round that called the proxy's own tools is going to be superseded by the
+           recall loop anyway), not a final round, not the last iteration of the loop, and only while the
+           per-turn budget lasts;
+        4. the first FACTUAL span that could be LOCATED in the answer and whose search finds relevant hidden
+           blocks wins.
+        """
+        mode = self._uncertain_mode(p)
+        if not mode:
+            return None
+        probs = self._uncertain_probs(resp)
+        mymove = self._uncertain_mymove(p, body)
+        if not mymove:
+            return None  # client-owned probability fields never authorize observation or replacement
+        if not self._uncertain_confirm(p, resp, probs, mymove):
+            return None
+        self._uncertain_strip(p, body, resp)
+        if not probs:
+            return None
+        msg = (resp.get("choices") or [{}])[0].get("message") or {}
+        text = content_text(msg.get("content"))
+        offs, exact = uncertain.align(probs, text)
+        spans = uncertain.spans(probs, text, float(self.cfg.twin_uncertain_p),
+                                float(self.cfg.twin_uncertain_margin))
+        # `act` only looks at the spans it could PLACE in the answer: an engine that also reports the
+        # probabilities of the reasoning tokens would otherwise let an uncertain thought replace a
+        # perfectly confident answer.
+        facts = uncertain.factual(spans, located_only=True)
+        aligned = exact or any(a >= 0 for a, _ in offs)
+        if spans:
+            contexts = [uncertain.context_of(text, s, int(self.cfg.twin_uncertain_context)) for s in spans]
+            df = self.mgr.uncertain_df([s.text for s in spans] + contexts)
+            observed = [{**s.summary(), "terms": uncertain.query_terms(
+                s.text, ctx, df, max(2, int(self.cfg.twin_uncertain_terms or 8)))}
+                        for s, ctx in zip(spans, contexts)]
+            self.journal.log("twin_uncertain_spans", conv=p.conv, round=rnd, mode=mode,
+                             tokens=len(probs), spans=observed,
+                             factual=len(facts), aligned=aligned, exact=exact,
+                             p=float(self.cfg.twin_uncertain_p),
+                             margin=float(self.cfg.twin_uncertain_margin))
+        if not aligned and spans:
+            self.journal.log("twin_uncertain_unaligned", conv=p.conv, round=rnd, tokens=len(probs),
+                             chars=len(text),
+                             note="the engine's token list does not line up with the answer: no position "
+                                  "is guessed and act does not intervene")
+        if mode != "act" or not facts or not aligned:
+            return None
+        last = self._last_round(rnd)
+        if calls or final or last or st_u["done"] >= int(self.cfg.twin_uncertain_max_recalls or 0):
+            self.journal.log("twin_uncertain_skipped", conv=p.conv, round=rnd, spans=len(facts),
+                             reason=("internal_calls" if mine else "tool_calls") if calls
+                             else ("final_round" if final else ("no_round_left" if last else "budget")))
+            return None
+        # What the answer will be allowed to ask for in the NEXT round: with the window guard off nobody
+        # will shrink it, so the room has to be measured against the real response budget and not against
+        # the floor, or the regeneration would be the request that does not fit.
+        want = int(body.get("max_completion_tokens") or body.get("max_tokens") or 0)
+        guard_on = bool(getattr(self.cfg, "window_guard", True)) and bool(self.cfg.window)
+        reserve = max(self._answer_floor(body), want)
+        margin = max(int(self.cfg.reserve), self.wguard.margin if guard_on else 0)
+        room = int(self.cfg.window) - margin - reserve \
+            - self._wcount(phys, p.tools, body) - 64
+        budget = min(int(self.cfg.twin_uncertain_max_tokens), max(0, room))
+        for span in facts:
+            ctx = uncertain.context_of(text, span, int(self.cfg.twin_uncertain_context))
+            inj, info = self.mgr.uncertain_recall(p.conv, p.client_msgs, p.hs, p.start, span, ctx, budget,
+                                                  already=st_u["rids"], max_idx=st_u["max_idx"])
+            if inj is None:
+                self.journal.log("twin_uncertain_skipped", conv=p.conv, round=rnd, mode=mode, **info)
+                continue
+            st_u["done"] += 1
+            st_u["rids"].update(x["rid"] for x in info["pieces"])
+            if state is not None and st_u["done"] >= int(self.cfg.twin_uncertain_max_recalls or 0):
+                # no intervention left: the next round has nothing to hold back and streams live
+                state.pop("twin_hold", None)
+                state.pop("twin_watch", None)
+            if isinstance(resp, dict):
+                resp.pop("_twin_held", None)      # the generation is dropped: the client never saw it
+            self.journal.log("twin_uncertain_recall", conv=p.conv, round=rnd, mode=mode,
+                             aborted=bool(resp.get("_twin_aborted")), dropped_chars=len(text),
+                             interventions=st_u["done"], **info)
+            if emit:
+                info_text = ("\n[gestore del contesto: allarme incertezza, risposta rigenerata con il testo "
+                             "d'archivio]\n" if p.lang == "it" else
+                             "\n[context manager: uncertainty alarm, answer regenerated with the archived "
+                             "text]\n")
+                self._emit_delta(emit, state, resp, {"reasoning_content": info_text})
+                # what the proxy says about itself is not the model's: the internal copy must strip it, or
+                # the next round would carry it back as if the model had thought it
+                resp["_sent_reasoning"] = (resp.get("_sent_reasoning") or "") + info_text
+            return inj
+        return None
 
     def _check_floor(self, p, phys0, body, floor, st) -> None:
         """F (0.3.5): explicit check P0 + F + margin <= W before the loop. prepare() tries a segment switch but does
@@ -1251,6 +1604,13 @@ class Proxy:
             state["sent_role"] = True
         emit({**base, "choices": [{"index": 0, "delta": delta, "finish_reason": None}]})
 
+    def _run_round(self, p, body_r, phys, rnd, tools_r, no_think, emit, stream_state):
+        """One round to the engine, streaming or not (lifted out so the uncertainty fallback can repeat it)."""
+        if emit:
+            return self._round({**answerfix.stream_body(self, p, body_r, phys, rnd, tools_r, no_think),
+                                "messages": answerfix.outbound(phys), "tools": tools_r}, emit, stream_state)
+        return answerfix.chat(self, p, body_r, phys, rnd, tools_r, no_think)
+
     def _round(self, body, emit, state):
         """Un giro in streaming da Strata. Inoltra subito ragionamento/testo/tool call del client; trattiene le
         chiamate recall. -> risposta non-stream ricostruita (+ _sent_content/_sent_reasoning).
@@ -1270,10 +1630,48 @@ class Proxy:
         holding_content = bool(state.get("final"))
         mf = _TwinDeltaOrder() if state.get("twin_strip") else None
         sent_c, sent_r = [], []
+        # 0.3.39 uncertainty alarm. `probs`: the token probabilities of this round, in order — read ONLY when
+        # the proxy itself asked for them (`twin_probs`), so with the feature off this loop behaves exactly
+        # as it did before. `hold`: the text of a round that the alarm could still replace is NOT forwarded,
+        # so no character the client receives is ever contradicted; a FINAL round is never held (there is no
+        # room to inject anything, and its native-wrapper check needs the ordinary path). `watch`: cut the
+        # generation at the first locally suspect factual token (twin_uncertain_abort).
+        probs: list = []
+        saw_probs = False  # capability metadata can exist on a channel we deliberately do not analyze
+        want_probs = bool(state.get("twin_probs")) and not off
+        hold = bool(state.get("twin_hold")) and not state.get("final")
+        held_c, held_r = [], []
+        # A future client call cannot be predicted from a text prefix. Drain tool-capable rounds so an
+        # early abort cannot silently erase a later call; only text-only rounds may be cut early.
+        internal = state.get("internal", (RECALL_NAME, LEGACY_RECALL_NAME))
+        client_tools = body.get("tool_choice") != "none" and any(
+            (t.get("function") or {}).get("name") not in internal for t in body.get("tools") or [])
+        watch = state.get("twin_watch") if hold and not client_tools and not state.get("twin_last") else None
+        aborted = False
         calls: dict[int, dict] = {}      # indice upstream -> {id, name, args, mine, cidx}
         holding = False                  # dalla prima trattenuta: le chiamate nuove del client si bufferizzano
         finish, usage, timings, meta = None, None, None, {}
         last_ka = time.monotonic()
+
+        def flush_held():
+            """Publish what the hold kept back and stop holding (a client tool call is already committed)."""
+            for key, buf in (("reasoning_content", held_r), ("content", held_c)):
+                text = "".join(buf)
+                del buf[:]
+                if not text:
+                    continue
+                # The stream goes ON after this, so the deltas go through the mark queue: it holds back
+                # anything that could still be the beginning of a marker, and it keeps the source order
+                # between the reasoning and the text channel. `strip_marks` would publish an incomplete
+                # `<|pi` and the rest would arrive separately, reassembling the marker at the client.
+                ready = mf.feed({key: text}) if mf is not None else [{key: text}]
+                for delta in ready:
+                    self._emit_delta(emit, state, meta, delta)
+                    if delta.get("content"):
+                        sent_c.append(delta["content"])
+                    if delta.get("reasoning_content"):
+                        sent_r.append(delta["reasoning_content"])
+
         try:
             for ch in call:
                 if not meta:
@@ -1287,14 +1685,27 @@ class Proxy:
                     continue
                 d = choice.get("delta") or {}
                 out = {}
+                # Probability metadata attached to a reasoning delta is private, even if its text happens
+                # to equal the public answer. Mixed-channel chunks are ambiguous and cannot drive act.
+                raw_probs = (uncertain.read_probs(choice) or uncertain.read_probs(ch)) if want_probs else []
+                saw_probs = saw_probs or bool(raw_probs)
+                new_probs = raw_probs if "reasoning_content" not in d else []
+                if new_probs:
+                    probs.extend(new_probs)
                 if d.get("reasoning_content"):
                     reasoning.append(d["reasoning_content"])
-                    out["reasoning_content"] = d["reasoning_content"]
-                    sent_r.append(d["reasoning_content"])
+                    if hold:
+                        held_r.append(d["reasoning_content"])
+                    else:
+                        out["reasoning_content"] = d["reasoning_content"]
+                        sent_r.append(d["reasoning_content"])
                 if d.get("content"):
                     content.append(d["content"])
                     public = d["content"]
-                    if holding_content:
+                    if hold:
+                        held_c.append(public)
+                        public = ""
+                    elif holding_content:
                         held_content += public
                         prefix = held_content.lstrip()
                         if "<tool_call>".startswith(prefix) or prefix.startswith("<tool_call>"):
@@ -1314,9 +1725,17 @@ class Proxy:
                                         "mine": not off and name in state.get(
                                             "internal", (RECALL_NAME, LEGACY_RECALL_NAME)),
                                         "held": not off and self.cfg.receipt_guard and is_guarded(name)}
+                        # A round that is making a call must not be cut half way: a call the client ends up
+                        # receiving would then be regenerated, and the client would have it twice.
+                        watch = None
                         if c["held"]:
                             holding = True
                         elif not c["mine"] and not holding:
+                            if hold:
+                                # a call the client is about to receive cannot be taken back: publish what
+                                # was held, in order, and give up the hold (and the intervention) for this round
+                                flush_held()
+                                hold = False
                             c["cidx"] = state["client_calls"]
                             state["client_calls"] += 1
                     c["args"] += f.get("arguments") or ""
@@ -1342,11 +1761,19 @@ class Proxy:
                     last_ka = time.monotonic()
                 if choice.get("finish_reason"):
                     finish = choice["finish_reason"]
+                if watch and new_probs and uncertain.suspect(new_probs, watch[0], watch[1]):
+                    # twin_uncertain_abort: closing the call is what tells the engine to stop generating
+                    aborted = True
+                    break
         except (ClientGone, ConnectionError):   # ConnectionError: also ConnectionAbortedError (Windows)
             call.close()
             raise ClientGone()
         finally:
             call.close()
+        # Check completion before releasing guarded calls or held text. Otherwise an EOF can commit a
+        # half-built call, or a later capability downgrade can publish an incomplete retry as success.
+        truncated = bool(state.get("twin_integrity") and finish is None and not aborted)
+        aborted = aborted or truncated
         # A standalone internal call is not a public answer. Do not leak it before
         # the managed loop can emit its explicit failure notice. Mixed client calls
         # keep their content and protocol unchanged.
@@ -1358,20 +1785,32 @@ class Proxy:
                 self._emit_delta(emit, state, meta, delta)
                 if delta.get("content"):
                     sent_c.append(delta["content"])
-        if mf is not None:
-            # Flush unresolved literal text in its original place, before later reasoning/tool deltas.
+        # Chiamate trattenute dalla guardia (solo se pulite) e chiamate del client bufferizzate perché
+        # arrivate dopo una trattenuta: inoltrate intere, in ordine di indice del motore (i buchi di indice
+        # non contano, l'ordine sì), così il client le riceve nell'ordine in cui il modello le ha emesse.
+        #
+        # 0.3.39: una generazione TAGLIATA (twin_uncertain_abort) viene buttata dal cancello dell'allarme,
+        # quindi le sue chiamate non si inoltrano: il client le riceverebbe e poi le riceverebbe di nuovo
+        # dalla rigenerazione. Se invece la generazione è intera e una chiamata del client esce, il testo
+        # trattenuto si pubblica PRIMA, nell'ordine giusto, e la trattenuta finisce qui.
+        pending_client = [c for _, c in sorted(calls.items())
+                          if not c["mine"] and c["cidx"] is None
+                          and not (c["held"] and receipt_contaminated(c["name"], c["args"]))]
+        if aborted:
+            pending_client = []
+        elif pending_client and hold:
+            flush_held()
+            hold = False
+        if mf is not None and not hold and not aborted:
+            # A guarded call may have released the hold just above: flush AFTER that release, and BEFORE
+            # the buffered client calls, so unresolved literal text keeps its place in the stream.
             for delta in mf.flush():
                 self._emit_delta(emit, state, meta, delta)
                 if delta.get("content"):
                     sent_c.append(delta["content"])
-        # Chiamate trattenute dalla guardia (solo se pulite) e chiamate del client bufferizzate perché
-        # arrivate dopo una trattenuta: inoltrate intere, in ordine di indice del motore (i buchi di indice
-        # non contano, l'ordine sì), così il client le riceve nell'ordine in cui il modello le ha emesse.
-        for _, c in sorted(calls.items()):
-            if c["mine"] or c["cidx"] is not None:
-                continue
-            if c["held"] and receipt_contaminated(c["name"], c["args"]):
-                continue                      # bloccata: non esce, il modello lo saprà dal gruppo interno
+                if delta.get("reasoning_content"):
+                    sent_r.append(delta["reasoning_content"])
+        for c in pending_client:
             c["cidx"] = state["client_calls"]
             state["client_calls"] += 1
             self._emit_delta(emit, state, meta, {"tool_calls": [
@@ -1384,10 +1823,23 @@ class Proxy:
                for _, c in sorted(calls.items())]
         if tcs:
             msg["tool_calls"] = tcs
-        return {**meta, "object": "chat.completion",
-                "choices": [{"index": 0, "message": msg, "finish_reason": finish}],
-                "usage": usage or {}, "timings": timings or {},
-                "_sent_content": "".join(sent_c), "_sent_reasoning": "".join(sent_r)}
+        out = {**meta, "object": "chat.completion",
+               "choices": [{"index": 0, "message": msg, "finish_reason": finish}],
+               "usage": usage or {}, "timings": timings or {},
+               "_sent_content": "".join(sent_c), "_sent_reasoning": "".join(sent_r)}
+        if saw_probs:
+            out["_twin_prob_metadata"] = True
+        if probs:
+            out["_twin_probs"] = probs
+        if aborted:
+            out["_twin_aborted"] = True
+            if truncated:
+                out["_twin_truncated"] = True
+                out["_twin_delivered_calls"] = any(c["cidx"] is not None for c in calls.values())
+        if hold and (held_c or held_r):
+            # still held: the managed loop either drops it (an intervention) or publishes it (_publish_held)
+            out["_twin_held"] = {"content": "".join(held_c), "reasoning_content": "".join(held_r)}
+        return out
 
     # ---------- strumenti su richiesta (paging.py) ----------
     def _internal_names(self, p, phys) -> set:

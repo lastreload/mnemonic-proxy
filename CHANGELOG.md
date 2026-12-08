@@ -72,6 +72,44 @@
   placeholder costs 114.5 tokens on average, the `<|mem …|>` marker 61.2 — 27,490 tokens back, 46.6 % less. One
   index line costs 40.1 on average. Without the `key` field the marker costs 46.4 (59.5 % less); with 5 terms,
   64.6.
+- **Uncertainty alarm (opt-in, `twin_uncertain: "observe" | "act"`).** Inside a twin conversation the proxy can
+  read the engine's own token probabilities and notice that the model is *guessing* a value its archive holds.
+  `observe` only measures: it asks for the probabilities, leaves the answer completely alone, and journals every
+  low-confidence span (`twin_uncertain_spans`) with its text, position, `p1`, margin and factual category — it is
+  the mode to run first, because the thresholds are reasoned, not fitted. `act` intervenes: when a low-confidence
+  span falls on a **factual** word (number, identifier, path, proper noun, hash — deterministic rules, decided on
+  the whole word because a BPE tokenizer splits `47213` into pieces) and a bm25 search over the **hidden** blocks
+  of **that conversation** passes its thresholds, the proxy drops the generation, injects one `user` message
+  carrying the real text with its v1 provenance header (`<|mem …|>`, same escaping and same budget discipline as
+  a `recall` result), and runs the round again. At most `twin_uncertain_max_recalls` interventions per turn
+  (default 1, so no loop is possible), never on an answer that carries a tool call, never on a round already
+  final for lack of space. A span whose token list does not line up with the published answer is journaled
+  (`twin_uncertain_unaligned`) and never acted on: the position is not guessed.
+- **Streaming: the client never reads text that is afterwards contradicted.** In `act` the text of a round that
+  could still be replaced is held back (keep-alives keep the connection alive) and published whole the moment the
+  round is known to stand; a replaced round's text never leaves the proxy. The round whose intervention budget is
+  exhausted streams live again, and a client tool call releases the hold at once, in order. The cost is stated in
+  the docs: with no intervention the time to first token becomes the time of the whole answer. `twin_uncertain_abort`
+  (off) cuts the generation at the first locally suspect token instead, trading a wasted generation when the
+  search then finds nothing.
+- **The engine's capability is never guessed.** The proxy only asks for `logprobs`/`top_logprobs` on engines whose
+  documentation defines them on `/v1/chat/completions` (`openai`, and `llama.cpp` since ggml-org/llama.cpp#10783);
+  on Strata and ds4 the function stays off with its reason in the journal (`twin_uncertain_off`), and
+  `twin_uncertain_logprobs: "on"` is the explicit way to ask anyway. An engine that answers without the
+  probabilities turns the alarm off for the process; an engine that **refuses** the request does not cost the
+  user the turn — the round is sent again without the two fields, once. The reader accepts both documented
+  shapes, `choices[].logprobs.content` and llama.cpp's own `completion_probabilities`, including the
+  `post_sampling_probs` naming variant. New module `ctxproxy/uncertain.py` (pure: no I/O, no state, tested on its
+  own in `tests/test_uncertain_spans.py`), end to end in `tests/test_uncertain_alarm.py`, specification in
+  `docs/twin-protocol.md#uncertainty-alarm`. Fourteen new options, all off by default: `twin_uncertain`,
+  `twin_uncertain_logprobs`, `twin_uncertain_p` (0.4), `twin_uncertain_margin` (0.15), `twin_uncertain_top` (5),
+  `twin_uncertain_max_recalls` (1), `twin_uncertain_k` (2), `twin_uncertain_max_tokens` (1200),
+  `twin_uncertain_piece_tokens` (600), `twin_uncertain_min_score` (8.0), `twin_uncertain_min_terms` (2),
+  `twin_uncertain_terms` (8), `twin_uncertain_context` (160), `twin_uncertain_abort` (false). With
+  `twin_uncertain` empty not one field is added to the request body, the engine's capability is not decided
+  at all (no `logprobs` field in the startup `engine` journal event or in `GET /v1/strata/engine`), and the
+  `_twin_*` names the alarm uses for its own round metadata are left alone in the engine's response, where
+  they may be a vendor extension.
 
 ## 0.3.38 — 2026-12-07
 
