@@ -2013,7 +2013,12 @@ class Manager:
             if c.startswith(AUTO_HEADS) or c.startswith("[recall:"):
                 already.update(re.findall(r"id=([rta][0-9a-f]{12})", c))
         t0 = time.time()
-        cands = self.auto_candidates(conv, terms, hidden, already, i)
+        # 0.3.39: stesso ambito del recall MANUALE. Il server passa a ogni recall `max_idx=last_user`
+        # (server.py), mentre qui il limite era l'indice dell'innesco (`i`): con l'innesco «errore» i due
+        # limiti divergevano e l'indizio automatico poteva citare un id che il recall chiamato subito dopo
+        # dal modello rifiutava. Un solo ambito, un solo limite.
+        auto_idx = max((k for k, m in enumerate(msgs) if is_human_user(m)), default=None)
+        cands = self.auto_candidates(conv, terms, hidden, already, auto_idx)
         room = cfg.window - cfg.reserve - resp - est - 64
         budget = min(cfg.auto_recall_max_tokens, max(0, room))
         if cfg.auto_recall_hint:
@@ -2023,7 +2028,7 @@ class Manager:
             return self.journal.log("auto_recall", conv=conv, trigger=trig, index=i, terms=terms, mode="hint",
                                     candidates=len(cands), hidden=len(hidden), injected=len(chosen), tokens=used,
                                     pieces=chosen, budget=budget, ms=round((time.time() - t0) * 1000, 1),
-                                    last_user=user[:300])
+                                    max_idx=auto_idx, last_user=user[:300])
         n_args = 0
         if self.lang == "it":
             head = (AUTO_HEAD + " Pezzi della parte NASCOSTA di questa conversazione che potrebbero servire per la "
@@ -2073,7 +2078,7 @@ class Manager:
         return self.journal.log("auto_recall", conv=conv, trigger=trig, index=i, terms=terms,
                                 candidates=len(cands), hidden=len(hidden), injected=len(chosen),
                                 tokens=used if chosen else 0, pieces=chosen, budget=budget,
-                                ms=round((time.time() - t0) * 1000, 1), last_user=user[:300])
+                                ms=round((time.time() - t0) * 1000, 1), max_idx=auto_idx, last_user=user[:300])
 
     # ---------- registro delle operazioni sui file ----------
     def _scan_fileops(self, conv: str, msgs: list) -> list:

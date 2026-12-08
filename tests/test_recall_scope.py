@@ -320,5 +320,59 @@ class TestArchiveConsultationKeepsTheIndexCut(Base):
         self.assertIn("not found", self.mgr.recall(p2.conv, {"id": dead}, max_idx=4, max_tokens=4000))
 
 
+# ------------------------------------------------------------------ 3. auto_recall: lo stesso ambito
+
+
+class TestAutoRecallSameScope(Base):
+    """`auto_recall` cercava i candidati con un limite diverso da quello che il server passa al recall
+    manuale (l'indice dell'innesco invece dell'ultimo messaggio umano): con l'innesco «errore» i due
+    limiti divergono e l'indizio automatico può citare un id che il recall chiamato subito dopo dal
+    modello rifiuta. Il giornale deve dichiarare il limite usato, e deve essere lo stesso."""
+
+    cfg_over = {"auto_recall": True, "auto_recall_hint": True, "auto_recall_on_error": True,
+                "auto_recall_min_score": 0.0, "auto_recall_min_terms": 1}
+
+    def failed_turn(self):
+        """Un solo messaggio umano, turno lungo (così il proxy maschera) e ultimo messaggio = errore.
+        Un identificativo distintivo (ORD-77c1) compare in UNA sola uscita: le parole comuni a tutti i
+        pezzi non contano per la soglia dei termini, quindi senza un termine distintivo non ci sono
+        candidati e il banco non proverebbe niente."""
+        msgs = [SYSTEM_A, {"role": "user",
+                           "content": "Find why the deploy of order ORD-77c1 on the billing shard fails and fix it"}]
+        for k in range(30):
+            needle = "order ORD-77c1 rejected by the billing shard validator" if k == 7 else ""
+            msgs += read_round(k, 3500, "src/billing.py", needle=needle)
+        cid = "call_fail"
+        msgs += [{"role": "assistant", "content": "", "reasoning_content": "run the deploy",
+                  "tool_calls": [{"id": cid, "type": "function",
+                                  "function": {"name": "bash",
+                                               "arguments": json.dumps({"command": "deploy billing"})}}]},
+                 {"role": "tool", "tool_call_id": cid,
+                  "content": "Error: deploy of the billing shard failed, exit code 3"}]
+        return msgs
+
+    def auto_event(self, p):
+        ev = [e for e in p.events if e.get("event") == "auto_recall"]
+        self.assertTrue(ev, "l'innesco «errore» del richiamo automatico non è scattato")
+        return ev[-1]
+
+    def test_journal_declares_the_same_limit_as_the_manual_recall(self):
+        msgs = self.failed_turn()
+        p, lu = self.prepared(msgs)
+        ev = self.auto_event(p)
+        self.assertEqual(ev.get("trigger"), "errore")
+        self.assertIn("max_idx", ev, "il giornale non dice con quale limite il richiamo automatico ha cercato")
+        self.assertEqual(ev["max_idx"], lu, "il richiamo automatico usa un limite diverso dal recall manuale")
+
+    def test_every_proposed_id_is_accepted_by_the_manual_recall(self):
+        msgs = self.failed_turn()
+        p, lu = self.prepared(msgs)
+        ev = self.auto_event(p)
+        self.assertTrue(ev["pieces"], "nessun candidato: il banco non prova niente")
+        refused = [c["rid"] for c in ev["pieces"]
+                   if "not found" in self.mgr.recall(p.conv, {"id": c["rid"]}, max_idx=lu, max_tokens=4000)]
+        self.assertEqual(refused, [], "l'indizio automatico cita id che il recall manuale rifiuta")
+
+
 if __name__ == "__main__":
     unittest.main()
