@@ -28,6 +28,31 @@
     `max_idx`. A `mode=output` link does not count as a result: it is `link`, not an empty lookup.
   The prompt sent to the engine is byte-identical in the cases without recall (40 requests of a
   single-prompt session, 2 masks, 0 recalls: same hashes as `main`).
+- **The same scope for the state derived from the archive** (security review of the branch, one red test per
+  finding):
+  - **Internal events stayed in their conversation.** `inserts` — the recall call plus its result, and the
+    automatic-recall injections, replayed on every request so the physical prefix stays stable — was keyed by
+    the chain hash alone and read without the conversation. The hash does not contain the conversation, so two
+    distinct conversations with the same prefix (two sessions kept apart by the `hint`) replayed **each
+    other's recall results verbatim** in the physical prompt. The key is now `(conv, h)`, `inserts_for` takes
+    the conversation, and existing archives are migrated keeping every row with its own conversation.
+  - **Headers no longer describe another conversation or branch.** The header of an id page took the
+    conversation from the record (`r[1]`), which for a deduplicated block is the first owning conversation:
+    it showed that conversation's file path and call id. `Structure.calls()` derived call→output links from
+    **all** branches with a per-conversation cache: the header of a live output could carry the command,
+    path and arguments id of an abandoned branch. Both are now bound to the request's scope, and the cache
+    follows the current chain.
+  - **The file register authenticates both ends.** `fileops` was filtered on `rid_out` only and keyed by
+    `(conv, idx, call_id)`: with the same call id and the same generic result (`Successfully wrote file`) two
+    branches share the output id, so the abandoned branch's row survived `INSERT OR IGNORE` and hid the live
+    one — `mode=tree` and the file history showed the abandoned path. Both ids must now be in scope, and the
+    key includes `rid_args` (migrated).
+  - `mode=first` picked the reasoning of the same message without the scope filter, so with two branches it
+    could name the dead one and miss the live one.
+  Two known asymmetries are documented and left as they are: a deduplicated block is reachable **by id** but
+  not findable by `query`/FTS (every search is scoped to `conv` first), and `cur_chain` stays in the
+  connection after the request (the server serializes the whole operation; only an embedder interleaving
+  `prepare`/`recall` by itself could see a stale scope).
 
 ## 0.3.38 — 2026-12-07
 

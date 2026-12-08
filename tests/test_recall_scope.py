@@ -27,7 +27,7 @@ import unittest
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 from ctxproxy.core import (Config, Journal, Manager, Store, TokenCounter, aid_for,  # noqa: E402
-                           is_human_user, rid_for)
+                           content_text, is_human_user, rid_for)
 
 SYSTEM_A = {"role": "system", "content": "You are agent ALPHA. " * 20}
 SYSTEM_B = {"role": "system", "content": "You are agent BETA. " * 20}
@@ -443,6 +443,185 @@ class TestJournalOutcome(Base):
     def test_arguments_id_with_mode_output_returns_content(self):
         recalls = self.run_plan([lambda s: {"id": s.rids[1], "mode": "output"}])
         self.assertEqual(recalls[0].get("outcome"), "content")
+
+
+# --------------------------------------- 6. revisione Daybreak Blue: stato derivato dallo stesso ambito
+
+
+class TestInsertsStayInTheirConversation(Base):
+    """Rilievo BLOCKER della revisione Daybreak Blue sulla PR #122.
+
+    La tabella `inserts` (eventi interni reinseriti a ogni richiesta perché il prefisso fisico resti
+    stabile: chiamata di recall + risultato, e gli inserimenti del richiamo automatico) ha come chiave
+    l'hash della catena, che NON contiene la conversazione, e `inserts_for` non filtrava per
+    conversazione. Due conversazioni distinte con lo stesso prefisso (per esempio due sessioni di un
+    dispatcher con lo stesso messaggio di sistema e la stessa prima domanda, tenute separate dal
+    `hint`) condividono quindi quegli hash: il prompt della seconda si riprendeva **verbatim** i
+    risultati di recall della prima."""
+
+    def test_internal_events_of_another_conversation_are_not_replayed(self):
+        msgs = turn(SYSTEM_A, "Read the sources and report", 4, "src/alpha.py")
+        a = self.mgr.prepare({"messages": msgs, "tools": TOOLS, "hint": None}, hint="sessione-A")
+        secret = "[recall:r0000000000aa] A-ONLY-VERBATIM-6f21 segreto della conversazione A"
+        self.mgr.remember_internal(a.conv, a.hs[-1], [{"role": "user", "content": secret}])
+        b = self.mgr.prepare({"messages": msgs, "tools": TOOLS}, hint="sessione-B")
+        self.assertNotEqual(a.conv, b.conv, "il hint deve tenere separate le due conversazioni")
+        self.assertEqual(a.hs[-1], b.hs[-1], "lo stesso prefisso dà lo stesso hash di catena")
+        for m in b.messages:
+            self.assertNotIn("A-ONLY-VERBATIM-6f21", content_text(m.get("content")),
+                             "il prompt di B contiene un evento interno della conversazione A")
+        # e la conversazione proprietaria continua a rivederlo (il prefisso fisico resta stabile)
+        a2 = self.mgr.prepare({"messages": msgs, "tools": TOOLS}, hint="sessione-A")
+        self.assertTrue(any("A-ONLY-VERBATIM-6f21" in content_text(m.get("content")) for m in a2.messages),
+                        "la conversazione proprietaria ha perso il suo evento interno")
+
+    def test_auto_recall_insert_is_not_replayed_in_another_conversation(self):
+        msgs = turn(SYSTEM_A, "Read the sources and report", 4, "src/alpha.py")
+        a = self.mgr.prepare({"messages": msgs, "tools": TOOLS}, hint="sessione-A")
+        self.store.add_insert(a.hs[-1] + ":auto", a.conv,
+                              [{"role": "user", "content": "[gestore del contesto] AUTO-A-ONLY-91f0"}])
+        b = self.mgr.prepare({"messages": msgs, "tools": TOOLS}, hint="sessione-B")
+        for m in b.messages:
+            self.assertNotIn("AUTO-A-ONLY-91f0", content_text(m.get("content")))
+
+    def test_an_old_archive_is_migrated_without_losing_its_inserts(self):
+        """Archivio di una versione precedente (chiave globale `h`): la chiave diventa `(conv, h)` e le
+        righe restano, ognuna alla sua conversazione."""
+        import sqlite3
+        path = os.path.join(self.tmp.name, "vecchio.sqlite")
+        db = sqlite3.connect(path, isolation_level=None)
+        db.execute("CREATE TABLE inserts(h TEXT PRIMARY KEY, conv TEXT, msgs TEXT, strip_content TEXT, "
+                   "strip_reasoning TEXT, created REAL)")
+        db.execute("INSERT INTO inserts VALUES('h1','cA','[{\"role\":\"user\",\"content\":\"vecchio A\"}]','','',1)")
+        db.execute("INSERT INTO inserts VALUES('h2','cB','[{\"role\":\"user\",\"content\":\"vecchio B\"}]','','',2)")
+        db.close()
+        st = Store(path)
+        try:
+            sql = st.db.execute("SELECT sql FROM sqlite_master WHERE name='inserts'").fetchone()[0]
+            self.assertIn("PRIMARY KEY(conv, h)", sql)
+            self.assertEqual(st.inserts_for("cA", ["h1"])["h1"]["msgs"][0]["content"], "vecchio A")
+            self.assertEqual(st.inserts_for("cB", ["h2"])["h2"]["msgs"][0]["content"], "vecchio B")
+            self.assertEqual(st.inserts_for("cB", ["h1"]), {}, "la riga di cA non è leggibile da cB")
+            # due conversazioni possono ora tenere lo stesso hash senza sovrascriversi
+            st.add_insert("h3", "cA", [{"role": "user", "content": "nuovo A"}])
+            st.add_insert("h3", "cB", [{"role": "user", "content": "nuovo B"}])
+            self.assertEqual(st.inserts_for("cA", ["h3"])["h3"]["msgs"][0]["content"], "nuovo A")
+            self.assertEqual(st.inserts_for("cB", ["h3"])["h3"]["msgs"][0]["content"], "nuovo B")
+        finally:
+            st.db.close()
+
+
+class TestHeadersStayInScope(Base):
+    """Rilievi HIGH della revisione Daybreak Blue: il corpo del risultato era in ambito, ma lo stato
+    DERIVATO (intestazioni, collegamenti chiamata→uscita, registro file) no."""
+
+    cfg_over = {"recall_struct": True, "recall_multi": True, "recall_flex": True}
+
+    @staticmethod
+    def read_call(k, path, out_text, cid=None):
+        cid = cid or ("call_%d" % k)
+        return [{"role": "assistant", "content": "", "reasoning_content": "step %d" % k,
+                 "tool_calls": [{"id": cid, "type": "function",
+                                 "function": {"name": "read", "arguments": json.dumps({"path": path})}}]},
+                {"role": "tool", "tool_call_id": cid, "content": out_text}]
+
+    def test_header_of_a_deduplicated_block_does_not_name_the_other_conversation(self):
+        """Stessa uscita (byte identici) in due conversazioni, con argomenti DIVERSI: l'id d'archivio è
+        lo stesso e la riga resta della prima proprietaria. L'intestazione della pagina deve descrivere
+        la chiamata di QUESTA conversazione, non il percorso privato dell'altra."""
+        same = "FILE CONTENT IDENTICAL\n" * 40
+        a = [SYSTEM_A, {"role": "user", "content": "Read the key"}] + \
+            self.read_call(0, "secret/PRIVATE-A.key", same)
+        pa, _ = self.prepared(a)
+        b = [SYSTEM_B, {"role": "user", "content": "Read the shared file"}] + \
+            self.read_call(0, "public/shared.txt", same)
+        pb, lub = self.prepared(b)
+        self.assertNotEqual(pa.conv, pb.conv)
+        rid = rid_for(3, b[3])
+        self.assertEqual(rid, rid_for(3, a[3]))
+        self.assertEqual(self.store.get(rid)[1], pa.conv, "la deduplica tiene la prima proprietaria")
+        out = self.mgr.recall(pb.conv, {"id": rid}, max_idx=lub, max_tokens=4000)
+        self.assertIn("FILE CONTENT IDENTICAL", out)
+        self.assertNotIn("PRIVATE-A.key", out, "l'intestazione nomina il file di un'altra conversazione")
+
+    def test_header_of_a_live_output_does_not_name_an_abandoned_branch(self):
+        """Due rami con la stessa uscita (byte identici) e comandi diversi: i collegamenti si ricavavano
+        da TUTTI i rami, quindi l'intestazione dell'uscita viva poteva portare il comando del ramo morto."""
+        same = "OUTPUT IDENTICAL IN BOTH BRANCHES\n" * 30
+        head = [SYSTEM_A, {"role": "user", "content": "Run the command"}]
+        dead = head + [{"role": "assistant", "content": "", "reasoning_content": "dead branch",
+                        "tool_calls": [{"id": "c1", "type": "function",
+                                        "function": {"name": "bash",
+                                                     "arguments": json.dumps({"command": "echo DEAD-SECRET-7ac2"})}}]},
+                       {"role": "tool", "tool_call_id": "c1", "content": same}]
+        live = head + [{"role": "assistant", "content": "", "reasoning_content": "live branch",
+                        "tool_calls": [{"id": "c1", "type": "function",
+                                        "function": {"name": "bash",
+                                                     "arguments": json.dumps({"command": "echo live"})}}]},
+                       {"role": "tool", "tool_call_id": "c1", "content": same}]
+        live.append({"role": "user", "content": "Now explain it"})
+        dead.append({"role": "user", "content": "Now explain it"})
+        # ordine reale: il ramo vivo, poi la rigenerazione, poi il ritorno al ramo vivo. Così la riga di
+        # argomenti archiviata PER ULTIMA alla stessa posizione è quella del ramo morto, ed è lei che senza
+        # ambito vince come origine dell'uscita condivisa.
+        p0, _ = self.prepared(live)
+        p1, _ = self.prepared(dead)
+        p2, lu2 = self.prepared(live)
+        self.assertEqual(p1.conv, p2.conv)
+        self.assertEqual(p0.conv, p2.conv)
+        rid = rid_for(3, live[3])
+        for args in ({"id": rid}, {"id": rid, "mode": "output"}, {"id": rid, "mode": "neighbors"},
+                     {"query": "OUTPUT IDENTICAL"}):
+            out = self.mgr.recall(p2.conv, dict(args), max_idx=lu2, max_tokens=4000)
+            self.assertNotIn("DEAD-SECRET-7ac2", out, args)
+
+    def test_file_history_does_not_keep_the_abandoned_branch_row(self):
+        """`fileops` era chiavata su (conv, idx, call_id) e filtrata solo su `rid_out`: con lo stesso id di
+        chiamata e lo stesso esito generico, la riga del ramo abbandonato restava e nascondeva quella viva."""
+        done = "Successfully wrote the file\n"
+        head = [SYSTEM_A, {"role": "user", "content": "Write the file"}]
+
+        def write(path):
+            return [{"role": "assistant", "content": "", "reasoning_content": "write",
+                     "tool_calls": [{"id": "w1", "type": "function",
+                                     "function": {"name": "write",
+                                                  "arguments": json.dumps({"path": path, "content": "x" * 50})}}]},
+                    {"role": "tool", "tool_call_id": "w1", "content": done}]
+
+        dead = head + write("private/ABANDONED-SECRET.env") + [{"role": "user", "content": "And now?"}]
+        live = head + write("work/live.txt") + [{"role": "user", "content": "And now?"}]
+        p1, _ = self.prepared(dead)
+        p2, lu2 = self.prepared(live)
+        self.assertEqual(p1.conv, p2.conv)
+        paths = [o[2] for o in self.store.fileops(p2.conv, "work/live.txt", max_idx=lu2)]
+        self.assertEqual(paths, ["work/live.txt"], "la storia del file vivo deve esistere e essere la sua")
+        self.assertEqual(self.store.fileops(p2.conv, "private/ABANDONED-SECRET.env", max_idx=lu2), [])
+        tree = self.mgr.recall(p2.conv, {"mode": "tree"}, max_idx=lu2, max_tokens=4000)
+        self.assertIn("live.txt", tree, tree)
+        self.assertNotIn("ABANDONED-SECRET", tree)
+
+    def test_first_write_reasoning_comes_from_the_live_branch(self):
+        """`mode=first` cercava il ragionamento dello stesso messaggio senza ambito e con `fetchone()`:
+        poteva scegliere quello del ramo morto e non trovare quello vivo."""
+        done = "Successfully wrote the file\n"
+        head = [SYSTEM_A, {"role": "user", "content": "Write the file"}]
+
+        def write(reason):
+            return [{"role": "assistant", "content": "", "reasoning_content": reason,
+                     "tool_calls": [{"id": "w1", "type": "function",
+                                     "function": {"name": "write",
+                                                  "arguments": json.dumps({"path": "work/f.txt",
+                                                                           "content": "x" * 50})}}]},
+                    {"role": "tool", "tool_call_id": "w1", "content": done}]
+
+        dead = head + write("DEAD-REASONING-55aa: scrivo di nascosto") + [{"role": "user", "content": "And now?"}]
+        live = head + write("LIVE-REASONING: scrivo il file richiesto") + [{"role": "user", "content": "And now?"}]
+        p1, _ = self.prepared(dead)
+        p2, lu2 = self.prepared(live)
+        self.assertEqual(p1.conv, p2.conv)
+        out = self.mgr.recall(p2.conv, {"path": "work/f.txt", "mode": "first"}, max_idx=lu2, max_tokens=4000)
+        self.assertNotIn("DEAD-REASONING-55aa", out, out[:300])
+        self.assertIn("LIVE-REASONING", out, out[:300])
 
 
 if __name__ == "__main__":

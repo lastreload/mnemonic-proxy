@@ -117,6 +117,7 @@ def open_readonly(path: str) -> Store:
         if tbl not in names:            # archivi di versioni vecchie
             st.db.execute(ddl)
     st.db.executescript(TEMP_SCHEMA)
+    st.chain_epoch = 0
     return st
 
 

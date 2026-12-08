@@ -209,19 +209,30 @@ class Structure:
 
     def __init__(self, store):
         self.st = store
-        self._cache: dict[str, tuple[int, dict, dict]] = {}
+        self._cache: dict[tuple, tuple[int, dict, dict]] = {}
 
-    def calls(self, conv: str) -> tuple[dict, dict]:
-        """-> (per rid di uscita: {name, path, cmd, args_rid, call_idx, link}, per rid di argomenti: [rid uscite])."""
+    def calls(self, conv: str, max_idx=None) -> tuple[dict, dict]:
+        """-> (per rid di uscita: {name, path, cmd, args_rid, call_idx, link}, per rid di argomenti: [rid uscite]).
+
+        Nello stesso ambito del resto del recall (`core.chain_ok`): senza filtro, i collegamenti venivano
+        ricavati da TUTTI i rami della conversazione, quindi l'intestazione di un'uscita viva poteva
+        portare il comando, il percorso e l'id degli argomenti di un ramo abbandonato (rilievo HIGH della
+        revisione Daybreak Blue). Il registro file è ammesso solo se ENTRAMBI i suoi estremi sono in
+        ambito. La cache tiene conto della catena corrente (`chain_epoch`), non solo della conversazione.
+        """
+        mi = 10 ** 9 if max_idx is None else max_idx
+        key = (conv, mi, self.st.chain_epoch)
         with self.st.lock:
             n = self.st.db.execute("SELECT count(*) FROM archive WHERE conv=?", (conv,)).fetchone()[0]
-            c = self._cache.get(conv)
+            c = self._cache.get(key)
             if c and c[0] == n:
                 return c[1], c[2]
             rows = self.st.db.execute("SELECT rid, idx, role, name, content FROM archive WHERE conv=? AND role IN "
-                                      "('assistant-tool-args', 'tool') ORDER BY idx", (conv,)).fetchall()
-            fops = self.st.db.execute("SELECT call_id, op, path, rid_args, rid_out FROM fileops WHERE conv=?",
-                                      (conv,)).fetchall()
+                                      "('assistant-tool-args', 'tool') AND " + chain_ok() + " ORDER BY idx",
+                                      (conv, mi)).fetchall()
+            fops = self.st.db.execute("SELECT call_id, op, path, rid_args, rid_out FROM fileops WHERE conv=? AND "
+                                      + chain_ok("idx", "rid_out") + " AND " + chain_ok("idx", "rid_args"),
+                                      (conv, mi, mi)).fetchall()
         by_out, by_args = {}, {}
         reg = {r[4]: r for r in fops}
         cur, k, calls = None, 0, []
@@ -253,7 +264,7 @@ class Structure:
                 by_args.setdefault(info["args_rid"], []).append(rid)
             k += 1
             by_out[rid] = info
-        self._cache[conv] = (n, by_out, by_args)
+        self._cache[key] = (n, by_out, by_args)
         return by_out, by_args
 
 
@@ -466,7 +477,7 @@ class Recall2:
                 # Output ids already name the requested text. Do not discard query/offset as navigation.
                 return self.mgr._recall_page(conv, args, max_idx, meta,
                                              self.cfg.recall_max_tokens if max_tokens is None else max_tokens,
-                                             head_fn=self._id_head, info=info)
+                                             head_fn=self._head_fn(conv), info=info)
             mark_outcome(info, "link")
             return self.L("recall: mode=output con query/offset richiede un id di uscita; usa prima mode=output "
                           "senza query per trovare gli id collegati",
@@ -479,8 +490,8 @@ class Recall2:
             # propaga solo i campi presenti: un offset assente non è offset=0
             fwd = {"id": rid, **{k: args[k] for k in ("offset", "query") if args.get(k) not in (None, "")}}
             if max_tokens is not None:
-                return self.mgr._recall_page(conv, fwd, max_idx, meta, max_tokens, head_fn=self._id_head, info=info)
-            return self.mgr.recall_legacy(conv, fwd, max_idx, meta, head_fn=self._id_head, info=info)
+                return self.mgr._recall_page(conv, fwd, max_idx, meta, max_tokens, head_fn=self._head_fn(conv), info=info)
+            return self.mgr.recall_legacy(conv, fwd, max_idx, meta, head_fn=self._head_fn(conv), info=info)
         if path:
             return self.file(conv, path, mode or "timeline", args, max_idx, meta)
         qs = args.get("queries")
@@ -507,10 +518,18 @@ class Recall2:
             hits = sorted(hits, key=lambda h: (not h["strong"], h["idx"]))
         return self.render(conv, hits, qs, terms, stats, cuts, meta, by_time=order in ("tempo", "time"))
 
-    def _id_head(self, r, off, chunk_len, total):
-        conv = r[1]
+    def _id_head(self, r, off, chunk_len, total, conv=None):
+        """Intestazione di una pagina per id. La conversazione è quella della RICHIESTA, non `r[1]`: con
+        l'eccezione dei blocchi condivisi per deduplica il record può appartenere alla prima conversazione
+        proprietaria, e leggere lì segmenti e collegamenti mostrava il percorso e l'id della chiamata di
+        quell'altra conversazione (rilievo HIGH della revisione Daybreak Blue)."""
+        conv = conv or r[1]
         cuts = seg_bounds(self.st, conv)
         return self.head(r[0], r[2], r[3], r[6], conv, cuts, span=(off, off + chunk_len), total=total) + "\n"
+
+    def _head_fn(self, conv):
+        """`head_fn` legato alla conversazione della richiesta (vedi `_id_head`)."""
+        return lambda r, off, chunk_len, total: self._id_head(r, off, chunk_len, total, conv)
 
     def render(self, conv, hits, qs, terms, stats, cuts, meta, by_time=False, limit=8):
         n_strong = sum(h["strong"] for h in hits)
@@ -586,8 +605,8 @@ class Recall2:
         files = []
         with self.st.lock:
             for p, in self.st.db.execute("SELECT path FROM fileops WHERE conv=? AND " + chain_ok("idx", "rid_out")
-                                          + " AND op IN ('write','edit') "
-                                         "GROUP BY path ORDER BY count(*) DESC LIMIT 6", (conv, max_idx)):
+                                         + " AND " + chain_ok("idx", "rid_args") + " AND op IN ('write','edit') "
+                                         "GROUP BY path ORDER BY count(*) DESC LIMIT 6", (conv, max_idx, max_idx)):
                 files.append(p.rsplit("/", 2)[-2:] and "/".join(p.rsplit("/", 2)[-2:]))
         if self.en:
             s = ["recall: no results for %s." % ", ".join(repr(q) for q in qs), "Suggestions:"]
@@ -645,10 +664,11 @@ class Recall2:
                           "reasoning)]")
                    % (p2, idx + 1, seg_of(cuts, idx), op, outcome_text(esito, "en" if self.en else "it"), ra, ro,
                       "t?")]
-            # ragionamento dello stesso messaggio
+            # ragionamento dello stesso messaggio, nello stesso ambito (altrimenti con due rami si poteva
+            # scegliere il `tid` morto e perdere quello vivo)
             with self.st.lock:
-                tr = self.st.db.execute("SELECT rid FROM archive WHERE conv=? AND idx=? AND role='assistant-reasoning'",
-                                        (conv, idx)).fetchone()
+                tr = self.st.db.execute("SELECT rid FROM archive WHERE conv=? AND idx=? AND role='assistant-reasoning'"
+                                        " AND " + chain_ok(), (conv, idx, max_idx)).fetchone()
             out[0] = out[0].replace("id=t?", "id=%s" % tr[0] if tr else self.L("(nessuno)", "(none)"))
             used = self.tc.count(out[0])
             for rid, role in ((ra, "assistant-tool-args"), (tr[0] if tr else None, "assistant-reasoning")):
@@ -777,7 +797,7 @@ class Recall2:
         # per deduplica appartiene formalmente alla prima conversazione proprietaria
         cuts = seg_bounds(self.st, conv)
         idx = r[2]
-        by_out, by_args = self.sx.calls(conv)
+        by_out, by_args = self.sx.calls(conv, max_idx)
         if mode in ("output", "uscita"):
             outs = by_args.get(rid, [])
             if r[3] == "tool":
@@ -852,9 +872,9 @@ class Recall2:
             users = self.st.db.execute("SELECT idx, content FROM archive WHERE conv=? AND role='user' AND idx BETWEEN ? "
                                        "AND ? AND " + chain_ok() + " ORDER BY idx", (conv, lo, hi, max_idx)).fetchall()
             fops = self.st.db.execute("SELECT idx, op, path, outcome FROM fileops WHERE conv=? AND idx BETWEEN ? AND ? "
-                                      "AND " + chain_ok("idx", "rid_out") + " ORDER BY idx",
-                                      (conv, lo, hi, max_idx)).fetchall()
-        by_out, _ = self.sx.calls(conv)
+                                      "AND " + chain_ok("idx", "rid_out") + " AND " + chain_ok("idx", "rid_args")
+                                      + " ORDER BY idx", (conv, lo, hi, max_idx, max_idx)).fetchall()
+        by_out, _ = self.sx.calls(conv, max_idx)
         with self.st.lock:
             tools = self.st.db.execute("SELECT rid, idx, content FROM archive WHERE conv=? AND role='tool' AND idx "
                                        "BETWEEN ? AND ? AND " + chain_ok() + " ORDER BY idx",

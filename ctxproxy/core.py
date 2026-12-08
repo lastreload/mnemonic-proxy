@@ -904,8 +904,8 @@ CREATE TABLE IF NOT EXISTS chains(h TEXT PRIMARY KEY, conv TEXT, idx INT);
 CREATE TABLE IF NOT EXISTS masks(h TEXT PRIMARY KEY, conv TEXT, idx INT, rid TEXT, tokens INT, created REAL);
 CREATE TABLE IF NOT EXISTS segments(conv TEXT, seg INT, cut_idx INT, cut_h TEXT, notes_msg TEXT, kind TEXT,
     created REAL, PRIMARY KEY(conv, seg));
-CREATE TABLE IF NOT EXISTS inserts(h TEXT PRIMARY KEY, conv TEXT, msgs TEXT, strip_content TEXT,
-    strip_reasoning TEXT, created REAL);
+CREATE TABLE IF NOT EXISTS inserts(h TEXT, conv TEXT, msgs TEXT, strip_content TEXT,
+    strip_reasoning TEXT, created REAL, PRIMARY KEY(conv, h));
 CREATE TABLE IF NOT EXISTS anchors(conv TEXT, seg INT, idx INT, phash TEXT, file TEXT, tokens INT, created REAL,
     PRIMARY KEY(conv, seg));
 CREATE TABLE IF NOT EXISTS pins(id INTEGER PRIMARY KEY AUTOINCREMENT, conv TEXT, idx INT, text TEXT, created REAL,
@@ -915,7 +915,7 @@ CREATE TABLE IF NOT EXISTS autosaves(file TEXT PRIMARY KEY, conv TEXT, seg INT, 
 CREATE TABLE IF NOT EXISTS kv(k TEXT PRIMARY KEY, v TEXT);
 CREATE TABLE IF NOT EXISTS drops(conv TEXT, idx INT, created REAL, PRIMARY KEY(conv, idx));
 CREATE TABLE IF NOT EXISTS fileops(conv TEXT, idx INT, call_id TEXT, op TEXT, path TEXT, outcome TEXT, rid_args TEXT,
-    rid_out TEXT, head TEXT, PRIMARY KEY(conv, idx, call_id));
+    rid_out TEXT, head TEXT, PRIMARY KEY(conv, idx, call_id, rid_args));
 """
 # Ricerca (GPT-ANSWER3 §ricerca): indice FTS5 a contenuto esterno sull'archivio, aggiornato da trigger.
 FTS_SCHEMA = """
@@ -941,6 +941,7 @@ class Store:
                 self.db.execute(sql)
             except sqlite3.OperationalError:
                 pass                      # colonna già presente
+        self._migrate_keys()
         self.fts = True
         try:
             self.db.executescript(FTS_SCHEMA)
@@ -954,7 +955,49 @@ class Store:
         # nella connessione, non tocca il file e non sopravvive al riavvio (è stato di una richiesta).
         self.db.execute("CREATE TEMP TABLE IF NOT EXISTS cur_chain(rid TEXT PRIMARY KEY, idx INT)")
         self.db.execute("CREATE INDEX IF NOT EXISTS temp.cur_chain_idx ON cur_chain(idx)")
+        self.chain_epoch = 0              # cambia a ogni set_chain: invalida le cache che dipendono dall'ambito
         self.lock = threading.RLock()
+
+    def _migrate_keys(self) -> None:
+        """Chiavi primarie troppo larghe, corrette dalla revisione dell'ambito unico (0.3.39).
+
+        - `inserts` aveva `h` (hash della catena) come chiave GLOBALE e si leggeva senza conversazione.
+          L'hash non contiene la conversazione, quindi due conversazioni distinte con lo stesso prefisso
+          (per esempio due sessioni tenute separate dal `hint`) si riprendevano a vicenda gli eventi
+          interni -- cioè i risultati di recall -- verbatim nel prompt fisico. Chiave ora `(conv, h)`.
+        - `fileops` aveva `(conv, idx, call_id)`: due rami con lo stesso id di chiamata alla stessa
+          posizione si escludevano a vicenda (`INSERT OR IGNORE`), e restava la riga del ramo
+          abbandonato. Chiave ora con anche `rid_args`, che identifica il ramo.
+
+        Le righe esistenti restano, ognuna con la sua conversazione e il suo ramo.
+        """
+        for name, ddl, cols, key in (
+            ("inserts",
+             "CREATE TABLE %s(h TEXT, conv TEXT, msgs TEXT, strip_content TEXT, strip_reasoning TEXT, "
+             "created REAL, PRIMARY KEY(conv, h))",
+             "h, conv, msgs, strip_content, strip_reasoning, created", "PRIMARY KEY(conv, h)"),
+            ("fileops",
+             "CREATE TABLE %s(conv TEXT, idx INT, call_id TEXT, op TEXT, path TEXT, outcome TEXT, "
+             "rid_args TEXT, rid_out TEXT, head TEXT, PRIMARY KEY(conv, idx, call_id, rid_args))",
+             "conv, idx, call_id, op, path, outcome, rid_args, rid_out, head",
+             "PRIMARY KEY(conv, idx, call_id, rid_args)"),
+        ):
+            try:
+                sql = (self.db.execute("SELECT sql FROM sqlite_master WHERE type='table' AND name=?",
+                                       (name,)).fetchone() or [""])[0] or ""
+                if not sql or key in " ".join(sql.split()):
+                    continue
+                self.db.execute("BEGIN")
+                self.db.execute(ddl % (name + "_new"))
+                self.db.execute("INSERT OR IGNORE INTO %s_new(%s) SELECT %s FROM %s" % (name, cols, cols, name))
+                self.db.execute("DROP TABLE %s" % name)
+                self.db.execute("ALTER TABLE %s_new RENAME TO %s" % (name, name))
+                self.db.execute("COMMIT")
+            except sqlite3.Error:
+                try:
+                    self.db.execute("ROLLBACK")
+                except sqlite3.Error:
+                    pass
 
     def _in(self, sql: str, keys: list, extra: tuple = ()):
         out = []
@@ -997,6 +1040,9 @@ class Store:
             if replace:
                 self.db.execute("DELETE FROM cur_chain")
             self.db.executemany("INSERT OR IGNORE INTO cur_chain VALUES(?,?)", pairs)
+            # chi mette in cache qualcosa che dipende dall'ambito (recall2.Structure.calls) deve poter
+            # vedere che la catena è cambiata
+            self.chain_epoch += 1
 
     def in_chain(self, rid: str) -> bool:
         if not rid:
@@ -1132,13 +1178,18 @@ class Store:
             return self.db.total_changes - before
 
     def fileops(self, conv: str, path: str, max_idx: int | None = None):
+        """Storia delle operazioni su un file, nello stesso ambito del resto del recall. Devono essere in
+        ambito ENTRAMBI gli estremi della riga: con `rid_out` solo, due rami con lo stesso risultato
+        generico («Successfully wrote file») hanno lo stesso id d'uscita e la riga del ramo abbandonato
+        passava portando il suo percorso (rilievo HIGH della revisione Daybreak Blue)."""
         p = (path or "").strip()
+        mi = 10 ** 9 if max_idx is None else max_idx
         with self.lock:
             return self.db.execute(
                 "SELECT idx, op, path, outcome, rid_args, rid_out, head FROM fileops WHERE conv=? AND "
-                + chain_ok("idx", "rid_out") + " AND "
+                + chain_ok("idx", "rid_out") + " AND " + chain_ok("idx", "rid_args") + " AND "
                 "(path=? OR path LIKE ? OR ? LIKE '%' || path) ORDER BY idx",
-                (conv, 10 ** 9 if max_idx is None else max_idx, p, "%" + p, p)).fetchall()
+                (conv, mi, mi, p, "%" + p, p)).fetchall()
 
     def anchor(self, conv: str, seg: int):
         with self.lock:
@@ -1220,9 +1271,13 @@ class Store:
                             "VALUES(?,?,?,?,?,?,?)",
                             (conv, seg, cut_idx, cut_h, notes_msg, kind, time.time()))
 
-    def inserts_for(self, hs: list[str]) -> dict[str, dict]:
+    def inserts_for(self, conv: str, hs: list[str]) -> dict[str, dict]:
+        """Eventi interni da reinserire, SOLO di questa conversazione: l'hash della catena non la
+        contiene, e due sessioni con lo stesso prefisso condividono quegli hash (vedi
+        `_migrate_inserts_key`)."""
         with self.lock:
-            rows = self._in("SELECT h, msgs, strip_content, strip_reasoning FROM inserts WHERE h IN (?)", hs)
+            rows = self._in("SELECT h, msgs, strip_content, strip_reasoning FROM inserts WHERE conv=? AND h IN (?)",
+                            hs, (conv,))
         return {h: {"msgs": json.loads(m), "strip_content": sc or "", "strip_reasoning": sr or ""}
                 for h, m, sc, sr in rows}
 
@@ -1427,11 +1482,14 @@ class Manager:
                 return seg, cut_idx, notes_msg, kind, bool(segs)
         return None, 0, None, None, bool(segs)
 
-    def build(self, msgs: list, hs: list[str], start: int, notes_msg: str | None, pins_msg: str | None = None):
+    def build(self, msgs: list, hs: list[str], start: int, notes_msg: str | None, pins_msg: str | None = None,
+              conv: str = ""):
         """-> (fisico, origine) dove origine[j] = indice client del messaggio fisico j, o None (testa/interni)."""
         masks = self.store.masks_for(hs[start:] + [h + THINK_SUFFIX for h in hs[start:]]
                                      + [h + ARGS_SUFFIX for h in hs[start:]] + [h + DROP_SUFFIX for h in hs[start:]])
-        inserts = self.store.inserts_for(hs[start:] + [h + AUTO_SUFFIX for h in hs[start:]])
+        # gli eventi interni da reinserire sono SOLO quelli di questa conversazione (vedi inserts_for):
+        # senza conversazione non si reinserisce niente
+        inserts = self.store.inserts_for(conv, hs[start:] + [h + AUTO_SUFFIX for h in hs[start:]])
         phys, origin = [], []
         if notes_msg is not None:
             if msgs and msgs[0].get("role") in ("system", "developer"):
@@ -1686,7 +1744,7 @@ class Manager:
             events.append(self.journal.log("segment_miss", conv=conv,
                                            note="storia modificata prima del taglio: segmenti non applicabili"))
         pins_msg = self.store.segment_pins(conv, seg) if seg else None
-        phys, origin = self.build(msgs, hs, start, notes_msg, pins_msg)
+        phys, origin = self.build(msgs, hs, start, notes_msg, pins_msg, conv)
         tools = self.promote_tools(tools_base, catalog, phys, split=split)
         est, per = self.estimate(phys, tools)
         virtual, _ = self.estimate(msgs, client_tools)
@@ -1699,7 +1757,7 @@ class Manager:
         if cfg.mask_enabled and est > cfg.mask_trigger:
             ev = self._mask_batch(conv, msgs, hs, phys, origin, per, est, seg or 0)
             if ev:
-                phys, origin = self.build(msgs, hs, start, notes_msg, pins_msg)
+                phys, origin = self.build(msgs, hs, start, notes_msg, pins_msg, conv)
                 tools = self.promote_tools(tools_base, catalog, phys, split=split)
                 est2, per = self.estimate(phys, tools)
                 # Δ MISURATO sulla stessa richiesta con/senza il pacchetto (GPT-ANSWER3 passo 1)
@@ -1727,7 +1785,7 @@ class Manager:
         if cfg.mask_enabled and est + resp + cfg.reserve + 8 > cfg.window:
             ev = self._mask_current_tools(conv, msgs, hs, phys, origin, per, est, tools, resp, seg or 0)
             if ev:
-                phys, origin = self.build(msgs, hs, start, notes_msg, pins_msg)
+                phys, origin = self.build(msgs, hs, start, notes_msg, pins_msg, conv)
                 tools = self.promote_tools(tools_base, catalog, phys, split=split)
                 est2, per = self.estimate(phys, tools)
                 ev["tokens_saved_measured"] = est - est2
@@ -1743,7 +1801,7 @@ class Manager:
             events.extend(ev)
             seg, start, notes_msg, _, _ = self._segment_for(conv, hs)
             pins_msg = self.store.segment_pins(conv, seg) if seg else None
-            phys, origin = self.build(msgs, hs, start, notes_msg, pins_msg)
+            phys, origin = self.build(msgs, hs, start, notes_msg, pins_msg, conv)
             tools = self.promote_tools(tools_base, catalog, phys, split=split)
             est, per = self.estimate(phys, tools)
 
@@ -1753,7 +1811,7 @@ class Manager:
             if ev is not None:
                 events.append(ev)
                 if ev.get("injected"):
-                    phys, origin = self.build(msgs, hs, start, notes_msg, pins_msg)
+                    phys, origin = self.build(msgs, hs, start, notes_msg, pins_msg, conv)
                     tools = self.promote_tools(tools_base, catalog, phys, split=split)
                     est, per = self.estimate(phys, tools)
 
@@ -2016,7 +2074,7 @@ class Manager:
         if trig is None:
             return None
         key = hs[i] + AUTO_SUFFIX
-        if self.store.inserts_for([key]):
+        if self.store.inserts_for(conv, [key]):
             return None                     # già deciso a una richiesta precedente: build() lo reinserisce
         user, terms = self._auto_query(msgs, i)
         hidden = self._hidden_rids(msgs, hs, start)
