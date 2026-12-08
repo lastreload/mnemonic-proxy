@@ -554,23 +554,25 @@ prefix contract are requirements to test, not conclusions inferred from plausibl
 ### Known limits of v1 (deliberately out of scope)
 
 v1 is designed for one local user talking to one twinned model, with the protocol optional and off by
-default. Its threat model is ordinary text and model error, not a client built to attack the proxy. The
-following are known, documented and left to a later version, with a test marked for each where one exists:
+default. Its threat model is ordinary text and model error, not a client built to attack the proxy.
+The following are acceptance limits and follow-up areas. Defensive checks in these areas do not amount to
+qualification against a deliberately hostile client:
 
-- The boundary encoder groups the parts of a message the way the implemented renderers do. A client that
-  sends a part shape no implemented renderer handles is refused rather than guessed at; a client that lies
-  about its own template is outside the contract.
-- A tool catalogue supplied through `chat_template_kwargs` is counted and rendered, but the schema policy is
-  applied to the `tools` field; a client that passes a catalogue only through template arguments can state a
-  name the policy would have rejected.
-- Window receipts quote the arguments of the call they describe. Those arguments are the model's text, so a
-  receipt is not evidence about anything other than the call it belongs to.
-- The per-request mark ceiling is counted per scan, not once for the whole request; a model that emits marks
-  across many internal replies of one request can exceed the nominal figure for a single request.
-- The archive's keyword frequencies are global, so they describe the whole archive rather than one
-  conversation.
-- Two conversations whose first request is identical share a fingerprint, so a conversation born off can be
-  activated by a later request that carries the activating header.
+- The boundary encoder follows the implemented renderers. Arbitrary client-supplied templates and
+  unsupported content-part shapes are not an authenticated rendering contract.
+- Both `tools` and the supported `chat_template_kwargs.tools` override pass the schema checks. This does
+  not validate arbitrary template code or every engine-specific alternate catalogue representation.
+- Window receipts describe model-supplied arguments, not independently verified facts about a resource.
+  They must not be interpreted as evidence that the underlying operation succeeded.
+- History and live replies share a fixed mark allowance, and unterminated marks have a holding ceiling.
+  Over-limit marks can be ignored or released as escaped ordinary text; exhaustive resource-abuse
+  qualification is not part of local-inference acceptance.
+- Keyword ranking is statistical, not semantic or exhaustive. Candidate selection and recall metadata
+  accounting have further language/tokenizer and paging refinements; token estimates are not engine billing.
+- Activation choices are sticky for ordinary supported histories. This is not authentication of client
+  conversation hints, submitted assistant history or replayed receipts.
+- Auxiliary handoff/seal calls do not implement every interactive mark operation of an ordinary answer.
+  Aggregate accounting and every hidden-history/index representation are not fully qualified here.
 
 With the protocol off none of the above applies: there is no state block, no mark reading and no extension
 schema. See "What the protocol deliberately does not change" for the three released behaviors v1 keeps.
