@@ -88,8 +88,9 @@ class TestCrossConversationMask(unittest.TestCase):
         self.assertEqual(st.twin_marks(pa.conv), {rid: "drop"})
         self.assertEqual(st.twin_marks(pb.conv), {})
         self.assertIn("PRAGMA journal=wal", all_text(pb))
-        self.assertIsNotNone(st.get(rid, pb.conv))
-        self.assertEqual(st.get(rid, pb.conv)[5], next(m["content"] for m in h if m["role"] == "tool"))
+        self.assertIsNotNone(st.get(rid, pb.conv, twin=True))
+        self.assertEqual(st.get(rid, pb.conv, twin=True)[5],
+                         next(m["content"] for m in h if m["role"] == "tool"))
         cited = h + [{"role": "assistant", "content": f'<|fact key=journal value=wal src={rid}|>'}]
         mb.prepare({"model": "m", "messages": cited, "max_tokens": 256}, hint="B")
         self.assertEqual(len(jb.of("twin_fact")), 1)

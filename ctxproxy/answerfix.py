@@ -44,6 +44,26 @@ def _text(c) -> str:
     return "\n".join(out)
 
 
+def outbound(msgs: list) -> list:
+    """The messages as the engine must receive them: the proxy's private keys never leave the proxy."""
+    from .window import clean
+    return clean(msgs)
+
+
+def logical(msgs: list) -> list:
+    """The client's conversation without the proxy's own physical tail.
+
+    The twin protocol appends a block of state as the last message, which is a requirement of the prompt
+    and not a turn of the conversation: the post-recall behaviors must keep reading the LOGICAL end, or a
+    successful recall stops providing a reasoning budget and stops being repaired (third review,
+    functional HIGH 5).
+    """
+    end = len(msgs)
+    while end and isinstance(msgs[end - 1], dict) and msgs[end - 1].get("_twin_state"):
+        end -= 1
+    return msgs if end == len(msgs) else msgs[:end]
+
+
 def recall_call_ids(msgs, aliases) -> set:
     return {c.get("id") for m in msgs if m.get("role") == "assistant"
             for c in m.get("tool_calls") or [] if (c.get("function") or {}).get("name") in aliases}
@@ -51,12 +71,14 @@ def recall_call_ids(msgs, aliases) -> set:
 
 def ends_with_recall(msgs, aliases) -> bool:
     """La richiesta termina con il risultato di un recall (uno o più messaggi tool, l'ultimo di un recall)."""
+    msgs = logical(msgs)
     if not msgs or msgs[-1].get("role") != "tool":
         return False
     return msgs[-1].get("tool_call_id") in recall_call_ids(msgs, aliases)
 
 
 def last_recall_text(msgs, aliases) -> str:
+    msgs = logical(msgs)
     ids = recall_call_ids(msgs, aliases)
     for m in reversed(msgs):
         if m.get("role") == "tool" and m.get("tool_call_id") in ids:
@@ -149,7 +171,7 @@ def chat(proxy, p, body: dict, phys: list, rnd: int, tools="_p", no_think: bool 
     tools: quelli del giro (0.3.3: la chiamata finale per spazio non offre gli strumenti del proxy)."""
     tools = p.tools if tools == "_p" else tools
     send = thinking_body(proxy, p, body, phys, rnd, tools, no_think)
-    resp = proxy.up.chat({**send, "messages": phys, "tools": tools})
+    resp = proxy.up.chat({**send, "messages": outbound(phys), "tools": tools})
     if send is not body and isinstance(resp, dict):
         resp["_af_thinking"] = True
         msg = (resp.get("choices") or [{}])[0].get("message") or {}

@@ -323,7 +323,10 @@ structure and then serialized correctly, rather than inserting an invalid JSON b
 physical-prompt transformation, not a modification of the raw archived arguments.
 
 Consecutive text parts are checked as their concatenated text, since a template can join them. Parts are
-merged when encoding requires it; unchanged parts remain unchanged. A non-text part breaks the text run.
+merged when encoding requires it; unchanged parts remain unchanged. A part the renderer OMITS entirely
+(refusal, audio, file, unknown type) does NOT break the text run: the template joins the text on either
+side of it, so the encoder groups them together (`render.text_runs`). A part that renders as a placeholder
+instead of text, such as an image, does break the run.
 
 The same ownership rule covers receipts, call notes, pinned points, handoff notes, saved first-request text,
 automatic recall inserts and internal recall history. Raw persisted inserts are rendered according to the
@@ -457,6 +460,23 @@ An already activated conversation remains on even if the global option becomes e
 conversation choice, not a per-request toggle. See the proof qualifications below before interpreting
 “unchanged” as a statement about executed compatibility evidence.
 
+### What the protocol deliberately does not change
+
+Off means the released behavior, not a better behavior. Three pre-existing defects of 0.3.38 therefore stay
+exactly as they are, because changing them would be a change of the released product under the guise of
+adding an optional protocol:
+
+- recall by id falls back to the whole archive when the id is not a block of the current conversation;
+- a persisted insert is keyed by the fingerprint of its text, so two conversations whose first request is
+  identical share it;
+- an ordinary mask is keyed by the fingerprint of the block, so it applies wherever that block appears.
+
+With the protocol ON all three are scoped to the conversation: recall by id refuses a foreign id, inserts
+are written under a per-conversation key, and the protocol's own marks never leave their conversation. The
+equality with the release is pinned down by tests, so repairing the released behavior stays a deliberate
+decision instead of arriving as drift. The archive's extension tables are created at activation, never by
+opening a store, so with the protocol off the SQLite schema is the released one.
+
 ## Options
 
 | field | default | meaning |
@@ -523,3 +543,27 @@ prefix contract are requirements to test, not conclusions inferred from plausibl
 - **No automatic quality claim.** Better answers from training on this dialect require a separate evaluation.
 - **No general authentication of assistant history.** Role-based acceptance is part of the client trust
   contract; quoting and escaping do not establish who originally authored a submitted assistant message.
+
+### Known limits of v1 (deliberately out of scope)
+
+v1 is designed for one local user talking to one twinned model, with the protocol optional and off by
+default. Its threat model is ordinary text and model error, not a client built to attack the proxy. The
+following are known, documented and left to a later version, with a test marked for each where one exists:
+
+- The boundary encoder groups the parts of a message the way the implemented renderers do. A client that
+  sends a part shape no implemented renderer handles is refused rather than guessed at; a client that lies
+  about its own template is outside the contract.
+- A tool catalogue supplied through `chat_template_kwargs` is counted and rendered, but the schema policy is
+  applied to the `tools` field; a client that passes a catalogue only through template arguments can state a
+  name the policy would have rejected.
+- Window receipts quote the arguments of the call they describe. Those arguments are the model's text, so a
+  receipt is not evidence about anything other than the call it belongs to.
+- The per-request mark ceiling is counted per scan, not once for the whole request; a model that emits marks
+  across many internal replies of one request can exceed the nominal figure for a single request.
+- The archive's keyword frequencies are global, so they describe the whole archive rather than one
+  conversation.
+- Two conversations whose first request is identical share a fingerprint, so a conversation born off can be
+  activated by a later request that carries the activating header.
+
+With the protocol off none of the above applies: there is no state block, no mark reading and no extension
+schema. See "What the protocol deliberately does not change" for the three released behaviors v1 keeps.

@@ -1,10 +1,13 @@
 # Author: Maurizio Verde — LastReload
 """Compare complete wire-proof-v2 dumps, never trusting a stored digest.
 
-All metadata must match. --counter-proof permits ONLY a twin-mode difference for
-an explicit baseline-off/branch-on sensitivity check; it never blesses contents.
-The baseline lacks three extension tables. Absence equals an EMPTY twin table,
-not a populated table. No other persistence or wire difference is normalized.
+All metadata must match, and so must the SQLite schema: with the protocol off the
+branch must not create a table, an index or a column the release does not have.
+--counter-proof permits ONLY a twin-mode difference for an explicit baseline-off/
+branch-on sensitivity check; it never blesses contents. No persistence or wire
+difference is normalized (third review, functional BLOCKER 2: the previous version
+treated three absent extension tables as equal to empty ones, which hid the fact
+that opening an archive with the protocol off already created them).
 """
 from __future__ import annotations
 
@@ -15,7 +18,6 @@ import re
 import sys
 
 MARKERS = ("<|mem", "<|mnemo", "<|fact", "<|budget", "<|pin", "<|drop", "<|failed", "<|index")
-EMPTY_EXTENSIONS = {"twin_facts", "twin_marks", "twin_keys"}
 ESCAPED = re.compile(r"<\\+\||&lt;\|")
 
 
@@ -31,9 +33,6 @@ def differences(left, right, path, errors):
         for key in sorted(left.keys() | right.keys()):
             child = path + "/" + key
             if key not in left or key not in right:
-                value = left.get(key, right.get(key))
-                if path.endswith("/sqlite") and key in EMPTY_EXTENSIONS and value.get("rows") == []:
-                    continue
                 errors.append("%s: missing on %s" % (child, "left" if key not in left else "right"))
             else:
                 differences(left[key], right[key], child, errors)
@@ -113,7 +112,7 @@ def main():
         if len(errors) > a.max_errors:
             print(" ... and %d more" % (len(errors) - a.max_errors))
         return 1
-    print("byte-for-byte identical on both trees (including persistence; empty twin extensions permitted).")
+    print("byte-for-byte identical on both trees, persistence and SQLite schema included.")
     return 0
 
 

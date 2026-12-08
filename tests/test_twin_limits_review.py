@@ -72,7 +72,9 @@ class TestMarkerLimits(unittest.TestCase):
         m._scan_twin_marks(conv, history, chain(history, None))
         self.assertEqual(len(st.twin_facts(conv)), 512)
         self.assertEqual(len(jr.of("twin_fact")), 512)
-        self.assertLessEqual(len(queries), 3000)
+        # Bounded SQL per accepted mark, never a rescan: the idempotency probe plus the four statements of
+        # the one transaction that supersedes the previous value and inserts the new one.
+        self.assertLessEqual(len(queries), 6 * 512 + 200)
         before = len(jr.events)
         queries.clear()
         m._scan_twin_marks(conv, history, chain(history, None))

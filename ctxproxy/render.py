@@ -40,6 +40,12 @@ EFFORT = {"none": None, "off": None, "minimal": None, "disabled": None, "false":
           "low": "low", "medium": "medium", "high": "xhigh", "xhigh": "xhigh", "max": "xhigh", "maximum": "xhigh"}
 VISION = "<|vision_start|><|image_pad|><|vision_end|>"
 IMAGE_TYPES = ("image_url", "input_image", "image")
+# The part types whose `text` the template renders. Every other type is omitted from the prompt entirely:
+# see text_runs(), which the physical-boundary encoder must use to group parts the way this module joins them.
+TEXT_TYPES = ("text", "input_text", None)
+# Private key marking the twin protocol's own state block: it is a required PHYSICAL tail, never the
+# client's last question. window.clean() removes it before the body reaches the engine.
+TWIN_STATE = "_twin_state"
 # Nessuno di questi motori legge filmati o audio: un marcatore visivo per un video varrebbe un costo non contato.
 VIDEO_TYPES = ("video_url", "video", "input_video", "input_audio", "audio")
 # Chiavi che portano i binari di un'immagine: non sono testo del prompt (il template scrive un marcatore).
@@ -100,7 +106,7 @@ def _text_of(c) -> str:
         return ""
     if isinstance(c, str):
         return c
-    return "".join(p.get("text", "") for p in c if isinstance(p, dict) and p.get("type") in ("text", "input_text", None))
+    return "".join(p.get("text", "") for p in c if isinstance(p, dict) and p.get("type") in TEXT_TYPES)
 
 
 def _content(c, n_img: list) -> str:
@@ -114,9 +120,61 @@ def _content(c, n_img: list) -> str:
         if p.get("type") in IMAGE_TYPES:
             out.append(VISION)
             n_img[0] += 1
-        elif p.get("type") in ("text", "input_text", None) and "text" in p:
+        elif p.get("type") in TEXT_TYPES and "text" in p:
             out.append(p.get("text", ""))
     return "".join(out)
+
+
+def text_runs(c) -> list[list[int]]:
+    """Indices of the content parts whose text the template CONCATENATES, grouped by run.
+
+    An encoder at the physical boundary must group parts exactly like the renderer does, or two fragments
+    that look harmless apart become one live marker in the prompt. A part the renderer turns into other
+    text (a picture, which becomes its placeholder) breaks the run. A part the renderer OMITS entirely --
+    a refusal, an audio or file part, an unknown future type, anything that is not a dict -- does not: its
+    neighbours end up adjacent in the prompt, so the run continues across it.
+    """
+    runs: list[list[int]] = []
+    run: list[int] = []
+    for i, p in enumerate(c if isinstance(c, list) else []):
+        if isinstance(p, dict) and p.get("type") in TEXT_TYPES and isinstance(p.get("text"), str):
+            run.append(i)
+        elif isinstance(p, dict) and p.get("type") in IMAGE_TYPES:
+            if run:
+                runs.append(run)
+                run = []
+    if run:
+        runs.append(run)
+    return runs
+
+
+def drop_thinking(messages: list) -> list:
+    """Remove exactly the reasoning the template removes with ``preserve_thinking=false``.
+
+    The template keeps the reasoning only of the turns AFTER the last real user question. When the proxy
+    appends a block of its own after the client's last turn, the template takes that block for the last
+    user question and throws away the reasoning of the tool turn in progress. The proxy therefore does the
+    removal itself, on the turns the client's own setting would have removed, and then asks the engine to
+    preserve what is left: the prompt is the one the client asked for (third review, functional HIGH 5).
+    """
+    msgs = _normalized(messages)
+    last_q = len(msgs) - 1
+    for k in range(len(msgs) - 1, -1, -1):
+        _i, role, m = msgs[k]
+        if m.get(TWIN_STATE):
+            continue                       # the proxy's own block is not the client's last question
+        if role == "user":
+            c = _content(m.get("content"), [0]).strip()
+            if not (c.startswith("<tool_response>") and c.endswith("</tool_response>")):
+                last_q = k
+                break
+    out = list(messages)
+    changed = False
+    for k, (i, role, m) in enumerate(msgs):
+        if k <= last_q and role == "assistant" and m.get("reasoning_content"):
+            out[i] = {key: value for key, value in m.items() if key != "reasoning_content"}
+            changed = True
+    return out if changed else messages
 
 
 class UnsupportedPicture(ValueError):

@@ -32,25 +32,30 @@ class TestInsertBoundary(unittest.TestCase):
         self.assertEqual(injected(p), injected(replay))
 
     def test_internal_recall_metadata_remains_live_while_model_text_is_encoded(self):
-        from ctxproxy.core import rid_for
+        from ctxproxy.core import TWIN_RENDERED, rid_for
         h = history(n=1, output=PAYLOAD + '\n')
         m, st, _ = manager({'twin_protocol': 'v1', 'mask_enabled': False})
         p = m.prepare({'messages': h, 'max_tokens': 256})
         idx = next(i for i, x in enumerate(h) if x['role'] == 'tool')
         recall = m.recall(p.conv, {'id': rid_for(idx, h[idx])})
         internal = [{'role': 'assistant', 'content': PAYLOAD},
-                    {'role': 'tool', 'tool_call_id': 'lookup', 'content': recall}]
-        # The internal boundary is distinct from untrusted client tool messages.
+                    {'role': 'tool', 'tool_call_id': 'lookup', 'content': recall, TWIN_RENDERED: True}]
+        # The internal boundary is the TAG the proxy puts on text it rendered itself, never the role:
+        # an untagged tool message (a window receipt quoting the model's arguments) is encoded.
         self.assertTrue(hasattr(m, '_twin_safe_internal'))
         safe = [m._twin_safe_internal(x) for x in internal]
         self.assertEqual(safe[0]['content'], twin.neutralize(PAYLOAD))
         self.assertEqual(safe[1]['content'], recall)
+        self.assertNotIn(TWIN_RENDERED, safe[1])
+        untagged = m._twin_safe_internal({'role': 'tool', 'tool_call_id': 'x', 'content': PAYLOAD})
+        self.assertEqual(untagged['content'], twin.neutralize(PAYLOAD))
         self.assertTrue(recall.startswith('<|mem '))
         self.assertIn(twin.neutralize(PAYLOAD), recall)
         m.remember_internal(p.conv, p.hs[-1], internal)
         replay = m.prepare({'messages': h, 'max_tokens': 256})
         got = next(x for x in replay.messages if x.get('tool_call_id') == 'lookup')
         self.assertEqual(got['content'], recall)
+        self.assertNotIn(TWIN_RENDERED, got)
 
     def test_internal_prefixes_are_stripped_before_encoding_raw_assistant_text(self):
         m, _, _ = manager({'twin_protocol': 'v1', 'mask_enabled': False})

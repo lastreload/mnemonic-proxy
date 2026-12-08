@@ -67,7 +67,7 @@ def idents(text: str) -> set:
 
 
 POLICIES = ("value", "reasoning", "age")
-PRIVATE = ("_receipt", "_reasoning_cut", "_final_note", "_keep", "_src")
+PRIVATE = ("_receipt", "_reasoning_cut", "_final_note", "_keep", "_src", "_twin_state")
 CALL_ALLOWANCE = 256   # INV-3: tokens assumed for the call (+ receipt) of one more search round
 RESULT_MIN = 512       # 0.3.3/0.3.4 INV-3 (kept for reference; 0.3.5 reserves RESULT_R per round)
 RESULT_R = 1024        # INV-3 (0.3.5): result room reserved per search round (taken in sequence by its calls)
@@ -622,7 +622,8 @@ def remove_piece(loop: list, pc: dict, rn: str, lang: str, ntok, keep_line: bool
         note = m.get("_final_note")
         if isinstance(note, str) and note:
             rec += note
-        loop[pc["i"]] = {k: v for k, v in {**m, "content": rec, "_receipt": True}.items() if k != "_src"}
+        loop[pc["i"]] = {k: v for k, v in {**m, "content": rec, "_receipt": True}.items()
+                         if k not in ("_src", "_twin_rendered")}
 
 
 def removal_entry(pc: dict, cause: str, size: int | None = None) -> dict:

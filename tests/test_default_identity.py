@@ -275,8 +275,10 @@ class TestDefaultIdentity(unittest.TestCase):
         disk = json.loads(base["_disk"])
         self.assertTrue(disk["tables"]["archive"]["rows"], "the comparison must not be vacuous")
         self.assertTrue(disk["journal"], "the journal lines take part in the comparison")
-        self.assertEqual(disk["tables"]["twin_facts"]["rows"], [])
-        self.assertEqual(disk["tables"]["twin_marks"]["rows"], [])
+        # 0.3.39, third review: with the protocol off its tables are not created at all, so the schema an
+        # archive shows is the released one. "Absent" is the assertion here, not "present and empty".
+        for table in ("twin_facts", "twin_marks", "twin_keys"):
+            self.assertNotIn(table, disk["tables"], table)
         self.assertEqual(base, explicit_off)
         reqs = base["_requests"]
         for marker in (twin.HANDSHAKE, "<|mem ", "<|index|>", "<|facts|>", "<|budget "):

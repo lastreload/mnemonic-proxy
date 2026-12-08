@@ -28,7 +28,7 @@ import re
 import threading
 import uuid
 
-from .twin import HEADER as TWIN_HEADER
+from .twin import HEADER as TWIN_HEADER, Refused as TwinRefused
 
 IMAGE_NOTE = "[immagine omessa: il proxy non inoltra immagini al motore]"
 BILLING = re.compile(r"^\s*x-anthropic-billing-header\s*:", re.I)
@@ -384,9 +384,16 @@ def handle(h, proxy, path: str, raw: bytes):
     hint = h.headers.get("X-Strata-Conversation")
     twin = h.headers.get(TWIN_HEADER)
     model = a.get("model")
+    try:
+        # Twin protocol v1: the documented refusal is 400, decided before any header is committed.
+        proxy.twin_precheck(req, hint, twin)
+    except TwinRefused as e:
+        return h._send(400, error_body(400, str(e)))
     if not req.get("stream"):
         try:
             st, resp, hdr = proxy.chat(req, hint, twin=twin)
+        except TwinRefused as e:
+            return h._send(400, error_body(400, str(e)))
         except Exception as e:  # noqa: BLE001
             proxy.journal.log("proxy_error", api="anthropic", error=repr(e)[:500])
             return h._send(500, error_body(500, "proxy: %r" % e))

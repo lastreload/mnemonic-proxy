@@ -81,10 +81,20 @@ class TestTwinDifferentialHarness(unittest.TestCase):
             s["sqlite"]["kv"]["rows"].append(["twin:unexpected", "fact while off"])
 
         def fact(s):
-            s["sqlite"]["twin_facts"]["rows"].append([1, "conv", "port", "47213", "r00000000dead", 0, 1.0, 1])
+            # With the protocol off the extension tables do NOT exist (they are created at activation):
+            # the mutation the comparator must accuse is their APPEARANCE, schema included.
+            s["sqlite"]["twin_facts"] = {
+                "columns": [[0, "idx", "INT", 0, None, 0]],
+                "rows": [[1, "conv", "port", "47213", "r00000000dead", 0, 1.0, 1]]}
 
         def mark(s):
-            s["sqlite"]["twin_marks"]["rows"].append(["conv", "r00000000dead", "drop", 0, 1.0])
+            s["sqlite"]["twin_marks"] = {
+                "columns": [[0, "conv", "TEXT", 0, None, 0]],
+                "rows": [["conv", "r00000000dead", "drop", 0, 1.0]]}
+
+        def schema(s):
+            s["sqlite_schema"].append(["index", "twin_facts_conv", "twin_facts",
+                                       "CREATE INDEX twin_facts_conv ON twin_facts(conv)"])
 
         def wire(s):
             s["client"][0]["wire_hex"] += "ff"
@@ -102,6 +112,7 @@ class TestTwinDifferentialHarness(unittest.TestCase):
         for name, mutate, message in (("prompt", prompt, "prompts"), ("header", header, "headers"),
                                       ("journal", journal, "journal"), ("sqlite", state, "sqlite"),
                                       ("twin-fact-off", fact, "twin_facts"), ("twin-mark-off", mark, "twin_marks"),
+                                      ("twin-schema-off", schema, "sqlite_schema"),
                                       ("raw-wire", wire, "wire_hex"), ("raw-json-order", order, "body_hex"),
                                       ("stale-digest", prompt, "stored sha256")):
             with self.subTest(name=name):

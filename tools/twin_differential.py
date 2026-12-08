@@ -124,9 +124,9 @@ def blob(tag: str, lines: int) -> str:
     return "\n".join(out) + "\n"
 
 
-def call_message(turn: int, recall: bool = False) -> dict:
+def call_message(turn: int, recall: bool = False, query: str = "db-pagamenti-02 port") -> dict:
     name = RECALL_NAME if recall else "bash"
-    args = {"query": "db-pagamenti-02 port"} if recall else {"command": "cat services-%02d.yaml" % turn}
+    args = {"query": query} if recall else {"command": "cat services-%02d.yaml" % turn}
     return {"role": "assistant", "content": "", "tool_calls": [
         {"id": "call_%02d" % turn, "type": "function", "function": {
             "name": name, "arguments": json.dumps(args)}}]}
@@ -148,6 +148,19 @@ class Script:
             early["tool_calls"][0]["id"] = "call_recall_early"
             self.replies[1, "call"] = [early, call_message(1)]
         self.replies[turns - 1, "call"] = [call_message(turns - 1, True), answer_message(turns - 1)]
+        if scenario.startswith("chat-tie-recall"):
+            # One assistant reply whose answer, reasoning and call arguments all carry the same needle:
+            # three archived blocks with the SAME idx. A narrow recall budget then makes their order
+            # consequential, which is the path the released query decides (functional BLOCKER 1).
+            self.replies[1, "call"] = [
+                {"role": "assistant", "content": "needle-tie answer: payments replica port 47213.",
+                 "reasoning_content": "needle-tie reasoning: confirm the payments replica port 47213.",
+                 "tool_calls": [{"id": "call_tie", "type": "function", "function": {
+                     "name": "bash",
+                     "arguments": json.dumps({"command": "grep needle-tie services-01.yaml"})}}]},
+                answer_message(1)]
+            self.replies[turns - 1, "call"] = [call_message(turns - 1, True, "needle-tie"),
+                                               answer_message(turns - 1)]
         self.executed = []
 
     def policy(self, _body):
@@ -248,6 +261,12 @@ def http_response(raw):
 
 
 def sqlite_snapshot(db):
+    """Typed logical rows AND the whole schema.
+
+    The schema takes part in the comparison on purpose: with the protocol off the branch must not create a
+    table, an index or a column the release does not have. Opening an archive used to create three
+    extension tables and three indexes before any request (third review, functional BLOCKER 2).
+    """
     tables = {}
     for (name,) in db.execute("SELECT name FROM sqlite_master WHERE type='table' ORDER BY name"):
         quoted = '"' + name.replace('"', '""') + '"'
@@ -257,6 +276,12 @@ def sqlite_snapshot(db):
         rows.sort(key=lambda row: json.dumps(row, ensure_ascii=False, sort_keys=True))
         tables[name] = {"columns": columns, "rows": rows}
     return tables
+
+
+def sqlite_schema(db):
+    """Every object of the archive as SQLite declares it, automatic indexes included."""
+    return [list(row) for row in db.execute(
+        "SELECT type, name, tbl_name, COALESCE(sql, '') FROM sqlite_master ORDER BY type, name, tbl_name")]
 
 
 class Run:
@@ -308,6 +333,7 @@ class Run:
         self.srv.server_close()
         self.eng.stop()
         tables = sqlite_snapshot(self.proxy.store.db)
+        schema = sqlite_schema(self.proxy.store.db)
         self.proxy.store.db.close()
         with open(self.jpath, "rb") as f:
             raw_lines = f.readlines()
@@ -326,6 +352,7 @@ class Run:
         return {"prompts": prompts, "prompt_bytes_hex": [p.encode().hex() for p in prompts],
                 "engine_http": self.engine_http, "client": self.client, "journal": journal,
                 "journal_raw_hex": [line.hex() for line in raw_lines], "sqlite": tables,
+                "sqlite_schema": schema,
                 "disk_files": disk, "slots": self.eng.slots, "slot_files": self.eng.files,
                 "driver_requests": self.driver_requests, "script": self.script.executed,
                 "marker_counts": {m: "".join(prompts).count(m) for m in MARKERS}}
@@ -427,7 +454,13 @@ for cname, cfg in (("default", SHIPPED), ("rich", RICH)):
                           {**cfg, **SMALL}, api, stream, api != "anthropic", claims + ["switch"]))
 SCENARIOS += [("chat-smoke-marks", SHIPPED, "chat", False, True, ["recall", "pin"]),
               ("chat-coverage-rich", COMPACT, "chat", False, True,
-               ["mask", "switch", "auto_recall", "recall", "pin"])]
+               ["mask", "switch", "auto_recall", "recall", "pin"]),
+              # Third review, functional BLOCKER 1: a narrow recall budget over blocks that tie on idx.
+              # The order the released query gives them decides what reaches the prompt.
+              ("chat-tie-recall-off", {**SHIPPED, "recall_max_tokens": 90, "mask_enabled": False},
+               "chat", False, False, ["recall"]),
+              ("chat-tie-recall-rich", {**RICH, "recall_max_tokens": 90}, "chat", False, True,
+               ["recall", "pin"])]
 
 
 def coverage_assertions(got, claims, twin=""):

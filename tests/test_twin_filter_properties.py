@@ -22,10 +22,28 @@ class TestFilterProperties(unittest.TestCase):
                                  "before  after")
         self.assertEqual(twin.strip_marks(text), "before  after")
 
-    def test_unterminated_long_mark_is_not_lost(self):
-        text = 'before <|pin text="' + 'x' * 12000
+    def test_unterminated_mark_under_the_ceiling_is_not_lost(self):
+        text = 'before <|pin text="' + 'x' * 1000
         self.assertEqual(filtered(list(text)), text)
         self.assertEqual(filtered([text]), text)
+
+    def test_unterminated_mark_over_the_ceiling_is_released_escaped_and_bounded(self):
+        """The ceiling is part of the grammar: a candidate longer than one mark may be is not a mark.
+
+        Retaining it until the end of the stream buffered without bound, blocked every other delta behind
+        it and cost quadratic time (third review, security HIGH 10). It is released instead, escaped so no
+        live opening ever reaches the client, identically whatever the chunk boundaries are.
+        """
+        text = 'before <|pin text="' + 'x' * 12000
+        expected = 'before ' + twin.neutralize('<|pin text="') + 'x' * 12000
+        for chunks in (list(text), [text], [text[:9000], text[9000:]], [text[:20], text[20:]]):
+            with self.subTest(n=len(chunks)):
+                self.assertEqual(filtered(chunks), expected)
+        self.assertEqual(twin.strip_marks(text), expected)
+        self.assertNotIn('<|pin', expected)
+        held = twin.MarkFilter()
+        held.feed(text)
+        self.assertLessEqual(held.pending_len, 2 * (twin.MARK_MAX_CHARS + 4))
 
     def test_invalid_multiline_marker_is_preserved_in_every_partition(self):
         text = '<|pin\ntext="keep"\n|> and <|drop-x id=r1|>'

@@ -39,6 +39,22 @@ OFF = "off"
 OPEN = "<|"
 CLOSE = "|>"
 
+# Ingestion ceiling of ONE mark, in characters. A candidate longer than this is not a mark: the history
+# scanner refuses it (core._twin_limited_marks) and the streaming filter releases it as literal text instead
+# of holding it, and every delta behind it, until the end of the stream.
+MARK_MAX_CHARS = 8192
+
+
+class Refused(ValueError):
+    """A twin-protocol request the proxy refuses at the boundary: the documented HTTP 400.
+
+    The protocol rejects, never rewrites, a marker in a STRUCTURAL position -- a tool schema outside its
+    descriptions, a tool-call name or identifier -- because rewriting it would answer a different request.
+    Every API maps this to 400 before it commits any response headers, streaming included.
+    """
+
+    status = 400
+
 # Every keyword that opens a marker of the protocol, in either direction. The neutralizer escapes exactly
 # these: no other "<|" is touched, so the engine's own special tokens (<|im_start|> and friends) are intact.
 KEYWORDS = ("mnemo", "mem", "index", "facts", "fact", "budget", "pin", "drop", "failed")
@@ -350,6 +366,17 @@ class _MarkScanner:
         return text
 
     def push(self, c):
+        event = self._push(c)
+        if event is None and len(self.parts) > MARK_MAX_CHARS:
+            # Bounded decision. A candidate longer than the protocol's own ingestion ceiling is NOT a mark
+            # (the history scan refuses it too), so it is released as literal text. Retaining it until the
+            # end of the stream would buffer without end, block every unrelated delta behind it and make the
+            # work quadratic in the length of a single hostile field (third review, security HIGH 10).
+            # The output guard still escapes what it releases: the client never receives a live opening.
+            return self.flush(), self.guard_openings
+        return event
+
+    def _push(self, c):
         if self.state == "text":
             if c != "<":
                 return c, False
@@ -441,6 +468,14 @@ class MarkFilter:
     def buf(self):
         """The pending text, exposed for stream ordering without changing filter state."""
         return "".join(self._safe.parts) + "".join(self._raw.parts)
+
+    @property
+    def pending_len(self) -> int:
+        """How many characters are held back, in constant time.
+
+        The ordering queue asks this once per delta: joining the buffer instead made the work quadratic in
+        the length of the pending candidate (third review, security HIGH 10)."""
+        return len(self._safe.parts) + len(self._raw.parts)
 
     def _publish(self, text, out):
         for c in text:
