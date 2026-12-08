@@ -1,5 +1,34 @@
 # Changelog
 
+## Unreleased
+
+- **One recall scope for every path (conversation isolation).** Four defects next to PR #69, one commit each,
+  each with a test that is red on `main`:
+  - **No read outside the conversation.** `store.get(rid, conv) or store.get(rid)` in `recall_legacy`, in the
+    leaf selector and in `Recall2._row` resolved an id belonging to **another conversation** of the same
+    archive, and `around` then continued on the record's conversation (segments, linked calls). The server
+    path now has a single scope (`Manager.row_in_scope`): the current conversation plus the ids of the prefix
+    being sent **now**. The second part is needed because archive ids do not contain the conversation and the
+    insert is `INSERT OR IGNORE`: identical text at the same position stays recorded under the first owning
+    conversation while being part of the prompt we are sending. No global fallback. MCP stays an explicit
+    archive lookup: `mnemonic-mcp` resolves the conversation itself before calling recall. The same scope also
+    makes a deduplicated block reachable **by id on the paging path**, where it used to answer `not found`.
+  - **Sibling branches below `max_idx`.** `idx < max_idx` did not isolate an abandoned branch whose divergence
+    is *before* the last human message: those blocks have a low index and passed on every path (id, query/FTS,
+    file history, `mode=output`/`neighbors`/`call`, `mode=tree` map). `cur_chain` now also keeps each id's
+    index, and the scope is chain membership **where the chain has authority** (the indices the current
+    prefix covers), the old index cut elsewhere. With an empty `cur_chain` — read-only MCP, benches, direct
+    calls: no request in flight — behaviour is unchanged. Declared perimeter: an archive block of this
+    conversation that is **not** in the prefix being sent and sits at an index the prefix covers is
+    indistinguishable from an abandoned branch, so it is no longer recallable during a request.
+  - **`auto_recall` used a different limit** (the trigger index instead of the last human message): with the
+    `auto_recall_on_error` trigger the automatic hint could cite an id the manual recall refuses. Same limit
+    now, and the `auto_recall` journal event states it (`max_idx`).
+  - **Journal.** The `recall` event now carries `outcome` (`content` / `link` / `empty` / `not_found`) and
+    `max_idx`. A `mode=output` link does not count as a result: it is `link`, not an empty lookup.
+  The prompt sent to the engine is byte-identical in the cases without recall (40 requests of a
+  single-prompt session, 2 masks, 0 recalls: same hashes as `main`).
+
 ## 0.3.38 — 2026-12-07
 
 - **Unknown config fields are reported at startup.** A top-level `--config` key that is not a known option
