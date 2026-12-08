@@ -169,9 +169,11 @@ class TestHandshake(unittest.TestCase):
 
 
 class TestIdentityWhenOff(unittest.TestCase):
-    def test_prompt_byte_identical_with_the_protocol_off(self):
-        """The same history, same store, protocol off: the physical prompt is identical byte for byte to the
-        one a tree without the protocol builds (the placeholders are the 0.3.38 receipts)."""
+    """What is proven here is in-tree: with the protocol off the built prompt carries none of its markers and
+    keeps the 0.3.38 receipts. It does not build with a tree that lacks the protocol; that cross-tree
+    comparison is tools/twin_differential.py with its comparator, over raw request and response bytes."""
+
+    def test_prompt_keeps_the_old_receipts_and_no_protocol_marker(self):
         m, _, _ = manager()
         p = m.prepare({"model": "m", "messages": history(), "max_tokens": 256})
         joined = all_text(p)
@@ -247,7 +249,11 @@ class TestSuperseded(unittest.TestCase):
     def mems(self, h, over=None):
         m, _, _ = manager({"twin_protocol": "v1", **(over or {})})
         p = m.prepare({"model": "m", "messages": h, "max_tokens": 256})
-        return [twin.fields_of(t) for t in texts(p) if t.startswith("<|mem ")], m, p
+        inline = [twin.fields_of(t) for t in texts(p) if t.startswith("<|mem ")]
+        self.assertFalse(any("superseded" in fields for fields in inline), inline)
+        dynamic = {twin.fields_of(line)["id"]: twin.fields_of(line)
+                   for line in texts(p)[-1].splitlines() if line.startswith("id=")}
+        return [dynamic[fields["id"]] for fields in inline], m, p
 
     def test_same_file_reread_is_superseded(self):
         f, _, _ = self.mems(history(n=6, path="src/same.py"))
@@ -413,7 +419,11 @@ class TestFacts(unittest.TestCase):
     def test_fact_with_a_foreign_src_is_refused(self):
         st = Store(":memory:")
         other, _, _ = manager({"twin_protocol": "v1"}, store=st)
-        po = other.prepare({"model": "m", "messages": history(n=4), "max_tokens": 256,
+        foreign_history = history(n=4)
+        for entry in foreign_history:
+            if entry.get("role") == "tool":
+                entry["content"] = "foreign evidence only\n" * 100
+        po = other.prepare({"model": "m", "messages": foreign_history, "max_tokens": 256,
                             "tools": None}, hint="other-conversation")
         foreign = [twin.fields_of(t)["id"] for t in texts(po) if t.startswith("<|mem ")]
         self.assertTrue(foreign, "the other conversation must have an archived block")

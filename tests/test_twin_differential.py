@@ -1,63 +1,255 @@
 # Author: Maurizio Verde — LastReload
-"""Guard on the differential harness (`tools/twin_differential.py`), so it cannot rot unnoticed.
-
-The proof itself needs two worktrees (`main` and the branch) and is run by hand — see RESULT-A.md § 10. What
-CI can check cheaply is that the harness is still reproducible and that it really looks at what it claims:
-with the protocol off, content that already carries protocol markers reaches the engine untouched and nothing
-is escaped.
-
-The script is run as a SUBPROCESS on purpose: it freezes `time.time` and replaces `uuid.uuid4` process-wide,
-which must not leak into the rest of the suite.
-
-    python3 -m unittest -v tests.test_twin_differential
-"""
+"""Exercise the proof as subprocesses; its clock and UUID patches must not leak into tests."""
 from __future__ import annotations
 
+import copy
+import hashlib
 import json
 import os
-import re
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 SCRIPT = os.path.join(ROOT, "tools", "twin_differential.py")
-SCENARIOS = "chat-marks-default,anthropic-sync-rich"
+COMPARE = os.path.join(ROOT, "tools", "twin_differential_compare.py")
+MARKERS = ("<|mem", "<|mnemo", "<|fact", "<|budget", "<|pin", "<|drop", "<|failed", "<|index")
 
 
-def run_dump(out: str, state: str) -> dict:
-    cp = subprocess.run([sys.executable, SCRIPT, "--out", out, "--state", state, "--only", SCENARIOS,
-                         "--turns", "4", "--lines", "12"], cwd=ROOT, capture_output=True, text=True,
-                        timeout=600)
-    assert cp.returncode == 0, cp.stdout + cp.stderr
-    with open(out, encoding="utf-8") as f:
-        return json.load(f)
+def digest(scenario):
+    return hashlib.sha256(json.dumps({k: v for k, v in scenario.items() if k != "sha256"},
+                                    ensure_ascii=False, sort_keys=True).encode()).hexdigest()
 
 
 class TestTwinDifferentialHarness(unittest.TestCase):
-    def test_reproducible_and_markers_untouched(self):
-        with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
-            a = run_dump(os.path.join(tmp, "a.json"), os.path.join(tmp, "sa"))
-            b = run_dump(os.path.join(tmp, "b.json"), os.path.join(tmp, "sb"))
-        self.assertEqual(sorted(a["scenarios"]), sorted(SCENARIOS.split(",")))
-        for name in a["scenarios"]:
-            x, y = a["scenarios"][name], b["scenarios"][name]
-            # two runs of the same tree must agree, otherwise a difference between two trees means nothing
-            self.assertEqual(x["sha256"], y["sha256"], "%s is not reproducible" % name)
-            self.assertEqual(x["prompts"], y["prompts"], name)
-            self.assertEqual(x["client"], y["client"], name)
-            self.assertTrue(x["prompts"] and x["client"], name)
-            self.assertTrue(all(c["status"] == 200 for c in x["client"]), name)
-        blob = "".join(a["scenarios"]["chat-marks-default"]["prompts"])
-        # the rendered prompt is JSON-quoted by the fake engine's template stand-in, so the marker's own
-        # double quotes appear escaped: match on the marker head, which is what the proxy would rewrite.
-        for marker in ("<|mem id=r00000000dead", "<|mnemo v1|>", "<|fact key=payments_port", "<|budget ",
-                       "<|drop id=", "<|failed id=", "<|index|>", "<|pin text="):
-            self.assertIn(marker, blob, "with the protocol off %r must reach the engine untouched" % marker)
-        # `<\|mem …` is the escape the protocol uses; json.dumps in the engine's template stand-in doubles
-        # the backslash, so one regex has to cover both forms.
-        self.assertIsNone(re.search(r"<\\+\|", blob), "nothing may be escaped with the protocol off")
+    @classmethod
+    def setUpClass(cls):
+        cls.tmp = tempfile.TemporaryDirectory(ignore_cleanup_errors=True)
+        cls.addClassCleanup(cls.tmp.cleanup)
+        cls.a_path, cls.a = cls.run_dump("a")
+        cls.b_path, cls.b = cls.run_dump("b")
+
+    @classmethod
+    def run_dump(cls, name, *extra, scenario="chat-smoke-marks", turns=4, lines=12):
+        out = os.path.join(cls.tmp.name, name + ".json")
+        cp = subprocess.run([sys.executable, SCRIPT, "--tree", ROOT, "--out", out,
+                             "--state", os.path.join(cls.tmp.name, "state"), "--only", scenario,
+                             "--turns", str(turns), "--lines", str(lines), *extra],
+                            cwd=ROOT, capture_output=True, text=True, timeout=180)
+        if cp.returncode:
+            raise AssertionError(cp.stdout + cp.stderr)
+        with open(out, encoding="utf-8") as f:
+            return out, json.load(f)
+
+    def compare(self, right, left=None, *extra):
+        return subprocess.run([sys.executable, COMPARE, left or self.a_path, right, *extra], cwd=ROOT,
+                              capture_output=True, text=True, timeout=30)
+
+    def test_reproducibility_and_wire_capture(self):
+        self.assertEqual(self.a, self.b)
+        cp = self.compare(self.b_path)
+        self.assertEqual(cp.returncode, 0, cp.stdout + cp.stderr)
+        s = self.a["scenarios"]["chat-smoke-marks"]
+        self.assertTrue(s["engine_http"])
+        self.assertTrue(s["journal_raw_hex"])
+        self.assertTrue(s["sqlite"]["archive"]["rows"])
+        self.assertTrue(s["sqlite"]["pins"]["rows"])
+        self.assertTrue(all(c["status"] == 200 and c["wire_hex"] for c in s["client"]))
+        text = "".join(s["prompts"])
+        for marker in MARKERS:
+            self.assertGreater(text.count(marker), 0, marker)
+            self.assertEqual(text.count(marker), s["marker_counts"][marker])
+        self.assertNotRegex(text, r"<\\+\||&lt;\|")
+
+    def test_comparator_rejects_mutations(self):
+        def prompt(s):
+            s["prompts"][0] += "changed prompt"
+
+        def header(s):
+            s["client"][0]["headers"].append(["X-Strata-Context", "changed"])
+            wire = bytes.fromhex(s["client"][0]["wire_hex"])
+            s["client"][0]["wire_hex"] = wire.replace(
+                b"\r\n\r\n", b"\r\nX-Strata-Context: changed\r\n\r\n", 1).hex()
+
+        def journal(s):
+            s["journal"][0]["cause"] = "changed; event name unchanged"
+            s["journal_raw_hex"][0] = (json.dumps(s["journal"][0]) + "\n").encode().hex()
+
+        def state(s):
+            s["sqlite"]["kv"]["rows"].append(["twin:unexpected", "fact while off"])
+
+        def fact(s):
+            s["sqlite"]["twin_facts"]["rows"].append([1, "conv", "port", "47213", "r00000000dead", 0, 1.0, 1])
+
+        def mark(s):
+            s["sqlite"]["twin_marks"]["rows"].append(["conv", "r00000000dead", "drop", 0, 1.0])
+
+        def wire(s):
+            s["client"][0]["wire_hex"] += "ff"
+
+        def order(s):
+            req = next(r for r in s["engine_http"] if r["body_hex"])
+            body = json.loads(bytes.fromhex(req["body_hex"]))
+            raw = json.dumps(dict(reversed(list(body.items()))), ensure_ascii=False).encode()
+            self.assertEqual(body, json.loads(raw))
+            self.assertNotEqual(req["body_hex"], raw.hex())
+            req["body_hex"] = raw.hex()
+            head = bytes.fromhex(req["wire_hex"]).split(b"\r\n\r\n", 1)[0]
+            req["wire_hex"] = (head + b"\r\n\r\n" + raw).hex()
+
+        for name, mutate, message in (("prompt", prompt, "prompts"), ("header", header, "headers"),
+                                      ("journal", journal, "journal"), ("sqlite", state, "sqlite"),
+                                      ("twin-fact-off", fact, "twin_facts"), ("twin-mark-off", mark, "twin_marks"),
+                                      ("raw-wire", wire, "wire_hex"), ("raw-json-order", order, "body_hex"),
+                                      ("stale-digest", prompt, "stored sha256")):
+            with self.subTest(name=name):
+                d = copy.deepcopy(self.a)
+                s = d["scenarios"]["chat-smoke-marks"]
+                mutate(s)
+                if name != "stale-digest":
+                    s["sha256"] = digest(s)
+                path = os.path.join(self.tmp.name, name + ".json")
+                with open(path, "w", encoding="utf-8") as f:
+                    json.dump(d, f)
+                cp = self.compare(path)
+                self.assertNotEqual(cp.returncode, 0, cp.stdout)
+                self.assertIn(message, cp.stdout + cp.stderr)
+                if name == "stale-digest":
+                    self.assertIn("prompts", cp.stdout, "a copied digest must not skip content comparison")
+                print("mutation %s: rejected (%s)" % (name, message), flush=True)
+
+    def test_metadata_and_all_marker_counts(self):
+        for marker in MARKERS:
+            d = copy.deepcopy(self.a)
+            s = d["scenarios"]["chat-smoke-marks"]
+            s["prompts"] = [p.replace(marker, "REMOVED", 1) if marker in p else p for p in s["prompts"]]
+            s["sha256"] = digest(s)
+            path = os.path.join(self.tmp.name, "marker.json")
+            with open(path, "w", encoding="utf-8") as f:
+                json.dump(d, f)
+            cp = self.compare(path, path)
+            self.assertNotEqual(cp.returncode, 0, cp.stdout)
+            self.assertIn("marker count", cp.stdout)
+        for field in self.a["meta"]:
+            with self.subTest(metadata=field):
+                d = copy.deepcopy(self.a)
+                value = d["meta"][field]
+                d["meta"][field] = ({**value, "unexpected_manifest_entry": {}} if isinstance(value, dict)
+                                    else value + 1 if isinstance(value, (int, float)) else value + "-changed")
+                path = os.path.join(self.tmp.name, "metadata.json")
+                with open(path, "w", encoding="utf-8") as f:
+                    json.dump(d, f)
+                cp = self.compare(path)
+                self.assertEqual(cp.returncode, 2, cp.stdout)
+                self.assertIn("metadata", cp.stdout)
+                self.assertIn(field, cp.stdout)
+        print("metadata: every parameter mismatch refused; marker counts: all eight checked", flush=True)
+
+    def test_metadata_type_mismatch_is_rejected(self):
+        d = copy.deepcopy(self.a)
+        d["meta"]["turns"] = float(d["meta"]["turns"])
+        path = os.path.join(self.tmp.name, "metadata-type-mismatch.json")
+        with open(path, "w", encoding="utf-8") as f:
+            json.dump(d, f)
+        cp = self.compare(path)
+        self.assertEqual(cp.returncode, 2, cp.stdout)
+        self.assertIn("metadata/turns: type differs", cp.stdout)
+
+    def test_workload_manifest_is_bound_to_metadata(self):
+        meta = self.a["meta"]
+        self.assertIn("manifest", meta, "scenario settings must be comparison prerequisites")
+        self.assertIn("harness_sha256", meta, "version labels alone do not identify the harness")
+        with open(SCRIPT, "rb") as f:
+            self.assertEqual(meta["harness_sha256"], hashlib.sha256(f.read()).hexdigest())
+        manifest = meta["manifest"]["chat-smoke-marks"]
+        self.assertEqual(manifest["config"], {"window": 131072})
+        self.assertEqual(manifest["api"], "chat")
+        self.assertFalse(manifest["stream"])
+        self.assertTrue(manifest["marks"])
+        self.assertEqual(manifest["coverage_claims"], ["recall", "pin"])
+        d = copy.deepcopy(self.a)
+        d["meta"]["manifest"]["chat-smoke-marks"]["config"]["window"] += 1
+        path = os.path.join(self.tmp.name, "manifest-mismatch.json")
+        with open(path, "w", encoding="utf-8") as f:
+            json.dump(d, f)
+        cp = self.compare(path)
+        self.assertEqual(cp.returncode, 2, cp.stdout)
+        self.assertIn("metadata/manifest/chat-smoke-marks/config/window", cp.stdout)
+
+    def test_twin_sensitivity_and_fixed_traffic(self):
+        path, on = self.run_dump("on", "--twin", "v1")
+        cp = self.compare(path, None, "--counter-proof")
+        self.assertEqual(cp.returncode, 1, cp.stdout)
+        self.assertIn("DIFFERENT", cp.stdout)
+        off_s = self.a["scenarios"]["chat-smoke-marks"]
+        on_s = on["scenarios"]["chat-smoke-marks"]
+        self.assertNotEqual(off_s["prompts"], on_s["prompts"])
+        self.assertEqual(off_s["driver_requests"], on_s["driver_requests"])
+        self.assertEqual(off_s["script"], on_s["script"])
+        print("twin v1: different prompts, identical scripted traffic", flush=True)
+
+    def test_coverage_assertions(self):
+        coverage_path, dump = self.run_dump("coverage", scenario="chat-coverage-rich", turns=8, lines=60)
+        repeat_path, repeat = self.run_dump("coverage-repeat", scenario="chat-coverage-rich", turns=8, lines=60)
+        self.assertEqual(dump, repeat)
+        cp = self.compare(repeat_path, coverage_path)
+        self.assertEqual(cp.returncode, 0, cp.stdout)
+        s = dump["scenarios"]["chat-coverage-rich"]
+        self.assertTrue(s["slots"])
+        self.assertTrue(s["slot_files"])
+        on_path, on = self.run_dump("coverage-on", "--twin", "v1", scenario="chat-coverage-rich", turns=8, lines=60)
+        on_s = on["scenarios"]["chat-coverage-rich"]
+        self.assertEqual(s["driver_requests"], on_s["driver_requests"])
+        self.assertEqual(s["script"], on_s["script"])
+        cp = self.compare(on_path, coverage_path, "--counter-proof")
+        self.assertEqual(cp.returncode, 1, cp.stdout)
+        coverage = s["coverage"]
+        for path in ("mask", "switch", "auto_recall", "recall", "pin"):
+            self.assertGreater(coverage[path], 0, path)
+        cp = subprocess.run([sys.executable, SCRIPT, "--out", os.path.join(self.tmp.name, "bad.json"),
+                             "--state", os.path.join(self.tmp.name, "bad-state"), "--only",
+                             "chat-coverage-rich", "--turns", "2", "--lines", "1"], cwd=ROOT,
+                            capture_output=True, text=True, timeout=90)
+        self.assertNotEqual(cp.returncode, 0)
+        self.assertIn("coverage assertion failed", cp.stdout + cp.stderr)
+        print("coverage: %s; impossible workload rejected" % coverage, flush=True)
+
+    def test_status_and_tokenize_requests_are_captured(self):
+        code = ("import runpy; d=runpy.run_path(%r); "
+                "e=d['FakeEngine'](flavor='llama'); url=e.start(); records=[]; "
+                "e.srv.RequestHandlerClass=d['record_handler'](e.srv.RequestHandlerClass,records); "
+                "up=d['ScriptedUpstream'](url); up.raw('GET','/props'); "
+                "up.raw('POST','/tokenize',b'{ \\\"content\\\": \\\"abcd\\\" }'); e.stop(); "
+                "assert [r['path'] for r in records] == ['/props','/tokenize']; "
+                "assert records[1]['body_hex'] == b'{ \\\"content\\\": \\\"abcd\\\" }'.hex(); "
+                "assert all(r['headers'] and r['response_wire_hex'] for r in records)") % SCRIPT
+        cp = subprocess.run([sys.executable, "-c", code], cwd=ROOT, capture_output=True, text=True, timeout=30)
+        self.assertEqual(cp.returncode, 0, cp.stdout + cp.stderr)
+        self.assertIn("/v1/status", [r["path"] for r in self.a["scenarios"]["chat-smoke-marks"]["engine_http"]])
+
+    def test_invalid_utf8_reason_and_transfer_framing(self):
+        raw = (b"HTTP/1.1 299 Distinct reason\r\nTransfer-Encoding: chunked\r\n"
+               b"X-Duplicate: a\r\nX-Duplicate: b\r\n\r\n2\r\n\xff\xfe\r\n0\r\n\r\n")
+        code = ("import runpy; d=runpy.run_path(%r); raw=%r; "
+                "r,body=d['http_response'](raw); "
+                "assert body == bytes.fromhex('fffe'); "
+                "assert r['body_hex'] == 'fffe'; assert r['wire_hex'] == raw.hex(); "
+                "assert r['reason'] == 'Distinct reason'; "
+                "assert ['X-Duplicate','a'] in r['headers']; "
+                "assert ['X-Duplicate','b'] in r['headers']") % (SCRIPT, raw)
+        cp = subprocess.run([sys.executable, "-c", code], cwd=ROOT, capture_output=True, text=True, timeout=30)
+        self.assertEqual(cp.returncode, 0, cp.stdout + cp.stderr)
+
+    def test_clock_is_monotonic_and_call_order_observable(self):
+        code = ("import runpy,time; "
+                "d=runpy.run_path(%r); d['freeze_clock_and_ids'](); "
+                "a=time.time(); b=time.time(); c=time.time(); "
+                "assert a < b < c; print('clock:',a,b,c)") % SCRIPT
+        cp = subprocess.run([sys.executable, "-c", code], cwd=ROOT, capture_output=True, text=True, timeout=30)
+        self.assertEqual(cp.returncode, 0, cp.stdout + cp.stderr)
+        print(cp.stdout.strip(), flush=True)
 
 
 if __name__ == "__main__":

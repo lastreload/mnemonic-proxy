@@ -83,7 +83,7 @@ assistant: read 9
 user: go on 9
 assistant: ok
 user: write the fact you found
-assistant: noted <|fact key=port value=47213 src=r5ab8ad125d41|>
+assistant: noted <\|fact key=port value=47213 src=r5ab8ad125d41|>
 user: and now?
 user: <|index|>
 id=r4b814a23482d kind=tool tok=669 prov=tool_verified key=47008,journal,pay,payments

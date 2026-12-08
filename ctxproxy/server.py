@@ -77,6 +77,68 @@ class Comment(str):
         return super().__new__(cls, " ".join(str(text).split()))
 
 
+class _TwinDeltaOrder:
+    """Keep source delta order while the text filter is deciding a possible mark.
+
+    Only an unresolved text suffix delays other fields. Once resolved, original mark spans map the
+    filter's output back to its source deltas; seam-escaping backslashes belong to the preceding text.
+    The filter alone decides the public text: this queue never reparses a manufactured marker.
+    """
+
+    def __init__(self):
+        self.filter = twinp.MarkFilter()
+        self.pending = []
+        self.public = []
+
+    def feed(self, delta):
+        self.pending.append(delta)
+        self.public.append(self.filter.feed(delta.get("content") or ""))
+        return [] if self.filter.buf else self._drain()
+
+    def flush(self):
+        self.public.append(self.filter.flush())
+        return self._drain()
+
+    def _drain(self):
+        raw = "".join(d.get("content") or "" for d in self.pending)
+        public = "".join(self.public)
+        spans = iter(m["span"] for m in twinp.parse_marks(raw))
+        span = next(spans, None)
+        # Remember each surviving character's original delta, not just the concatenated text.
+        owners, chars, pos = [], [], 0
+        for index, delta in enumerate(self.pending):
+            for char in delta.get("content") or "":
+                while span is not None and pos >= span[1]:
+                    span = next(spans, None)
+                if span is None or pos < span[0]:
+                    owners.append(index)
+                    chars.append(char)
+                pos += 1
+        mapped = [[] for _ in self.pending]
+        j, previous = 0, 0
+        for char, owner in zip(chars, owners):
+            # MarkFilter may add an escape at a deletion seam, but never changes other characters.
+            while j < len(public) and public[j] != char:
+                if public[j] != "\\":
+                    raise ValueError("twin text filter lost its source mapping")
+                mapped[previous].append(public[j])
+                j += 1
+            if j >= len(public):
+                raise ValueError("twin text filter truncated source text")
+            mapped[owner].append(public[j])
+            previous, j = owner, j + 1
+        if j != len(public):
+            raise ValueError("twin text filter added unmapped text")
+        out = []
+        for delta, text in zip(self.pending, mapped):
+            rendered = {k: ("".join(text) if k == "content" else v) for k, v in delta.items()}
+            rendered = {k: v for k, v in rendered.items() if v}
+            if rendered:
+                out.append(rendered)
+        self.pending, self.public = [], []
+        return out
+
+
 class Proxy:
     def __init__(self, cfg: Config, upstream: Upstream, store: Store, journal: Journal, counter: TokenCounter,
                  mode: str = "tools"):
@@ -291,7 +353,7 @@ class Proxy:
         body = {k: v for k, v in req.items() if k not in ("messages", "tools", "stream", "stream_options")}
         if p.response_limit is not None:
             body = set_mt(body, p.response_limit)
-        resp = None
+        resp = marks_response = None
         msgs_c = req.get("messages") or []
         last_user = max((i for i, m in enumerate(msgs_c) if is_human_user(m)), default=None)
         lu_text = content_text(msgs_c[last_user].get("content"))[:300] if last_user is not None else ""
@@ -305,6 +367,7 @@ class Proxy:
             # chunks (twin.MarkFilter holds back any possible beginning of a marker).
             stream_state["twin_strip"] = True
         guard_on = bool(getattr(self.cfg, "window_guard", True))
+        twin_state = p.messages[-1] if p.twin else None
         phys0 = list(phys)          # P0: prompt prepared before the loop (masking, segments)
         loop: list[dict] = []       # what the loop adds (calls, reasoning, results): removable, see window.py
         floor = self._answer_floor(body)
@@ -319,9 +382,20 @@ class Proxy:
             if guard_on:
                 final, tools_r = self._plan_round(p, phys0, loop, body, rnd, floor, lu_full, st)
                 phys = phys0 + clean(loop)
+            if twin_state is not None:
+                # Keep internal events raw for persistence; encode them once at the physical boundary.
+                phys = [m for m in phys0 if m is not p.messages[-1]]
+                phys.extend(self.mgr._twin_safe_internal(m) for m in clean(loop if guard_on else internal))
             # issue #90: schemi dei soli strumenti già caricati nel prompt fisico di QUESTO giro
             tools_r = self.mgr.promote_tools(tools_r, p.catalog, phys,
                                              split=getattr(p, "grammar_tools", None) is not None)
+            if twin_state is not None:
+                # State follows every physical recall round and counts THIS round without itself.
+                start = self.mgr._segment_for(p.conv, p.hs)[1]
+                estimate = self.mgr.estimate(phys, tools_r)[0]
+                twin_state = {"role": "user", "content": self.mgr.twin_state(
+                    p.conv, msgs_c, p.hs, start, estimate)}
+                phys.append(twin_state)
             # modo separazione: `tools_r` resta la lista RESA (prompt, conteggi), la grammatica va a parte
             body_r = self._send_body(p, body, self._round_grammar(p, phys, final))
             self._live(p, phys, rnd, body)
@@ -354,6 +428,12 @@ class Proxy:
             mine = [c for c in calls if (c.get("function") or {}).get("name") in internal_names or c in blocked]
             if not mine:
                 break
+            if p.twin:
+                # This text may never enter client history (recall, mixed calls, final retries).
+                # Apply its marks before any branch can discard or rewrite the response.
+                p.events.extend(self.mgr.twin_response_marks(
+                    p.conv, msgs_c, p.hs, content_text(msg.get("content"))))
+                marks_response = resp
             others = [c for c in calls if c not in mine]
             deliver = None            # #90: turno misto servito senza rilanciare il modello (vedi sotto)
             if guard_on and final and not others and tries < FINAL_ATTEMPTS \
@@ -625,7 +705,8 @@ class Proxy:
         # copy the client gets back. Idempotent: the next request's history scan finds them already applied.
         if p.twin:
             answer = content_text(msg.get("content"))
-            p.events.extend(self.mgr.twin_response_marks(p.conv, msgs_c, p.hs, answer))
+            if resp is not marks_response:
+                p.events.extend(self.mgr.twin_response_marks(p.conv, msgs_c, p.hs, answer))
             if self.cfg.twin_strip_marks and answer:
                 msg["content"] = twinp.strip_marks(answer)
         if recall_logs:
@@ -1087,7 +1168,7 @@ class Proxy:
         # Once ordinary prose is known it streams normally; quoted examples are not calls.
         held_content = ""
         holding_content = bool(state.get("final"))
-        mf = twinp.MarkFilter() if state.get("twin_strip") else None
+        mf = _TwinDeltaOrder() if state.get("twin_strip") else None
         sent_c, sent_r = [], []
         calls: dict[int, dict] = {}      # indice upstream -> {id, name, args, mine, cidx}
         holding = False                  # dalla prima trattenuta: le chiamate nuove del client si bufferizzano
@@ -1120,11 +1201,8 @@ class Proxy:
                             public = ""
                         else:
                             public, held_content, holding_content = held_content, "", False
-                    if mf is not None:
-                        public = mf.feed(public)
                     if public:
                         out["content"] = public
-                        sent_c.append(public)
                 fwd_calls = []
                 for tc in d.get("tool_calls") or []:
                     i = tc.get("index", 0)
@@ -1152,8 +1230,12 @@ class Proxy:
                         fwd_calls.append(x)
                 if fwd_calls:
                     out["tool_calls"] = fwd_calls
-                if out:
-                    self._emit_delta(emit, state, meta, out)
+                ready = mf.feed(out) if mf is not None and out else [out] if out else []
+                if ready:
+                    for delta in ready:
+                        self._emit_delta(emit, state, meta, delta)
+                        if delta.get("content"):
+                            sent_c.append(delta["content"])
                     last_ka = time.monotonic()
                 elif time.monotonic() - last_ka > 2.0:
                     emit(None)   # keep-alive (e verifica che il client ci sia ancora)
@@ -1171,18 +1253,17 @@ class Proxy:
         client_calls = any(not c["mine"] for c in calls.values())
         if held_content and (client_calls or not internal_call_text(
                 held_content, state.get("internal", (RECALL_NAME, LEGACY_RECALL_NAME)))):
-            if mf is not None:
-                held_content = mf.feed(held_content)
-            if held_content:
-                self._emit_delta(emit, state, meta, {"content": held_content})
-                sent_c.append(held_content)
+            ready = mf.feed({"content": held_content}) if mf is not None else [{"content": held_content}]
+            for delta in ready:
+                self._emit_delta(emit, state, meta, delta)
+                if delta.get("content"):
+                    sent_c.append(delta["content"])
         if mf is not None:
-            # End of the stream: whatever the filter was holding is plain text (an unterminated marker is
-            # text, not a mark) and must reach the client.
-            tail = mf.flush()
-            if tail:
-                self._emit_delta(emit, state, meta, {"content": tail})
-                sent_c.append(tail)
+            # Flush unresolved literal text in its original place, before later reasoning/tool deltas.
+            for delta in mf.flush():
+                self._emit_delta(emit, state, meta, delta)
+                if delta.get("content"):
+                    sent_c.append(delta["content"])
         # Chiamate trattenute dalla guardia (solo se pulite) e chiamate del client bufferizzate perché
         # arrivate dopo una trattenuta: inoltrate intere, in ordine di indice del motore (i buchi di indice
         # non contano, l'ordine sì), così il client le riceve nell'ordine in cui il modello le ha emesse.

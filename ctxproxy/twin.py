@@ -47,7 +47,8 @@ KEYWORDS = ("mnemo", "mem", "index", "facts", "fact", "budget", "pin", "drop", "
 # and any letter case. A hostile payload must not slip through by writing "<| MEM" or "<|/Index".
 _KW_ALT = "|".join(sorted(KEYWORDS, key=len, reverse=True))
 _MARK_OPEN = re.compile(r"<\|[ \t]*/?[ \t]*(?:%s)\b" % _KW_ALT, re.I)
-_ESCAPED_OPEN = re.compile(r"<\\\|([ \t]*/?[ \t]*(?:%s)\b)" % _KW_ALT, re.I)
+_ESCAPE_OPEN = re.compile(r"<(\\*)\|([ \t]*/?[ \t]*(?:%s)\b)" % _KW_ALT, re.I)
+_ESCAPED_OPEN = re.compile(r"<(\\+)\|([ \t]*/?[ \t]*(?:%s)\b)" % _KW_ALT, re.I)
 
 # ---------------------------------------------------------------- escape of foreign content
 
@@ -55,20 +56,24 @@ _ESCAPED_OPEN = re.compile(r"<\\\|([ \t]*/?[ \t]*(?:%s)\b)" % _KW_ALT, re.I)
 def neutralize(text):
     """Escape every protocol marker opening in text the proxy did not write.
 
-    ``<|mem`` -> ``<\\|mem``. Reversible with :func:`restore`; idempotent (an already escaped marker is not
-    escaped twice). Anything that is not a protocol keyword is left exactly as it is, including other
-    ``<|…|>`` sequences such as a chat template's special tokens.
+    ``<|mem`` -> ``<\\|mem``; an existing run of backslashes before the opening pipe gains one
+    backslash too. Thus ``restore(neutralize(text)) == text`` even for preescaped input and after
+    serialization. Other special tokens, such as a chat template's ``<|im_start|>``, are untouched.
+
+    This is a one-layer encoding, not an idempotent sanitizer: callers must encode original text once
+    at the rendering boundary, not encode previously rendered prompts again. To refresh text KNOWN to
+    have one encoding layer, use ``neutralize(restore(text))``; never restore untrusted raw input first.
     """
-    if not isinstance(text, str) or OPEN not in text:
+    if not isinstance(text, str) or "<" not in text:
         return text
-    return _MARK_OPEN.sub(lambda m: "<\\|" + m.group(0)[2:], text)
+    return _ESCAPE_OPEN.sub(lambda m: "<\\" + m.group(1) + "|" + m.group(2), text)
 
 
 def restore(text):
-    """Inverse of :func:`neutralize` (only on the escaped protocol keywords)."""
-    if not isinstance(text, str) or "<\\|" not in text:
+    """Remove exactly one :func:`neutralize` layer from known encoded text."""
+    if not isinstance(text, str) or "<\\" not in text:
         return text
-    return _ESCAPED_OPEN.sub(lambda m: OPEN + m.group(1), text)
+    return _ESCAPED_OPEN.sub(lambda m: "<" + m.group(1)[1:] + "|" + m.group(2), text)
 
 
 def has_marker(text) -> bool:
@@ -283,89 +288,193 @@ def supersede_key(name: str, path: str, cmd: str):
 
 # ---------------------------------------------------------------- model -> proxy
 MARK_KINDS = ("pin", "fact", "drop", "failed")
-_MARK = re.compile(r"<\|[ \t]*(pin|fact|drop|failed)\b([^|]*(?:\|(?!>)[^|]*)*)\|>", re.I)
+# Field alternatives are disjoint, and neither permits a raw pipe or a line break. In particular a
+# malformed outer opening cannot consume a nested, genuinely contiguous mark.
+_INLINE_FORBIDDEN = "\t\r\n\v\f\x1c\x1d\x1e\x85\u2028\u2029"
+_MARK_VALUE = (r'(?-i:"(?:[^"\\|' + re.escape(_INLINE_FORBIDDEN) +
+               r']|\\(?:["\\]|x7c))*"|[^\s"|]+)')
+_MARK_FIELDS = r'((?:[ \t]+(?a:[a-z_]+)=' + _MARK_VALUE + r')*)'
+_MARK = re.compile(r'<\|[ \t]*((?a:pin|fact|drop|failed))' + _MARK_FIELDS + r'\|>', re.I)
 
 
-def parse_marks(text: str) -> list:
+def parse_marks(text: str, limit=None) -> list:
     """Every model -> proxy mark in one assistant message, in order of appearance.
 
     -> ``[{"mark": "pin"|"fact"|"drop"|"failed", "fields": {...}, "span": (a, b), "text": "<|…|>"}]``.
     No validation beyond the syntax: the caller decides whether an id belongs to this conversation and
-    whether a fact carries a usable citation (both are refused in the journal, not here).
+    whether a fact carries a usable citation (both are refused in the journal, not here). ``limit=None``
+    reads all matches; a non-positive limit reads none. A positive limit stops the iterator immediately
+    after that many marks, without scanning or materializing the remaining matches.
     """
     out = []
+    if limit is not None and limit <= 0:
+        return out
     for m in _MARK.finditer(text or ""):
         out.append({"mark": m.group(1).lower(), "fields": fields_of(m.group(2)),
                     "span": (m.start(), m.end()), "text": m.group(0)})
+        if limit is not None and len(out) >= limit:
+            break
     return out
 
 
 def strip_marks(text: str) -> str:
-    """Remove the model -> proxy marks from a text (``twin_strip_marks``).
+    """Remove contiguous model -> proxy marks, identically to the streaming path.
 
-    Only the markers go: not one character of the surrounding text is touched, so the streaming filter and
-    the non-streaming path produce exactly the same result and no trailing space is ever eaten.
+    Surrounding text is preserved. If deleting a nested mark would join fragments into another live
+    marker, that opening is escaped rather than executed, removed recursively, or published live.
     """
     if not isinstance(text, str) or OPEN not in text:
         return text
-    return _MARK.sub("", text)
+    scanner = MarkFilter()
+    return scanner.feed(text) + scanner.flush()
+
+
+class _MarkScanner:
+    """Incremental recognizer for the same field grammar as ``_MARK``.
+
+    Events are ``(text, is_mark)``. Failed candidates are emitted unchanged, with a possible nested
+    opening retained. Lists and a finite state avoid rescanning long fields for each arriving chunk.
+    """
+
+    def __init__(self, guard_openings=False):
+        self.parts = []
+        self.state = "text"
+        self.word = ""
+        self.guard_openings = guard_openings
+        self.kinds = KEYWORDS + tuple("/" + k for k in KEYWORDS) if guard_openings else MARK_KINDS
+
+    def flush(self):
+        text = "".join(self.parts)
+        self.parts.clear()
+        self.state, self.word = "text", ""
+        return text
+
+    def push(self, c):
+        if self.state == "text":
+            if c != "<":
+                return c, False
+            self.parts.append(c)
+            self.state = "pipe"
+            return None
+        self.parts.append(c)
+        state = self.state
+        lower = c.lower()
+        name_char = "a" <= c <= "z" or "A" <= c <= "Z" or c == "_"
+        if state == "pipe" and c == "|":
+            self.state = "leading"
+        elif state in ("leading", "slash") and c in " \t":
+            pass
+        elif state == "leading" and self.guard_openings and c == "/":
+            self.word, self.state = "/", "slash"
+        elif state in ("leading", "slash", "kind") and any(k.startswith(self.word + lower) for k in self.kinds):
+            self.word += lower
+            self.state = "kind"
+        elif state == "kind" and self.word in MARK_KINDS and c in " \t|":
+            self.state = "close" if c == "|" else "field"
+        elif state == "field" and c in " \t":
+            pass
+        elif state == "field" and name_char:
+            self.state = "name"
+        elif state == "name" and name_char:
+            pass
+        elif state == "name" and c == "=":
+            self.state = "value"
+        elif state == "value" and c == '"':
+            self.state = "quoted"
+        elif state == "value" and not c.isspace() and c not in '"|':
+            self.state = "bare"
+        elif state in ("bare", "after") and c in " \t|":
+            self.state = "close" if c == "|" else "field"
+        elif state == "bare" and not c.isspace() and c not in '"|':
+            pass
+        elif state == "quoted" and c == '"':
+            self.state = "after"
+        elif state == "quoted" and c == "\\":
+            self.state = "escape"
+        elif state == "quoted" and c != "|" and c not in _INLINE_FORBIDDEN:
+            pass
+        elif state == "escape" and c in '\\"':
+            self.state = "quoted"
+        elif state == "escape" and c == "x":
+            self.state = "hex7"
+        elif state == "hex7" and c == "7":
+            self.state = "hexc"
+        elif state == "hexc" and c == "c":
+            self.state = "quoted"
+        elif state == "close" and c == ">":
+            return self.flush(), True
+        else:
+            # A raw pipe cannot occur in a value. If it invalidated an outer candidate, the final
+            # '<|' may instead open an inner mark; never discard that original source text.
+            text = self.flush()
+            if len(text) > 3 and text[-3:-1] == OPEN:
+                # In a bare value, '<' can be the last value character and '|' its closing pipe.
+                # Only the following non-'>' character proves this was a nested opening instead.
+                self.parts.extend(OPEN)
+                self.state = "leading"
+                nested = self.push(text[-1])
+                return text[:-3] + (nested[0] if nested is not None else ""), False
+            keep = 2 if text.endswith(OPEN) else 1 if text.endswith("<") else 0
+            if keep:
+                self.parts.extend(text[-keep:])
+                self.state = "leading" if keep == 2 else "pipe"
+                text = text[:-keep]
+            return text, False
+        return None
 
 
 class MarkFilter:
-    """Streaming filter for ``twin_strip_marks``: removes marks from an SSE text stream.
+    """Chunk-invariant mark removal with a separate guard for deletion seams.
 
-    A marker can arrive split across any number of chunks, so the filter holds back the longest suffix that
-    could still be the beginning of one and releases it as soon as that becomes impossible. ``flush()``
-    returns whatever was held when the stream ends (an unterminated marker is NOT swallowed: an incomplete
-    ``<|pin`` is text, not a mark).
+    Only ORIGINAL contiguous marks are removed. A second recognizer holds possible output markers;
+    if a deletion joins their fragments, the resulting opening is escaped instead of reparsed as a
+    model instruction. Incomplete and malformed input is never truncated, regardless of field size.
+    It must be retained until ruled out or returned verbatim by ``flush()`` at the end of the stream.
     """
 
-    # The longest prefix we may ever need to hold: "<|" + the longest keyword + its fields. Fields are
-    # bounded by the first "|>" so only the opening needs a bound; 4096 chars is far beyond any real mark
-    # and keeps a hostile stream from growing the buffer without limit.
-    MAX_HOLD = 4096
-    _PARTIAL = re.compile(r"<\|?[ \t]*/?[ \t]*[a-z]*$", re.I)
-
     def __init__(self):
-        self.buf = ""
+        self._raw = _MarkScanner()
+        self._safe = _MarkScanner(guard_openings=True)
+        self._tainted = False
+
+    @property
+    def buf(self):
+        """The pending text, exposed for stream ordering without changing filter state."""
+        return "".join(self._safe.parts) + "".join(self._raw.parts)
+
+    def _publish(self, text, out):
+        for c in text:
+            event = self._safe.push(c)
+            if event is not None:
+                plain, is_mark = event
+                out.append(neutralize(plain) if is_mark or self._tainted else plain)
+                self._tainted = False
 
     def feed(self, chunk: str) -> str:
-        """-> the text that can be published now (possibly empty)."""
-        self.buf += chunk or ""
-        out = strip_marks(self.buf) if _MARK.search(self.buf) else self.buf
-        if _MARK.search(self.buf):
-            # Marks already complete are gone; keep only the tail after the last one for the partial check.
-            self.buf = out
-        hold = self._hold_len(self.buf)
-        if hold > self.MAX_HOLD:
-            hold = 0
-        pub = self.buf[:len(self.buf) - hold] if hold else self.buf
-        self.buf = self.buf[len(self.buf) - hold:] if hold else ""
-        return pub
-
-    def _hold_len(self, s: str) -> int:
-        """Length of the suffix of ``s`` that could still become a mark."""
-        m = self._PARTIAL.search(s)
-        if m and self._may_open(s[m.start():]):
-            return len(s) - m.start()
-        # An opening already complete but without its "|>" yet: hold from the last unclosed opening.
-        last = None
-        for mm in _MARK_OPEN.finditer(s):
-            if CLOSE not in s[mm.start():]:
-                last = mm.start()
-        if last is not None and _MARK.search(s[last:]) is None:
-            if re.match(r"<\|[ \t]*/?[ \t]*(?:%s)\b" % "|".join(MARK_KINDS), s[last:], re.I):
-                return len(s) - last
-        return 0
-
-    @staticmethod
-    def _may_open(tail: str) -> bool:
-        t = tail.lower().lstrip("<").lstrip("|").strip().lstrip("/").strip()
-        return any(k.startswith(t) for k in MARK_KINDS) if t else True
+        """Return the text that can be published now (possibly empty)."""
+        out = []
+        for c in chunk or "":
+            event = self._raw.push(c)
+            if event is None:
+                continue
+            text, is_mark = event
+            if not is_mark:
+                self._publish(text, out)
+            elif self._safe.parts:
+                self._tainted = True
+                pending = "".join(self._safe.parts)
+                if has_marker(pending):
+                    out.append(neutralize(self._safe.flush()))
+                    self._tainted = False
+        return "".join(out)
 
     def flush(self) -> str:
-        out, self.buf = self.buf, ""
-        return out
+        out = []
+        self._publish(self._raw.flush(), out)
+        pending = self._safe.flush()
+        out.append(neutralize(pending) if self._tainted else pending)
+        self._tainted = False
+        return "".join(out)
 
 
 # ---------------------------------------------------------------- handshake

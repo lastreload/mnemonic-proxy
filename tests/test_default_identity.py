@@ -61,7 +61,58 @@ TOKDIR = os.environ.get("CTX_TOKDIR", "")
 EXACT = bool(TOKDIR) and os.path.exists(os.path.join(TOKDIR, "vocab.json"))
 
 
-def server_round(text: str, over: dict | None = None, n_ctx: int = 12288, tokdir: str | None = None) -> dict:
+def disk_state(store, journal_path: str, tmpdir: str) -> str:
+    """Every row left on disk and every journal line, canonicalising only what cannot repeat: the clock,
+    the random conversation identifier and the temporary directory. Values of all other columns are kept,
+    so an extra table row, a different identifier, a different count or a new journal event is a difference."""
+    volatile = ("created", "ts", "ms", "mtime", "saved")
+    names = [name for (name,) in store.db.execute(
+        "SELECT name FROM sqlite_master WHERE type='table' ORDER BY name").fetchall()]
+    raw_tables, events = {}, []
+    for name in names:
+        cursor = store.db.execute("SELECT * FROM \"%s\"" % name)        # names come from sqlite_master
+        raw_tables[name] = ([description[0] for description in cursor.description], cursor.fetchall())
+    if os.path.exists(journal_path):
+        with open(journal_path, encoding="utf-8") as f:
+            events = [json.loads(line) for line in f if line.strip()]
+
+    conv_ids: dict[str, str] = {}
+    for columns, rows in raw_tables.values():
+        if "conv" in columns:
+            for row in rows:
+                value = row[columns.index("conv")]
+                if isinstance(value, str) and value:
+                    conv_ids.setdefault(value, "conv#%d" % len(conv_ids))
+    for record in events:
+        value = record.get("conv")
+        if isinstance(value, str) and value:
+            conv_ids.setdefault(value, "conv#%d" % len(conv_ids))
+
+    def canon(column, value):
+        if column in volatile or column.endswith(("_ms", "_s")):   # the clock and measured durations
+            return "<clock>"
+        if isinstance(value, (bytes, bytearray)):
+            return "hex:" + bytes(value).hex()
+        if isinstance(value, str):
+            if tmpdir:
+                value = value.replace(tmpdir, "<tmp>")
+            for conv, label in conv_ids.items():                   # also inside keys like "receipts:<conv>"
+                value = value.replace(conv, label)
+        return value
+
+    tables = {}
+    for name, (columns, rows) in raw_tables.items():
+        tables[name] = {"columns": columns, "rows": sorted(
+            json.dumps([canon(column, value) for column, value in zip(columns, row)], ensure_ascii=False)
+            for row in rows)}
+    return json.dumps({"tables": tables,
+                       "journal": [{key: canon(key, value) for key, value in record.items()}
+                                   for record in events]},
+                      ensure_ascii=False, sort_keys=True)
+
+
+def server_round(text: str, over: dict | None = None, n_ctx: int = 12288, tokdir: str | None = None,
+                 deep: bool = False) -> dict:
     """One full proxy turn with the default config: the model asks recall(id) of a big output in a small window
     (12K: the server's budget check cuts the result). Returns what the engine received in the round after.
     over: extra config (0.3.3: the golden is the 0.3.2 path, window_guard off; see test_guard_on_small_window)."""
@@ -120,11 +171,15 @@ def server_round(text: str, over: dict | None = None, n_ctx: int = 12288, tokdir
             proxy.chat({"model": "m", "messages": h + [{"role": "user", "content": "ok"}], "tools": TOOLS,
                         "max_tokens": 1024})
         h.append({"role": "user", "content": "Without re-running: what is the port of the payments replica?"})
-        st, r, _ = proxy.chat({"model": "m", "messages": h, "tools": TOOLS, "max_tokens": 1024})
+        st, r, hdr = proxy.chat({"model": "m", "messages": h, "tools": TOOLS, "max_tokens": 1024})
         got["status"] = st
         got["answer"] = r["choices"][0]["message"].get("content") if st == 200 else r
         if n_ctx != 12288:                         # 0.3.3 identity test: every request the engine received
-            got["_requests"] = json.dumps(eng.requests, sort_keys=True)
+            # No sort_keys: the order the proxy writes the body keys in is part of what must not change.
+            got["_requests"] = json.dumps(eng.requests, ensure_ascii=False)
+        if deep:                                   # 0.3.39: response headers and the whole disk state as well
+            got["_headers"] = json.dumps(hdr, ensure_ascii=False, sort_keys=True)
+            got["_disk"] = disk_state(proxy.store, os.path.join(tmp.name, "j.jsonl"), tmp.name)
         proxy.store.db.close()
     finally:
         eng.stop()
@@ -203,16 +258,25 @@ class TestDefaultIdentity(unittest.TestCase):
         self.assertFalse(c.twin_strip_marks)
 
     def test_twin_protocol_off_changes_nothing_the_engine_receives(self):
-        """0.3.39: with the twin protocol off the requests the engine gets are identical, byte for byte, to
-        the ones a tree without the protocol sends — and no marker of the protocol appears anywhere."""
+        """0.3.39: with the twin protocol off, two runs of the same traffic — defaults and explicit off — leave
+        the engine requests (bodies and key order), the response headers and the whole disk state identical,
+        and no marker of the protocol appears anywhere. This is an in-tree comparison: cross-tree byte identity
+        against the released base is proven separately by tools/twin_differential.py and its comparator, which
+        capture raw HTTP bytes on both sides."""
         from ctxproxy import twin
         with open(GOLDEN, encoding="utf-8") as f:
             g = json.load(f)
         text = g["inputs"]["formats"]["yaml"][0]
-        base = server_round(text, n_ctx=131072)
-        explicit_off = server_round(text, {"twin_protocol": "", "twin_accept_header": False}, n_ctx=131072)
+        base = server_round(text, n_ctx=131072, deep=True)
+        explicit_off = server_round(text, {"twin_protocol": "", "twin_accept_header": False},
+                                    n_ctx=131072, deep=True)
         base.pop("_guard"), base.pop("_exact")
         explicit_off.pop("_guard"), explicit_off.pop("_exact")
+        disk = json.loads(base["_disk"])
+        self.assertTrue(disk["tables"]["archive"]["rows"], "the comparison must not be vacuous")
+        self.assertTrue(disk["journal"], "the journal lines take part in the comparison")
+        self.assertEqual(disk["tables"]["twin_facts"]["rows"], [])
+        self.assertEqual(disk["tables"]["twin_marks"]["rows"], [])
         self.assertEqual(base, explicit_off)
         reqs = base["_requests"]
         for marker in (twin.HANDSHAKE, "<|mem ", "<|index|>", "<|facts|>", "<|budget "):

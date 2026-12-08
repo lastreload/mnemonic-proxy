@@ -38,13 +38,33 @@
   the three client APIs, streaming and not, conversations past `keep_recent_tokens`, content that already
   carries protocol markers) and dumps every physical prompt and every client reply;
   `tools/twin_differential_compare.py` compares two dumps and points at the first difference. On 0.3.38
-  (178da0d) and on this tree the 22 scenarios give 894 physical prompts and 858 client replies identical byte
-  for byte. `tests/test_twin_differential.py` keeps the harness honest in CI.
+  (178da0d) and on this tree the 24 scenarios give 987 physical prompts and 936 client replies identical byte
+  for byte — raw request and response bytes, every response header, the transfer framing, whole journal lines
+  and the on-disk state (SQLite rows, `kv`, the protocol tables, inserts, saved slots) included.
+  `tests/test_twin_differential.py` keeps the harness honest in CI: it runs the harness, calls the comparator,
+  and checks the raw capture, the metadata, the per-scenario coverage claims and the `--twin v1` counter-proof.
+  The harness replays a prewritten transcript, so no reply depends on the prompt being compared, and its clock
+  advances one step per read instead of being frozen, so creation order and elapsed-time decisions stay visible.
+- **Hardening of the dialect after an adversarial review.** Marks and masking are scoped to their conversation:
+  a `drop` in one conversation can no longer hide the same block in another, and the protocol no longer writes
+  into the ordinary masking table. Persisted internal inserts are stored raw and encoded once per request, so
+  they cannot cross conversations or carry an escape from another mode. Assistant content, reasoning fields and
+  tool-call arguments are encoded like everything else the proxy did not write; a live marker in a tool schema
+  field that is not a free-text `description` is **refused with HTTP 400** rather than rewritten, so schemas are
+  preserved exactly. The escape is reversible for text that already contained `<\|`, which can therefore never
+  be promoted to a live marker on the way back. The marker grammar is the specified one: delimited keyword,
+  single line, valid fields and quoting. The streaming filter is independent of chunk boundaries, never
+  publishes a half marker, and holds back reasoning and tool-call deltas so nothing is reordered. Marks are
+  bounded per request (count, field size, one scan budget per history) and journalled once; an explicit
+  `<|failed id=…|>` fixes provenance everywhere and blocks supersession; supersession lives only in the trailing
+  index, so a frozen placeholder is never rewritten; an invalid `twin_protocol` value means off and cannot be
+  overridden by a header; and the state block is rebuilt as the last physical message of each internal recall
+  round, with the budget of that round.
 - **Prefix cache measured, not argued.** The handshake line is a constant at a fixed position; `<|mem …|>` sits
   exactly where the hidden text was; the state block (index, facts, budget) is one message at the end of the
   stable prefix, and the budget line is quantized so it does not change every turn. Measured on the end-to-end
   run: adding a turn invalidates 0 tokens with the protocol off and 242 with it on, against a state block of
-  247 tokens — the extra cost is the block itself, and the frozen part of the prompt is never touched. The new
+  236 tokens — the extra cost is the block itself, and the frozen part of the prompt is never touched. The new
   journal line `twin_state` reports the block's tokens and a hash of its text on every request.
 - **Tokens measured on a real archive.** New tool `tools/twin_measure.py` rebuilds both forms of the placeholder
   for every masked block of a real `archive.sqlite` (opened on a copy, never written) and counts them with a real

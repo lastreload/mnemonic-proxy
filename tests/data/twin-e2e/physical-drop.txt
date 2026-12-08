@@ -38,13 +38,13 @@ tool: <|mem id=r4b814a23482d kind=tool tok=669 prov=tool_verified key=47008,jour
 assistant: read 8
 user: go on 8
 assistant: 
-tool: <|mem id=r5de5b8b0b770 kind=tool tok=699 prov=tool_verified key=47009,journal,pay,payments src="read svc/09.yaml"|>
+tool: <|mem id=r5de5b8b0b770 kind=tool tok=669 prov=tool_verified key=47009,journal,pay,payments src="read svc/09.yaml"|>
 assistant: read 9
 user: go on 9
-assistant: <|drop id=r5de5b8b0b770|>
+assistant: <\|drop id=r5de5b8b0b770|>
 user: drop the first then continue
 user: <|index|>
-id=r5de5b8b0b770 kind=tool tok=699 prov=tool_verified key=47009,journal,pay,payments
+id=r5de5b8b0b770 kind=tool tok=669 prov=tool_verified key=47009,journal,pay,payments
 id=r4b814a23482d kind=tool tok=669 prov=tool_verified key=47008,journal,pay,payments
 id=r89435d891b94 kind=tool tok=669 prov=tool_verified key=47007,journal,pay,payments
 id=rd1d1bc2d912c kind=tool tok=669 prov=tool_verified key=47006,journal,pay,payments

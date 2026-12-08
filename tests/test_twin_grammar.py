@@ -8,6 +8,7 @@ from __future__ import annotations
 import os
 import sys
 import unittest
+from unittest.mock import patch
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, ROOT)
@@ -103,9 +104,26 @@ class TestNeutralize(unittest.TestCase):
                 self.assertNotIn("<|", out)
                 self.assertEqual(twin.restore(out), "before " + payload + " after")
 
-    def test_idempotent(self):
-        once = twin.neutralize("x <|mem id=r1|>")
-        self.assertEqual(twin.neutralize(once), once)
+    def test_preescaped_markers_roundtrip_without_becoming_live(self):
+        for payload in self.HOSTILE:
+            for depth in range(1, 7):
+                original = payload.replace("<|", "<" + "\\" * depth + "|")
+                with self.subTest(original=original):
+                    escaped = twin.neutralize(original)
+                    self.assertNotEqual(escaped, original)
+                    self.assertFalse(twin.has_marker(escaped))
+                    self.assertEqual(twin.restore(escaped), original)
+                    # No in-memory provenance: the inverse also works after serialization.
+                    self.assertEqual(twin.restore(escaped.encode().decode()), original)
+
+    def test_each_escape_layer_is_reversible(self):
+        original = r"x <|mem id=r1|> y <\|drop id=r2|>"
+        once = twin.neutralize(original)
+        twice = twin.neutralize(once)
+        self.assertNotEqual(twice, once)
+        self.assertEqual(twin.restore(twice), once)
+        self.assertEqual(twin.restore(once), original)
+        self.assertEqual(twin.neutralize(twin.restore(once)), once)
 
     def test_other_special_tokens_untouched(self):
         for s in ("<|im_start|>user", "<|endoftext|>", "a <|channel|> b", "<|python_tag|>"):
@@ -180,8 +198,82 @@ class TestMarks(unittest.TestCase):
         self.assertEqual(got[2]["fields"], {"key": "port", "value": "47213", "src": "r1a2b3c4d5e6"})
         self.assertEqual(got[3]["fields"]["id"], "r2")
 
+    def test_limit_is_an_ordered_prefix(self):
+        text = " ".join("<|drop id=r%d|>" % i for i in range(25))
+        all_marks = twin.parse_marks(text)
+        self.assertEqual(twin.parse_marks(text, limit=None), all_marks)
+        for limit in (-1, 0, 1, 2, 24, 25, 30):
+            with self.subTest(limit=limit):
+                self.assertEqual(twin.parse_marks(text, limit=limit), all_marks[:max(0, limit)])
+
+    def test_limit_does_not_consume_the_next_match(self):
+        text = "<|pin id=r1|>" * 10000
+        pattern = twin._MARK
+        for limit in (0, 1, 3):
+            with self.subTest(limit=limit):
+                consumed = []
+
+                class GuardedPattern:
+                    def finditer(self, value):
+                        for match in pattern.finditer(value):
+                            if len(consumed) >= limit:
+                                raise AssertionError("The parser read past its match limit")
+                            consumed.append(match)
+                            yield match
+
+                with patch.object(twin, "_MARK", GuardedPattern()):
+                    self.assertEqual(len(twin.parse_marks(text, limit=limit)), limit)
+                self.assertEqual(len(consumed), limit)
+
     def test_case_and_spaces(self):
         self.assertEqual([m["mark"] for m in twin.parse_marks("<| DROP id=r1|>")], ["drop"])
+
+    def test_keyword_suffix_is_not_a_mark(self):
+        for suffix in ("-x", ".x", "/x", "!", "_x", "x"):
+            text = "<|drop%s id=r1|>" % suffix
+            with self.subTest(suffix=suffix):
+                self.assertEqual(twin.parse_marks(text), [])
+                self.assertEqual(twin.strip_marks(text), text)
+
+    def test_mark_cannot_cross_a_line_boundary(self):
+        for newline in ("\n", "\r", "\r\n", "\v", "\f", "\x85", "\u2028", "\u2029"):
+            for text in ("<|pin" + newline + 'text="keep"|>',
+                         '<|pin text="keep' + newline + 'this"|>',
+                         '<|pin text="keep"' + newline + '|>'):
+                with self.subTest(text=text):
+                    self.assertEqual(twin.parse_marks(text), [])
+                    self.assertEqual(twin.strip_marks(text), text)
+
+    def test_invalid_field_syntax_is_not_a_mark(self):
+        for text in ('<|pin text="unfinished|>', '<|drop id=|>', '<|drop id=r1 junk|>',
+                     '<|pin text="a|b"|>', r'<|pin text="bad\q"|>',
+                     '<|pin text="a\tb"|>', '<|drop id=r1|x|>'):
+            with self.subTest(text=text):
+                self.assertEqual(twin.parse_marks(text), [])
+                self.assertEqual(twin.strip_marks(text), text)
+
+    def test_unicode_whitespace_cannot_be_a_bare_value(self):
+        text = '<|drop id=r1\u00a0junk|>'
+        self.assertEqual(twin.parse_marks(text), [])
+        self.assertEqual(twin.strip_marks(text), text)
+
+    def test_only_defined_quoted_escapes_are_accepted(self):
+        for value in (r'"bad\X7c"', r'"bad\x7C"'):
+            text = '<|pin text=' + value + '|>'
+            with self.subTest(value=value):
+                self.assertEqual(twin.parse_marks(text), [])
+                self.assertEqual(twin.strip_marks(text), text)
+
+    def test_field_names_are_ascii_letters_or_underscores(self):
+        for name in ("İd", "ıd", "Key", "ſrc", "id1", "extra-name"):
+            text = '<|drop ' + name + '=r1|>'
+            with self.subTest(name=name):
+                self.assertEqual(twin.parse_marks(text), [])
+                self.assertEqual(twin.strip_marks(text), text)
+
+    def test_unknown_fields_are_accepted(self):
+        text = '<|drop future_field="keep compatibility" id=r1|>'
+        self.assertEqual(twin.parse_marks(text)[0]["fields"]["id"], "r1")
 
     def test_proxy_markers_are_not_marks(self):
         self.assertEqual(twin.parse_marks("<|mem id=r1 kind=tool tok=1 prov=user|> <|budget used=1%|>"), [])
