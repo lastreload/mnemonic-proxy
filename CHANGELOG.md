@@ -19,12 +19,16 @@
   `twin_facts_max_tokens` (800), `twin_keywords` (4), `twin_budget_bucket` (5), `twin_strip_marks` (false).
   Full specification, enough to train a model without reading the code: `docs/twin-protocol.md`.
 - **Injection defence for the dialect.** With the protocol on, every protocol marker in content the proxy did
-  not write — user text, tool output, files, the web, and the blocks returned by `recall` — is neutralized with
-  a reversible escape (`<|mem` becomes `<\|mem`), including the spaced and upper-case variants; no other `<|`
-  is touched, so a chat template's special tokens pass through byte for byte. Inside a marker's own fields a
-  value containing `|` is quoted and its pipes encoded, so hostile text in a path or a command can neither
-  close a marker nor open one. The four marks are accepted only from an `assistant` message of the current
-  conversation, and an `id`/`src` of another conversation is refused with its journal line.
+  not write — user text, tool output, files, the web, the free-text descriptions of the client's tool
+  definitions, the pieces an automatic recall copies back, the segment block (verbatim first request, archive
+  index, handoff notes), the pinned points, and the blocks returned by `recall` — is neutralized with a
+  reversible escape (`<|mem` becomes `<\|mem`), including the spaced and upper-case variants; no other `<|`
+  is touched, so a chat template's special tokens pass through byte for byte. A marker split across two content
+  parts of the same message is caught too (the parts are checked as a whole, because the template concatenates
+  them). Inside a marker's own fields a value containing `|` is quoted and its pipes encoded, so hostile text in
+  a path or a command can neither close a marker nor open one. The four marks are accepted only from the TEXT of
+  an `assistant` message of the current conversation — a mark inside a reasoning block does nothing — and an
+  `id`/`src` of another conversation is refused with its journal line.
 - **Off by default, byte for byte.** With `twin_protocol` empty and no accepted header, the physical prompt is
   identical to 0.3.38: no handshake line, no state block, no escaping, no mark read, nothing written to the new
   tables. `tests/test_default_identity.py` was extended to pin it; `tests/test_twin_protocol.py`,

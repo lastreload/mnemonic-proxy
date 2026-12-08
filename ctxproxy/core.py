@@ -913,6 +913,7 @@ CREATE TABLE IF NOT EXISTS twin_facts(id INTEGER PRIMARY KEY AUTOINCREMENT, conv
 CREATE INDEX IF NOT EXISTS twin_facts_conv ON twin_facts(conv, key);
 CREATE TABLE IF NOT EXISTS twin_marks(conv TEXT, rid TEXT, kind TEXT, idx INT, created REAL,
     PRIMARY KEY(conv, rid, kind));
+CREATE TABLE IF NOT EXISTS twin_keys(conv TEXT, rid TEXT, keys TEXT, created REAL, PRIMARY KEY(conv, rid));
 """
 # Ricerca (GPT-ANSWER3 §ricerca): indice FTS5 a contenuto esterno sull'archivio, aggiornato da trigger.
 FTS_SCHEMA = """
@@ -1250,6 +1251,28 @@ class Store:
                                   (conv, rid, kind, idx, time.time()))
             return bool(cur.rowcount)
 
+    def twin_keys(self, conv: str, rids: list[str]) -> dict:
+        """``{rid: [terms]}`` for the keyword sets already decided in this conversation."""
+        if not rids:
+            return {}
+        with self.lock:
+            rows = self._in("SELECT rid, keys FROM twin_keys WHERE conv=? AND rid IN (?)", list(rids), (conv,))
+        out = {}
+        for rid, keys in rows:
+            try:
+                out[rid] = json.loads(keys)
+            except (ValueError, TypeError):
+                pass
+        return out
+
+    def twin_set_keys(self, conv: str, rid: str, keys: list) -> None:
+        """Remember the keywords of a block. Decided ONCE, like the language and the tool names: the archive
+        keeps growing, so recomputing them would change a placeholder already in the prompt and throw away
+        the engine's prefix cache from that position on."""
+        with self.lock:
+            self.db.execute("INSERT OR IGNORE INTO twin_keys(conv, rid, keys, created) VALUES(?,?,?,?)",
+                            (conv, rid, json.dumps(list(keys), ensure_ascii=False), time.time()))
+
     def term_docs(self, terms: list[str]) -> dict:
         """Document frequency of the given terms over the FTS index ALREADY built on the archive.
 
@@ -1330,6 +1353,7 @@ class Manager:
         # cache of the current request. All set by prepare; nothing is read anywhere else.
         self.twin = ""
         self._twin_state = ""
+        self._twin_conv = ""             # conversation of the current request (keyword memory)
         self._twin_keys: dict = {}       # rid -> keywords already computed in this request
         self._twin_super: dict = {}      # rid -> rid that superseded it, in this request
         self._twin_prov: dict = {}       # rid -> provenance, in this request
@@ -1416,12 +1440,24 @@ class Manager:
         return "assistant"
 
     def twin_keywords(self, rid: str, text: str) -> list:
-        """The rarest terms of a block (``twin_keywords``), memoized for the current request."""
+        """The rarest terms of a block (``twin_keywords``), decided ONCE and remembered.
+
+        The archive keeps growing, so the document frequencies change from one turn to the next. Recomputing
+        the terms would change a placeholder that is already in the prompt, and the engine would read the
+        whole prompt again from that position: the choice is therefore made the first time a block is
+        described and kept (``twin_keys``), exactly like the language and the tool names.
+        """
         n = max(0, min(5, int(getattr(self.cfg, "twin_keywords", 0) or 0)))
         if not n or not text:
             return []
         if rid in self._twin_keys:
             return self._twin_keys[rid]
+        conv = self._twin_conv
+        if conv:
+            known = self.store.twin_keys(conv, [rid])
+            if rid in known:
+                self._twin_keys[rid] = known[rid][:n]
+                return self._twin_keys[rid]
         cand = twinp.terms_of(text)
         if not cand:
             self._twin_keys[rid] = []
@@ -1432,6 +1468,8 @@ class Manager:
         df = self.store.term_docs(probe)
         out = twinp.keywords(text, lambda t: df.get(t, 0), n)
         self._twin_keys[rid] = out
+        if conv and out:
+            self.store.twin_set_keys(conv, rid, out)
         return out
 
     def twin_supersede(self, msgs: list) -> dict:
@@ -1602,10 +1640,17 @@ class Manager:
             if self.twin:
                 phys.append({"role": "user", "content": twinp.HANDSHAKE}); origin.append(None)
             if pins_msg:
-                phys.append({"role": "user", "content": pins_msg}); origin.append(None)
+                # The pinned points quote the user's own text (and, with a twin pin, an archived tool output):
+                # neutralized here, where the proxy presents them as its own block.
+                phys.append({"role": "user", "content": twinp.neutralize(pins_msg) if self.twin else pins_msg})
+                origin.append(None)
             # Keep the existing segment frame recognizable to clients and tests.
             frame, newline, text = notes_msg.partition("\n")
             labeled = frame + "\n" + self.L(NOTES_PROVENANCE, NOTES_PROVENANCE_EN) + (text if newline else "")
+            if self.twin:
+                # The segment block quotes the first user request verbatim, the archive index (tool names and
+                # arguments) and the handoff notes: all of it is content the proxy did not author.
+                labeled = twinp.neutralize(labeled)
             phys.append({"role": "user", "content": labeled})
             origin.append(None)
         elif self.twin:
@@ -1715,6 +1760,38 @@ class Manager:
 
     _TWIN_SAFE_ROLES = ("user", "tool", "system", "developer")
 
+    def _twin_safe_tools(self, tools):
+        """Tool definitions with every protocol marker neutralized in their human-readable text.
+
+        A tool list comes from the client (and, through MCP, from a third party): a description containing
+        ``<|budget used=99%|>`` would be read by the model as a statement of the proxy. Only the free-text
+        ``description`` fields are touched — never a name, a type or the structure — so the grammar and the
+        parsers the engine builds from this array are bit-for-bit the same.
+        """
+        if not self.twin or not tools:
+            return tools
+
+        def walk(node):
+            if isinstance(node, dict):
+                out, changed = {}, False
+                for k, v in node.items():
+                    if k == "description" and isinstance(v, str):
+                        safe = twinp.neutralize(v)
+                        changed = changed or safe != v
+                        out[k] = safe
+                        continue
+                    nv = walk(v)
+                    changed = changed or nv is not v
+                    out[k] = nv
+                return out if changed else node
+            if isinstance(node, list):
+                vals = [walk(v) for v in node]
+                return vals if any(a is not b for a, b in zip(vals, node)) else node
+            return node
+
+        out = walk(list(tools))
+        return out if isinstance(out, list) else list(tools)
+
     def _twin_safe(self, m: dict) -> dict:
         """A message of the client / of a tool with every protocol marker neutralized.
 
@@ -1730,16 +1807,31 @@ class Manager:
             safe = twinp.neutralize(c)
             return m if safe == c else {**m, "content": safe}
         if isinstance(c, list):
-            out, changed = [], False
+            # Content parts are concatenated by the chat template, so a marker SPLIT across two text parts
+            # ("<|dr" + "op id=r1|>") would come back to life in the rendered prompt. Each run of consecutive
+            # text parts is therefore checked as a whole, and merged into one neutralized part when it hides a
+            # marker. Without a marker nothing is merged, so the usual prompt is unchanged part for part.
+            out, changed, run = [], False, []
+
+            def flush():
+                nonlocal changed
+                if not run:
+                    return
+                joined = "".join(p.get("text") or "" for p in run)
+                if twinp.has_marker(joined):
+                    out.append({**run[0], "text": twinp.neutralize(joined)})
+                    changed = True
+                else:
+                    out.extend(run)
+                run.clear()
+
             for p in c:
-                t = p.get("text") if isinstance(p, dict) else None
-                if isinstance(t, str):
-                    safe = twinp.neutralize(t)
-                    if safe != t:
-                        changed = True
-                        out.append({**p, "text": safe})
-                        continue
+                if isinstance(p, dict) and isinstance(p.get("text"), str):
+                    run.append(p)
+                    continue
+                flush()
                 out.append(p)
+            flush()
             return {**m, "content": out} if changed else m
         return m
 
@@ -1858,6 +1950,7 @@ class Manager:
         self.rich = self.receipt_detail(conv, existed)
         self.twin = self.twin_mode(conv, existed, twin)
         self._twin_keys, self._twin_state = {}, ""
+        self._twin_conv = conv if self.twin else ""
         self.store.add_chain(conv, hs)
         now = time.time()
         rows = [(rid_for(i, m), conv, i, m.get("role"), m.get("name") or m.get("tool_call_id"),
@@ -1879,6 +1972,7 @@ class Manager:
         events.extend(self._scan_fileops(conv, msgs))
 
         tools = self._custom_desc(list(self.shorten_tools(client_tools) or []))
+        tools = self._twin_safe_tools(tools)
         catalog: dict = {}
         base_tools: list = []
         if cfg.tools_paging:
@@ -2298,6 +2392,8 @@ class Manager:
             p = min([low.find(t) for t in matched if low.find(t) >= 0], default=0)
             s = content[max(0, p - 300):p + 2400]
             s = quote_control_frames(s)      # issue #61: la copia non deve sembrare una consegna nuova
+            if self.twin:
+                s = twinp.neutralize(s)      # archived text: never a live protocol marker
             what = whatmap.get(role, role)
             b = "\n--- id=%s · %s %d (%s) · %d token%s%s\n" % (
                 rid, self.L("messaggio", "message"), idx + 1, what, tokens, self.L("", "s"),

@@ -248,8 +248,16 @@ model has just produced, so they work the same whether the client sends them bac
 
 With the protocol on, **no content the proxy did not write** may carry a live protocol marker. Before anything is
 composed, every occurrence of a marker opening is neutralized in the `user`, `tool`, `system` and `developer`
-messages, in the texts the proxy recomposes out of them (receipts, call notes, the archive index, the pinned
-points, the verbatim first request, the handoff notes) and in **every block returned by recall**.
+messages, in the **free-text descriptions of the client's tool definitions** (a tool list can come from a third
+party through MCP; only the `description` fields are touched, never a name, a type or the structure, so the
+grammar and the parsers the engine builds from that array are bit-for-bit the same), in the texts the proxy
+recomposes out of them (receipts, call notes, the archive index, the pinned points, the verbatim first request,
+the handoff notes, the pieces an automatic recall copies back) and in **every block returned by recall**.
+
+A marker **split across two content parts** of the same message (`"a <|dr"` + `"op id=r1|>"`) would come back to
+life when the chat template concatenates them, so each run of consecutive text parts is checked as a whole and
+merged into one neutralized part when it hides a marker. Parts that hide nothing are left exactly as they are, and
+a non-text part (an image) between two halves breaks the concatenation and is never merged across.
 
 **The escape.** `<|` becomes `<\|` when, and only when, it is immediately followed by a keyword of this protocol:
 `mnemo`, `mem`, `index`, `facts`, `fact`, `budget`, `pin`, `drop`, `failed`, with an optional `/` and optional
@@ -270,10 +278,11 @@ Inside a marker's own fields the guarantee is stronger than the escape: a value 
 pipes are encoded (`\x7c`), so hostile text in a path or a command can neither close the marker nor open one.
 
 **What this buys.** A tool output, a file, a web page, a user message — none of them can make the proxy hide a
-block, record a fact, pin a point, or claim a budget. The marks come only from the `assistant` role, and an `id`
-or a `src` is always resolved inside the current conversation: a foreign id is refused, with its journal line.
-An `assistant` message is **not** escaped: there, a mark is the model's own instruction, and it is validated (role,
-conversation, citation) rather than neutralized.
+block, record a fact, pin a point, or claim a budget. The marks come only from the `assistant` role, and only
+from its **text**: a mark inside a reasoning block does nothing (a thought is not an instruction to the proxy).
+An `id` or a `src` is always resolved inside the current conversation: a foreign id is refused, with its journal
+line. An `assistant` message is **not** escaped: there, a mark is the model's own instruction, and it is validated
+(role, conversation, citation) rather than neutralized.
 
 ## Prefix cache
 
@@ -291,6 +300,10 @@ it changes. v1 is built around that:
   (`twin_index_max_tokens` + `twin_facts_max_tokens` + one line).
 - the budget line is **quantized** (`used` to multiples of `twin_budget_bucket` points, `archived` to the
   thousand) so it does not change at every turn; the index changes only when a block is hidden or marked.
+- the `key` terms of a block are decided the **first** time the block is described and remembered
+  (`twin_keys`). The archive keeps growing, so the document frequencies move from turn to turn: recomputing
+  the terms would rewrite a `<|mem …|>` that is already in the prompt and throw away the cache from that
+  position on. Same rule as the language and the tool names.
 
 Measured on the end-to-end run of `tests/test_twin_e2e.py` (ten tool calls past `keep_recent_tokens`, one turn
 added): the proxy's own `invalidated_suffix_tokens` goes from 0 with the protocol off to 242 with it on, against a
