@@ -3438,29 +3438,46 @@ class Manager:
                 events.append(self.journal.log("save_error", conv=conv, file=fn, error=str(e)[:300]))
         # 3) B = system + tool + [note + indice] + coda
         first_user = next((m for m in msgs if is_human_user(m)), None)
-        if self.lang == "it":
-            parts = [SEG_MARK.format(seg=seg + 1),
-                     "I messaggi 1\u2013%d di questa conversazione sono stati archiviati e non sono più nel contesto. "
-                     "Il loro testo esatto è recuperabile con lo strumento %s (per id o per ricerca)." % (c, self.rn)]
-            h_first, h_notes, h_index, tail = ("## Prima richiesta dell'utente (letterale)", "## Note di passaggio",
-                                               "## Indice dell'archivio (più recenti prima)",
-                                               "La conversazione prosegue qui sotto.")
-        else:
-            parts = [SEG_MARK_EN.format(seg=seg + 1),
-                     "Messages 1\u2013%d of this conversation have been archived and are no longer in the context. "
-                     "Their exact text can be retrieved with the %s tool (by id or by search)." % (c, self.rn)]
-            h_first, h_notes, h_index, tail = ("## First user request (verbatim)", "## Handoff notes",
-                                               "## Archive index (most recent first)",
-                                               "The conversation continues below.")
-        if cfg.keep_first_user and first_user is not None and msgs.index(first_user) < c:
-            parts += ["", h_first, quote_control_frames(self._image_note(content_text(first_user.get("content"))))]
-        parts += ["", h_notes, quote_control_frames(notes)]
-        idx = self.archive_index(msgs, c, conv)
-        if idx:
-            parts += ["", h_index, idx]
-        parts += ["", tail]
-        notes_msg = "\n".join(parts)
-        pins_msg, pins_ev = self.pins_block(conv, c)
+        while True:
+            if self.lang == "it":
+                parts = [SEG_MARK.format(seg=seg + 1),
+                         "I messaggi 1\u2013%d di questa conversazione sono stati archiviati e non sono più nel contesto. "
+                         "Il loro testo esatto è recuperabile con lo strumento %s (per id o per ricerca)." % (c, self.rn)]
+                h_first, h_notes, h_index, tail = ("## Prima richiesta dell'utente (letterale)", "## Note di passaggio",
+                                                   "## Indice dell'archivio (più recenti prima)",
+                                                   "La conversazione prosegue qui sotto.")
+            else:
+                parts = [SEG_MARK_EN.format(seg=seg + 1),
+                         "Messages 1\u2013%d of this conversation have been archived and are no longer in the context. "
+                         "Their exact text can be retrieved with the %s tool (by id or by search)." % (c, self.rn)]
+                h_first, h_notes, h_index, tail = ("## First user request (verbatim)", "## Handoff notes",
+                                                   "## Archive index (most recent first)",
+                                                   "The conversation continues below.")
+            if cfg.keep_first_user and first_user is not None and msgs.index(first_user) < c:
+                parts += ["", h_first, quote_control_frames(self._image_note(content_text(first_user.get("content"))))]
+            parts += ["", h_notes, quote_control_frames(notes)]
+            idx = self.archive_index(msgs, c, conv)
+            if idx:
+                parts += ["", h_index, idx]
+            parts += ["", tail]
+            notes_msg = "\n".join(parts)
+            pins_msg, pins_ev = self.pins_block(conv, c)
+            if not self.twin:
+                break
+            # A cut that only meets tail_max can retain the whole prompt. Validate
+            # the rebuilt segment, including notes, pins and its new twin tail,
+            # before persisting it. Advancing safe boundaries never recalls the engine.
+            candidate, _ = self.build(msgs, hs, c, notes_msg, pins_msg)
+            candidate_est, _ = self.estimate(candidate, tools)
+            state = self.twin_state(conv, msgs, hs, c, candidate_est)
+            if state:
+                candidate_est, _ = self.estimate(candidate + [{"role": "user", "content": state}], tools)
+            if candidate_est + resp + cfg.reserve + 8 <= cfg.window:
+                break
+            next_cut, next_kind = self.choose_cut(msgs, origin, per, c)
+            if next_cut is None:
+                break
+            c, kind = next_cut, next_kind
         self.store.add_segment(conv, seg + 1, c, hs[c - 1], notes_msg, kind)
         self.store.set_segment_pins(conv, seg + 1, pins_msg)
         if pins_ev:

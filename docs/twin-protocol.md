@@ -386,6 +386,10 @@ The protocol separates stable prefix text from dynamic state:
 - The index, facts and budget occupy a single **last physical message**, after all current internal rounds.
   Dynamic updates do not move earlier frozen content. The state footprint is bounded by the two whole-block
   caps plus the budget line and message framing.
+- The full state tail participates in window planning. When v1 needs a segment switch, the candidate
+  segment is measured with its handoff notes, archived pins and rebuilt state tail before persistence.
+  If necessary the cut advances across safe message-group boundaries, reusing the same handoff response
+  rather than making another engine call. Off-mode cut selection is unchanged.
 - Budget percentages and archived totals are quantized to avoid unnecessary changes. Quantization reduces
   churn; it does not guarantee a cache hit on every turn.
 - Twin state uses an **independent uncalibrated token count**. Ordinary `TokenCounter` calibration continues

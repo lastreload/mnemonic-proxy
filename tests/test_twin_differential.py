@@ -47,6 +47,14 @@ class TestTwinDifferentialHarness(unittest.TestCase):
         return subprocess.run([sys.executable, COMPARE, left or self.a_path, right, *extra], cwd=ROOT,
                               capture_output=True, text=True, timeout=30)
 
+    def test_twin_small_window_switch_reserves_the_complete_rebuilt_prompt(self):
+        _, dump = self.run_dump("on-small-window", "--twin", "v1",
+                                scenario="chat-sync-small-default", turns=20, lines=230)
+        scenario = dump["scenarios"]["chat-sync-small-default"]
+        self.assertTrue(all(c["status"] == 200 for c in scenario["client"]))
+        self.assertTrue(any(e.get("event") == "switch" for e in scenario["journal"]))
+        self.assertFalse(any(e.get("event") == "response_no_fit" for e in scenario["journal"]))
+
     def test_reproducibility_and_wire_capture(self):
         self.assertEqual(self.a, self.b)
         cp = self.compare(self.b_path)
