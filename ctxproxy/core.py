@@ -3438,6 +3438,7 @@ class Manager:
                 events.append(self.journal.log("save_error", conv=conv, file=fn, error=str(e)[:300]))
         # 3) B = system + tool + [note + indice] + coda
         first_user = next((m for m in msgs if is_human_user(m)), None)
+        best = None
         while True:
             if self.lang == "it":
                 parts = [SEG_MARK.format(seg=seg + 1),
@@ -3472,10 +3473,19 @@ class Manager:
             state = self.twin_state(conv, msgs, hs, c, candidate_est)
             if state:
                 candidate_est, _ = self.estimate(candidate + [{"role": "user", "content": state}], tools)
+            if best is None or candidate_est < best[0]:
+                best = (candidate_est, c, kind, notes_msg, pins_msg, pins_ev)
             if candidate_est + resp + cfg.reserve + 8 <= cfg.window:
                 break
             next_cut, next_kind = self.choose_cut(msgs, origin, per, c)
             if next_cut is None:
+                # Later cuts can grow notes, pins and the index. Keep the cheapest
+                # candidate, allowing prepare() to clamp output as it normally does.
+                # A candidate with no output room must never poison the saved segment.
+                if best[0] + cfg.reserve + 8 >= cfg.window:
+                    events.append(self.journal.log("switch_skipped", conv=conv, reason="no output room"))
+                    return events
+                _, c, kind, notes_msg, pins_msg, pins_ev = best
                 break
             c, kind = next_cut, next_kind
         self.store.add_segment(conv, seg + 1, c, hs[c - 1], notes_msg, kind)
