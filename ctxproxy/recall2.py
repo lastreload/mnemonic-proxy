@@ -298,7 +298,9 @@ class Recall2:
         return (ROLE_EN if self.en else ROLE_IT).get(role, role)
 
     def _row(self, rid, conv):
-        r = self.st.get(rid, conv) or self.st.get(rid)
+        # un solo ambito per tutti i percorsi: conversazione corrente + prefisso inviato ora, nessun
+        # ripiego globale (vedi Manager.row_in_scope)
+        r = self.mgr.row_in_scope(rid, conv)
         return r  # (rid, conv, idx, role, name, content, tokens)
 
     def head(self, rid, idx, role, tokens, conv, cuts, extra="", strong=None, span=None, total=None):
@@ -765,7 +767,9 @@ class Recall2:
             # perciò un id di argomenti (a…) del turno in corso rispondeva e l'id dell'uscita (r…) no:
             # l'asimmetria che il modello aggirava a tentoni (vedi chain_ok).
             return self.L("recall: id %s non trovato", "recall: id %s not found") % rid
-        conv = r[1]
+        # la conversazione è quella della richiesta, non quella del record: `_row` garantisce già che
+        # il record sia in ambito (conversazione corrente o prefisso inviato ora), e una riga condivisa
+        # per deduplica appartiene formalmente alla prima conversazione proprietaria
         cuts = seg_bounds(self.st, conv)
         idx = r[2]
         by_out, by_args = self.sx.calls(conv)

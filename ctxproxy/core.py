@@ -2594,6 +2594,21 @@ class Manager:
                 hi = mid - 1
         return text[:lo] + note
 
+    def row_in_scope(self, rid: str, conv: str):
+        """Record che il percorso del server può leggere, per TUTTI i percorsi del recall.
+
+        Ambito: la conversazione corrente, più gli id del prefisso inviato ORA (`cur_chain`). La
+        seconda parte serve perché gli id d'archivio non contengono la conversazione e l'inserimento
+        è `INSERT OR IGNORE`: un testo identico alla stessa posizione resta registrato sotto la PRIMA
+        conversazione proprietaria, pur essendo nel prompt che stiamo mandando adesso.
+
+        Nessun ripiego globale: prima, `store.get(rid, conv) or store.get(rid)` in `recall_legacy`,
+        nel selettore a foglia e in `Recall2._row` faceva consegnare al modello il testo di un'ALTRA
+        conversazione dello stesso archivio. MCP resta consultazione esplicita dell'archivio:
+        `mcp_server.Archive.recall` risolve la conversazione da sé e lì `cur_chain` è vuota.
+        """
+        return self.store.get(rid, conv) or (self.store.get(rid) if self.store.in_chain(rid) else None)
+
     def _recall_page(self, conv, args, max_idx, meta, max_tokens, head_fn=None):
         """One verbatim id span, including its frame in both the result and window budgets.
 
@@ -2604,7 +2619,7 @@ class Manager:
         rid = str(args.get("id") or "").strip().removeprefix("recall:").removeprefix("id=")
         if not rid:
             return None
-        r = self.store.get(rid, conv)
+        r = self.row_in_scope(rid, conv)
         if r is None or (max_idx is not None and r[2] >= max_idx and not self.store.in_chain(rid)):
             return self.L("recall: id %s non trovato", "recall: id %s not found") % rid
         text = r[5] or ""
@@ -2763,10 +2778,10 @@ class Manager:
             return None
 
         if rid:
-            r = self.store.get(rid, conv) or self.store.get(rid)
+            r = self.row_in_scope(rid, conv)
             if r is None:
                 m = self._LEAF_RID.search(rid)
-                r = (self.store.get(m.group(1), conv) or self.store.get(m.group(1))) if m else None
+                r = self.row_in_scope(m.group(1), conv) if m else None
             if r is None and question:
                 # id che non esiste (testo, numero, id senza 'r'): dichiarato nell'intestazione
                 r = by_question()
@@ -2838,7 +2853,7 @@ class Manager:
             off = 0
         lim = self.cfg.recall_max_chars
         if rid:
-            r = self.store.get(rid, conv) or self.store.get(rid)
+            r = self.row_in_scope(rid, conv)
             if r is None:
                 return self.L("recall: id %s non trovato nell'archivio (gli id validi sono quelli scritti dal gestore "
                               "del contesto; prova con query o path)",
