@@ -683,6 +683,19 @@ _FAIL = re.compile(r"RETRYABLE|not found in the current file|^Error|\bError:|Tra
                    r"exit code [1-9]|exited with code [1-9]|ENOENT|EACCES", re.M)
 
 
+RECALL_OUTCOMES = ("content", "link", "empty", "not_found")
+
+
+def mark_outcome(info: dict | None, what: str) -> None:
+    """Esito di una chiamata di recall per il giornale (`outcome`): `content` = testo d'archivio
+    consegnato, `link` = solo un puntatore o un'indicazione di navigazione (il collegamento di
+    `mode=output` NON conta come risultato), `empty` = nessun risultato, `not_found` = id fuori
+    ambito o sconosciuto. Lo scrive il punto di uscita piu' interno; `Manager.recall` mette il
+    valore di base quando nessuno lo ha dichiarato."""
+    if info is not None:
+        info["outcome"] = what
+
+
 def outcome(name: str, result: str, is_error: bool | None = None) -> str:
     """Esito di una chiamata dal testo del risultato: 'riuscito' | 'fallito' | 'non verificato'."""
     r = (result or "")[:600]
@@ -2644,7 +2657,7 @@ class Manager:
         r = self.store.get(rid, conv) or (self.store.get(rid) if self.store.in_chain(rid) else None)
         return r if r is not None and self.store.scope_ok(rid, r[2], max_idx) else None
 
-    def _recall_page(self, conv, args, max_idx, meta, max_tokens, head_fn=None):
+    def _recall_page(self, conv, args, max_idx, meta, max_tokens, head_fn=None, info=None):
         """One verbatim id span, including its frame in both the result and window budgets.
 
         Keep an entire remainder when it fits. Otherwise center a bounded page on the first query hit;
@@ -2656,6 +2669,7 @@ class Manager:
             return None
         r = self.row_in_scope(rid, conv, max_idx)
         if r is None:
+            mark_outcome(info, "not_found")
             return self.L("recall: id %s non trovato", "recall: id %s not found") % rid
         text = r[5] or ""
         try:
@@ -2688,6 +2702,7 @@ class Manager:
                     terms = re.findall(r"\w+", q)
                     hits = [m for t in terms for m in re.finditer(re.escape(t), text[start:], re.IGNORECASE)]
                 if not hits:
+                    mark_outcome(info, "empty")
                     return self.L("[recall:%s — nessuna corrispondenza per %r da offset=%d; totale=%d]",
                                   "[recall:%s — no match for %r from offset=%d; total=%d]") % (rid, q, start, len(text))
                 pos = start + min(m.start() for m in hits)
@@ -2707,13 +2722,14 @@ class Manager:
             a, b = span(lo)
             if b == a or self.tc.count(render(a, b)) > cap:
                 # Leave a nonempty notice for the server's no-room handling, not a silent empty result.
+                mark_outcome(info, "empty")
                 return self.L("recall: spazio insufficiente; continua con id=%s offset=%d (totale=%d)",
                               "recall: insufficient space; continue with id=%s offset=%d (total=%d)") % (rid, start, len(text))
         if meta is not None:
             meta.append({"rid": rid, "idx": r[2], "rank": 0, "tokens": r[6], "offset": a, "chars": b - a})
         return render(a, b)
 
-    def _recall_lines(self, rid, r, text, q, meta, head_fn) -> str:
+    def _recall_lines(self, rid, r, text, q, meta, head_fn, info=None) -> str:
         lines = text.splitlines()
         low = q.lower()
         hit = [i for i, l in enumerate(lines) if low in l.lower()]
@@ -2721,6 +2737,7 @@ class Manager:
         if not hit and terms:
             hit = [i for i, l in enumerate(lines) if all(t in l.lower() for t in terms)]
         if not hit:
+            mark_outcome(info, "empty")
             return (self.L("[recall:%s \u2014 nessuna riga contiene %r; il testo ha %d righe, %d caratteri: usa offset]",
                            "[recall:%s \u2014 no line contains %r; the text has %d lines, %d characters: use offset]")
                     % (rid, q, len(lines), len(text)))
@@ -2749,11 +2766,13 @@ class Manager:
         return fitted
 
     def recall(self, conv: str, args, max_idx: int | None = None, meta: list | None = None,
-               max_tokens: int | None = None) -> str:
+               max_tokens: int | None = None, info: dict | None = None) -> str:
         """id (testo esatto, solo della conversazione corrente), path (storia delle operazioni sul file), query
-        (FTS5 bm25 + sottostringa esatta per percorsi/identificatori). Filtro di catena: max_idx esclude la domanda
-        corrente e i rami successivi; l'archivio è per conversazione. Tetto: recall_max_tokens.
+        (FTS5 bm25 + sottostringa esatta per percorsi/identificatori). Ambito del richiamo: appartenenza al
+        prefisso inviato ora e, dove la catena non ha autorità, max_idx (esclude la domanda corrente e i rami
+        successivi); l'archivio è per conversazione. Tetto: recall_max_tokens.
         meta (facoltativo): riceve un dict per pezzo restituito {rid, idx, rank, tokens} (giornale recall).
+        info (facoltativo): riceve `outcome` (content / link / empty / not_found) e `max_idx` per il giornale.
         max_tokens: remaining context budget for an id page or the optional leaf selector."""
         if isinstance(args, str):
             try:
@@ -2761,25 +2780,31 @@ class Manager:
             except ValueError:
                 args = {"query": args}
         args = args if isinstance(args, dict) else {"query": str(args)}
-        return quote_control_frames(self._recall(conv, args, max_idx, meta, max_tokens))
+        out = self._recall(conv, args, max_idx, meta, max_tokens, info)
+        if info is not None:
+            info["max_idx"] = max_idx
+            if not info.get("outcome"):
+                # nessun punto d'uscita si è dichiarato: testo d'archivio se è stato restituito un pezzo
+                info["outcome"] = "content" if meta else "empty"
+        return quote_control_frames(out)
 
-    def _recall(self, conv: str, args: dict, max_idx, meta, max_tokens) -> str:
+    def _recall(self, conv: str, args: dict, max_idx, meta, max_tokens, info=None) -> str:
         """Scelta del motore di recall (il risultato passa da quote_control_frames in `recall`)."""
         if self.cfg.recall_struct or self.cfg.recall_multi or self.cfg.recall_flex:
             if getattr(self, "_recall2", None) is None:
                 from .recall2 import Recall2
                 self._recall2 = Recall2(self)
             # Recall2.recall tries the leaf selector first when recall_leaf_select is on
-            return self._recall2.recall(conv, args, max_idx, meta, max_tokens=max_tokens)
+            return self._recall2.recall(conv, args, max_idx, meta, max_tokens=max_tokens, info=info)
         if getattr(self.cfg, "recall_leaf_select", False):
             out = self._leaf_recall(conv, args, max_idx, meta, max_tokens)
             if out is not None:
                 return out
         if max_tokens is not None:
-            out = self._recall_page(conv, args, max_idx, meta, max_tokens)
+            out = self._recall_page(conv, args, max_idx, meta, max_tokens, info=info)
             if out is not None:
                 return out
-        return self.recall_legacy(conv, args, max_idx, meta)
+        return self.recall_legacy(conv, args, max_idx, meta, info=info)
 
     _LEAF_RID = re.compile(r"\b([rta][0-9a-f]{12})\b")
 
@@ -2879,7 +2904,7 @@ class Manager:
         return self.tc.count(head) + self.tc.count(tail) + 2
 
     def recall_legacy(self, conv: str, args: dict, max_idx: int | None = None, meta: list | None = None,
-                      head_fn=None) -> str:
+                      head_fn=None, info=None) -> str:
         """recall di serie (id / path / query). head_fn: intestazione alternativa per id (recall2)."""
         rid = str(args.get("id") or "").strip().removeprefix("recall:").removeprefix("id=")
         try:
@@ -2890,6 +2915,7 @@ class Manager:
         if rid:
             r = self.row_in_scope(rid, conv, max_idx)
             if r is None:
+                mark_outcome(info, "not_found")
                 return self.L("recall: id %s non trovato nell'archivio (gli id validi sono quelli scritti dal gestore "
                               "del contesto; prova con query o path)",
                               "recall: id %s not found in the archive (valid ids are the ones written by the context "
@@ -2900,7 +2926,7 @@ class Manager:
                 # 0.3.0 (t_5de89914): id + query = solo le righe di QUESTO testo che contengono la query (con una
                 # riga di contesto), non il pezzo dall'inizio. A finestra piccola il pezzo dall'offset non arrivava
                 # mai alla riga cercata.
-                return self._recall_lines(rid, r, text, q, meta, head_fn)
+                return self._recall_lines(rid, r, text, q, meta, head_fn, info=info)
             chunk = text[off:off + lim]
             raw = chunk
             if getattr(self.cfg, "recall_leaf_select", False):
@@ -2936,6 +2962,7 @@ class Manager:
         if path:
             ops = self.store.fileops(conv, path, max_idx=max_idx)
             if not ops:
+                mark_outcome(info, "empty")
                 return self.L("recall: nessuna operazione registrata sul file %r",
                               "recall: no operation recorded on the file %r") % path
             out = [self.L("[recall: storia del file %r, %d operazioni, dalla più vecchia; per lo stato attuale "
@@ -2951,6 +2978,7 @@ class Manager:
             return self.fit_tokens("\n".join(out), self.cfg.recall_max_tokens)
         q = str(args.get("query") or "").strip()
         if not q:
+            mark_outcome(info, "empty")
             return self.L("recall: serve id, path oppure query", "recall: id, path or query is required")
         exact = self.store.search(conv, q, limit=6, max_idx=max_idx)
         fts = self.store.search_fts(conv, q, limit=12, max_idx=max_idx)
@@ -2960,6 +2988,7 @@ class Manager:
                 seen.add(h[0])
                 hits.append((h, h in exact))
         if not hits:
+            mark_outcome(info, "empty")
             return self.L("recall: nessun risultato per %r", "recall: no results for %r") % q
         terms = [t.lower() for t in re.findall(r"\w+", q) if len(t) > 1]
         out = [self.L("[recall: %d risultati per %r (prima i testi che contengono la frase esatta, poi per "

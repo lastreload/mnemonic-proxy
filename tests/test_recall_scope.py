@@ -374,5 +374,76 @@ class TestAutoRecallSameScope(Base):
         self.assertEqual(refused, [], "l'indizio automatico cita id che il recall manuale rifiuta")
 
 
+# ----------------------------------------------------------------- 4. giornale: outcome e max_idx
+
+
+class TestJournalOutcome(Base):
+    """L'evento `recall` del giornale deve dire com'è finita la chiamata: `content` (testo
+    d'archivio), `link` (solo un puntatore: il collegamento di mode=output NON conta come
+    risultato), `empty` (nessun risultato), `not_found` (id fuori ambito o sconosciuto), e con
+    quale limite ha cercato (`max_idx`). Senza questi campi la misura storica si poteva fare solo
+    riagganciando il testo dell'ultima domanda all'archivio (vedi la PR #69)."""
+
+    def setUp(self):
+        super().setUp()
+        from ctxproxy.fake_engine import FakeEngine
+        from ctxproxy.server import Proxy
+        from ctxproxy.upstream import Upstream
+        self.calls: list = []
+        self.eng = FakeEngine(self.policy)
+        url = self.eng.start()
+        cfg = Config.from_dict({"window": 131072, "mask_trigger": 12000, "mask_target": 6000,
+                                "keep_recent_tokens": 3000, "min_mask_tokens": 200, "prompt_language": "en",
+                                "recall_struct": True, "recall_multi": True, "recall_flex": True})
+        self.jpath = os.path.join(self.tmp.name, "j.jsonl")
+        self.proxy = Proxy(cfg, Upstream(url), self.store, Journal(self.jpath), TokenCounter(3.5))
+
+    def tearDown(self):
+        self.eng.stop()
+        super().tearDown()
+
+    def policy(self, body):
+        """Una chiamata di recall per giro, nell'ordine di `self.plan`; poi la risposta."""
+        if self.step >= len(self.plan):
+            return {"role": "assistant", "content": "done"}
+        args = self.plan[self.step](self)
+        self.step += 1
+        return {"role": "assistant", "content": "",
+                "tool_calls": [{"id": "rc%d" % self.step, "type": "function",
+                                "function": {"name": "recall", "arguments": json.dumps(args)}}]}
+
+    def events(self):
+        with open(self.jpath, encoding="utf-8") as f:
+            return [json.loads(x) for x in f]
+
+    def run_plan(self, plan):
+        self.plan, self.step = plan, 0
+        msgs = turn(SYSTEM_A, "Read src/core.py completely and write the architecture notes", 35, "src/core.py")
+        self.rids = [rid_for(3, msgs[3]), aid_for(2, msgs[2])]
+        st, r, _ = self.proxy.chat({"model": "m", "messages": msgs, "tools": TOOLS, "max_tokens": 1024})
+        self.assertEqual(st, 200, r)
+        recalls = [e for e in self.events() if e["event"] == "recall"]
+        self.assertEqual(len(recalls), len(plan), recalls)
+        return recalls
+
+    def test_outcome_and_max_idx_for_every_kind_of_result(self):
+        recalls = self.run_plan([
+            lambda s: {"id": s.rids[0]},                        # testo d'archivio
+            lambda s: {"id": s.rids[0], "mode": "output"},      # solo il puntatore alla chiamata
+            lambda s: {"query": "zzqqwwx-nessuna-corrispondenza"},   # nessun risultato
+            lambda s: {"id": "r000000000000"},                  # id sconosciuto
+        ])
+        self.assertEqual([e.get("outcome") for e in recalls], ["content", "link", "empty", "not_found"])
+        for e in recalls:
+            self.assertEqual(e.get("max_idx"), 1, e)
+        # il collegamento non conta come risultato: nessun pezzo d'archivio nei risultati
+        self.assertEqual(recalls[1]["results"], [])
+        self.assertTrue(recalls[0]["results"])
+
+    def test_arguments_id_with_mode_output_returns_content(self):
+        recalls = self.run_plan([lambda s: {"id": s.rids[1], "mode": "output"}])
+        self.assertEqual(recalls[0].get("outcome"), "content")
+
+
 if __name__ == "__main__":
     unittest.main()

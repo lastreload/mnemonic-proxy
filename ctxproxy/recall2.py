@@ -21,7 +21,7 @@ import re
 import sqlite3
 
 from .lang import outcome_text
-from .core import chain_ok
+from .core import chain_ok, mark_outcome
 
 P_SCHEMA = """
 CREATE TABLE IF NOT EXISTS passages(pid INTEGER PRIMARY KEY, rid TEXT, conv TEXT, idx INT, role TEXT, off INT,
@@ -447,7 +447,7 @@ class Recall2:
         return out, allterms, stats
 
     # ------------------------------------------------------------ entrata
-    def recall(self, conv, args, max_idx=None, meta=None, max_tokens=None) -> str:
+    def recall(self, conv, args, max_idx=None, meta=None, max_tokens=None, info=None) -> str:
         if getattr(self.cfg, "recall_leaf_select", False):
             # leaf selector (leafsel.py) before the structured recall, as in Manager.recall; None = not applicable
             out = self.mgr._leaf_recall(conv, args, max_idx, meta, max_tokens)
@@ -458,27 +458,29 @@ class Recall2:
         rid = str(args.get("id") or "").strip().removeprefix("recall:").removeprefix("id=")
         path = str(args.get("path") or "").strip()
         if mode == "tree":
+            mark_outcome(info, "content")
             return self.tree(conv, args, max_idx)
         if rid and mode in ("output", "uscita") and any(args.get(k) not in (None, "") for k in ("query", "offset")):
-            r = self._row(rid, conv)
+            r = self._row(rid, conv, max_idx)
             if r and r[3] == "tool":
                 # Output ids already name the requested text. Do not discard query/offset as navigation.
                 return self.mgr._recall_page(conv, args, max_idx, meta,
                                              self.cfg.recall_max_tokens if max_tokens is None else max_tokens,
-                                             head_fn=self._id_head)
+                                             head_fn=self._id_head, info=info)
+            mark_outcome(info, "link")
             return self.L("recall: mode=output con query/offset richiede un id di uscita; usa prima mode=output "
                           "senza query per trovare gli id collegati",
                           "recall: mode=output with query/offset requires an output id; first use mode=output "
                           "without query to find the linked ids")
         if rid and mode in ("neighbors", "vicini", "output", "uscita", "reasoning", "ragionamento", "call",
                             "chiamata"):
-            return self.around(conv, rid, mode, args, max_idx, meta)
+            return self.around(conv, rid, mode, args, max_idx, meta, info=info)
         if rid:
             # propaga solo i campi presenti: un offset assente non è offset=0
             fwd = {"id": rid, **{k: args[k] for k in ("offset", "query") if args.get(k) not in (None, "")}}
             if max_tokens is not None:
-                return self.mgr._recall_page(conv, fwd, max_idx, meta, max_tokens, head_fn=self._id_head)
-            return self.mgr.recall_legacy(conv, fwd, max_idx, meta, head_fn=self._id_head)
+                return self.mgr._recall_page(conv, fwd, max_idx, meta, max_tokens, head_fn=self._id_head, info=info)
+            return self.mgr.recall_legacy(conv, fwd, max_idx, meta, head_fn=self._id_head, info=info)
         if path:
             return self.file(conv, path, mode or "timeline", args, max_idx, meta)
         qs = args.get("queries")
@@ -490,12 +492,14 @@ class Recall2:
             qs = [str(args.get("query")).strip()] + [x for x in qs if x != str(args.get("query")).strip()]
         qs = qs[:6]
         if not qs:
+            mark_outcome(info, "empty")
             return (self.L("recall: serve id, path, query%s oppure mode=tree", "recall: id, path, query%s or mode=tree "
                            "is required") %
                     (self.L(" o queries", " or queries") if getattr(self.cfg, "recall_multi", False) else ""))
         roles, lo, hi, cuts = self._filters(args, conv)
         hits, terms, stats = self.search_many(conv, qs, max_idx, roles, lo, hi)
         if not hits:
+            mark_outcome(info, "empty")
             return self.empty(conv, qs, terms, max_idx)
         order = str(args.get("order") or "").lower()
         if order in ("tempo", "time"):
@@ -760,12 +764,13 @@ class Recall2:
         return "\n".join(out)
 
     # ------------------------------------------------------------ attorno a un id
-    def around(self, conv, rid, mode, args, max_idx, meta) -> str:
+    def around(self, conv, rid, mode, args, max_idx, meta, info=None) -> str:
         r = self._row(rid, conv, max_idx)
         if not r:
             # 0.3.24: stessa regola di _recall_page. Prima `around` non applicava NESSUN filtro di catena,
             # perciò un id di argomenti (a…) del turno in corso rispondeva e l'id dell'uscita (r…) no:
             # l'asimmetria che il modello aggirava a tentoni (vedi chain_ok).
+            mark_outcome(info, "not_found")
             return self.L("recall: id %s non trovato", "recall: id %s not found") % rid
         # la conversazione è quella della richiesta, non quella del record: `_row` garantisce già che
         # il record sia in ambito (conversazione corrente o prefisso inviato ora), e una riga condivisa
@@ -776,12 +781,15 @@ class Recall2:
         if mode in ("output", "uscita"):
             outs = by_args.get(rid, [])
             if r[3] == "tool":
-                info = by_out.get(rid) or {}
+                info_out = by_out.get(rid) or {}
+                # il collegamento NON è un risultato: il modello riceve solo il puntatore all'id della chiamata
+                mark_outcome(info, "link")
                 return (self.L("[recall: l'uscita id=%s viene dalla chiamata id=%s del messaggio %s (%s)] -> %s id=%s",
                                "[recall: output id=%s comes from call id=%s of message %s (%s)] -> %s id=%s")
-                        % (rid, info.get("args_rid"), (info.get("call_idx") or 0) + 1, info.get("link") or
-                           self.L("non collegata", "not linked"), self.rn, info.get("args_rid")))
+                        % (rid, info_out.get("args_rid"), (info_out.get("call_idx") or 0) + 1, info_out.get("link") or
+                           self.L("non collegata", "not linked"), self.rn, info_out.get("args_rid")))
             if not outs:
+                mark_outcome(info, "empty")
                 return self.L("recall: nessuna uscita collegata agli argomenti id=%s",
                               "recall: no output linked to arguments id=%s") % rid
             lines = [self.L("[recall: uscite delle chiamate id=%s (messaggio %d)]",
@@ -789,7 +797,6 @@ class Recall2:
             for o in outs:
                 ro = self._row(o, conv, max_idx)
                 if ro:
-                    info = by_out.get(o) or {}
                     lines.append("%s\n%s" % (self.head(o, ro[2], ro[3], ro[6], conv, cuts), _short(ro[5] or "", 700)))
                     if meta is not None:
                         meta.append({"rid": o, "idx": ro[2], "rank": len(meta), "tokens": ro[6]})
@@ -804,6 +811,7 @@ class Recall2:
                                         "AND role=? AND " + chain_ok(),
                                         (conv, src_idx, want, max_idx)).fetchone() if src_idx is not None else None
             if not tr:
+                mark_outcome(info, "empty")
                 return self.L("recall: nessun %s nello stesso messaggio di id=%s",
                               "recall: no %s in the same message as id=%s") % (self.role(want), rid)
             if meta is not None:
