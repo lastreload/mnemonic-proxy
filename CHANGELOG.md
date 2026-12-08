@@ -33,7 +33,13 @@
   identical to 0.3.38: no handshake line, no state block, no escaping, no mark read, nothing written to the new
   tables. `tests/test_default_identity.py` was extended to pin it; `tests/test_twin_protocol.py`,
   `tests/test_twin_grammar.py` and `tests/test_twin_e2e.py` cover the dialect itself (end to end against the
-  fake engine, with the physical prompts saved under `tests/data/twin-e2e/`).
+  fake engine, with the physical prompts saved under `tests/data/twin-e2e/`). Proved against the *other tree*
+  as well, not only inside this one: `tools/twin_differential.py` drives the same traffic (two configurations,
+  the three client APIs, streaming and not, conversations past `keep_recent_tokens`, content that already
+  carries protocol markers) and dumps every physical prompt and every client reply;
+  `tools/twin_differential_compare.py` compares two dumps and points at the first difference. On 0.3.38
+  (178da0d) and on this tree the 22 scenarios give 894 physical prompts and 858 client replies identical byte
+  for byte. `tests/test_twin_differential.py` keeps the harness honest in CI.
 - **Prefix cache measured, not argued.** The handshake line is a constant at a fixed position; `<|mem …|>` sits
   exactly where the hidden text was; the state block (index, facts, budget) is one message at the end of the
   stable prefix, and the budget line is quantized so it does not change every turn. Measured on the end-to-end
