@@ -11,6 +11,8 @@ from __future__ import annotations
 
 import json
 import math
+import socket
+import struct
 import threading
 import time
 import urllib.error
@@ -46,6 +48,10 @@ def probs_entries(spec, post_sampling: bool = False) -> list:
     `{"token":…, "p1":…, "p2":…}`. `p_top1` is the probability of the MOST LIKELY token at that position (the
     scripted token is taken to be that one, as a greedy engine would) and `p_top2` that of the runner-up.
 
+    A dict carrying `"raw"` is passed through **verbatim**, exactly as written: that is how a test puts a
+    real wire record on the wire (an escaped split-byte token, an explicitly zero runner-up, a malformed
+    number, a sampled token that is not top-1) instead of a record this helper normalized into a valid one.
+
     Shapes produced (both documented by the engines, see ctxproxy/uncertain.py):
       post_sampling=False  {"token", "logprob", "bytes", "top_logprobs": [{"token", "logprob", "bytes"}]}
       post_sampling=True   {"token", "prob",    "bytes", "top_probs":    [{"token", "prob",    "bytes"}]}
@@ -55,6 +61,9 @@ def probs_entries(spec, post_sampling: bool = False) -> list:
 
     out = []
     for item in spec or ():
+        if isinstance(item, dict) and "raw" in item:
+            out.append(item["raw"])
+            continue
         if isinstance(item, dict):
             tok, p1, p2 = item.get("token", ""), float(item.get("p1", 1.0)), float(item.get("p2", 0.0))
         else:
@@ -103,6 +112,7 @@ class FakeEngine:
         self.slots: list[tuple] = []
         self.files: dict[str, str] = {}
         self.cancelled = 0
+        self.resets = 0                  # streams the fake broke with a connection reset (`_reset_after`)
         self.cpt = cpt
         self.live = ""
         self.srv = None
@@ -144,10 +154,16 @@ class FakeEngine:
         #                    "llama_native" = completion_probabilities (llama.cpp /completion)
         #   ignore_logprobs  the engine accepts the request and answers WITHOUT probabilities
         #   reject_logprobs  the engine refuses the request with HTTP 400 (unknown field)
+        #   reject_logprobs_stream_tools  what a real llama.cpp does: `logprobs` is refused when `stream`
+        #                    is true AND the tools array is not empty (server-common.cpp), and accepted on
+        #                    the same engine for a non-streaming request. On by default for the llama
+        #                    flavor, because that is the engine's documented validation.
         self.probs_shape = "oai"
         self.ignore_logprobs = False
         self.reject_logprobs = False
+        self.reject_logprobs_stream_tools = flavor == "llama"
         self.probs_asked = 0
+        self.probs_asked_stream = 0
 
     def activate_model(self, name) -> bool:
         """Select the one active model. False = this multi-model fake does not serve the requested id."""
@@ -491,6 +507,16 @@ class FakeEngine:
                     # an engine that does not know the field: the proxy must fall back, not lose the turn
                     return self._send(400, {"error": {"message": "unknown field 'logprobs'",
                                                       "type": "invalid_request_error"}})
+                if (eng.reject_logprobs_stream_tools and self.path.startswith("/v1/chat")
+                        and body.get("logprobs") is not None and body.get("stream")
+                        and (body.get("tools") or [])):
+                    # llama.cpp's own request validation: logprobs is refused with stream AND tools, and
+                    # accepted by the same engine without one of the two
+                    return self._send(400, {"error": {
+                        "message": "logprobs is not supported with stream and tools",
+                        "type": "invalid_request_error"}})
+                if self.path.startswith("/v1/chat") and body.get("logprobs") is not None and body.get("stream"):
+                    eng.probs_asked_stream += 1
                 if eng.strict_window and self.path.startswith("/v1/chat"):
                     err = eng.window_check(body)
                     if err:
@@ -504,6 +530,8 @@ class FakeEngine:
                 msg = dict(r["choices"][0]["message"])
                 slow = msg.pop("_slow", 0)
                 cut = msg.pop("_cut", False)     # lo stream finisce senza il pezzo finale (connessione rotta)
+                reset_after = msg.pop("_reset_after", None)   # chunk index after which the socket is RESET
+                reset = reset_after is not None
                 deltas = msg.pop("_deltas", None)
                 base = {k: r[k] for k in ("id", "object", "created", "model")}
                 base["object"] = "chat.completion.chunk"
@@ -573,6 +601,22 @@ class FakeEngine:
                         self.wfile.flush()
                         if slow:
                             time.sleep(slow)
+                        if reset and reset_after is not None and parts.index(p) >= reset_after:
+                            # a connection RESET in the middle of the generation, not an orderly EOF: the
+                            # reader gets ECONNRESET, which is a failure of the ENGINE and not a client
+                            # that went away (second review, functional HIGH)
+                            eng.resets += 1
+                            try:
+                                self.connection.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER,
+                                                           struct.pack("ii", 1, 0))
+                            except OSError:
+                                pass
+                            self.close_connection = True
+                            try:
+                                self.connection.close()
+                            except OSError:
+                                pass
+                            return
                     if not cut:
                         self.wfile.write(b"data: [DONE]\n\n")
                         self.wfile.flush()

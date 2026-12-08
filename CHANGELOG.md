@@ -110,6 +110,44 @@
   at all (no `logprobs` field in the startup `engine` journal event or in `GET /v1/strata/engine`), and the
   `_twin_*` names the alarm uses for its own round metadata are left alone in the engine's response, where
   they may be a vendor extension.
+- **Hardening of the alarm after two adversarial reviews** (one on security only, one on everything else, both
+  read-only and independent). Each point below was re-executed as a counterexample test before it was repaired
+  (`tests/test_uncertain_review2.py`, red on the previous head, green on this one):
+    - **llama.cpp's streaming restriction is respected.** That engine refuses `logprobs` when `stream` is true
+      and the tools array is not empty, and the proxy adds its own `recall` tool to nearly every managed
+      request: the advertised streaming path cost one refused round per request and then turned the alarm off
+      for the whole process, non-streaming requests included. The probability fields are now decided on the
+      combination actually being sent, said once as `twin_uncertain_shape_skip`, modelled in the llama fake,
+      and the engine's refusal only disables the feature if the fieldless retry really answers.
+    - **The rare-term search asks THIS conversation.** `uncertain_df` queried document frequencies with the
+      default empty conversation id (`a.conv=''`), so every frequency was zero and the "rarest first" ranking
+      became alphabetical: the query went out with the common terms and missed the right block.
+    - **A `failed` block keeps its provenance.** An alarm recall of a block carrying an accepted `<|failed …|>`
+      mark wrote `prov=tool_verified`, while the explicit v1 recall of the same block says `tool_error`.
+    - **One split UTF-8 character no longer blinds the whole answer.** `read_probs()` discarded the engine's
+      `bytes`, so an emoji generated as two tokens made alignment fail for every token, plain ASCII numbers
+      included. The byte pieces are kept and aligned against the answer's UTF-8.
+    - **An interrupted round is retried as itself.** The retry used to advance the round counter, which declared
+      it final and took `recall` away from a round that had never finished generating. A failure of the
+      connection to the engine is now routed through the same incomplete-round checks instead of being reported
+      as a client disconnect (with the alarm off that path is unchanged).
+    - **Branch isolation.** The hidden ids the alarm may search are intersected with the ids recomputable from
+      the exact messages of the request, and a persisted alarm insert carries an exact-prefix fingerprint
+      (reasoning included) plus its source ids, revalidated before replay: two branches that differ only in
+      their reasoning share the public history hash, and one branch's archived reasoning and alarm message
+      could enter the other's prompt.
+    - **Bounded work.** Hard inbound limits on probability records, token text and candidates per record, with
+      the two best candidates found in one pass instead of sorting the whole list; word boundaries computed once
+      per answer instead of per token; a per-round search budget separate from the intervention budget, with the
+      hidden set and the document frequencies computed once; at most 32 spans per journal event, and the text of
+      a span recorded only when it was located in the public answer.
+    - **The declared ceilings are the real ones**: `twin_uncertain_k: 0` means no intervention,
+      `twin_uncertain_piece_tokens` and `twin_uncertain_terms` are honoured as written, the injected excerpt must
+      carry `twin_uncertain_min_terms` of the matches that qualified the block, a relative path stays relative
+      (`../cfg` was reported as `/cfg`), a word opening a line is not read as a proper noun, and low-confidence
+      punctuation around a confident value no longer flags the value. An injection is admitted only after a dry
+      count of the assembled request with the round's own rendered catalog, and the optional replay inserts are
+      shed with the window guard's own counter rather than a looser estimate.
 
 ## 0.3.38 — 2026-12-07
 

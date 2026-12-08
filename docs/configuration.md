@@ -643,13 +643,13 @@ request body.
 | `twin_uncertain_p` | 0.4 | low confidence when the top-1 probability is under this |
 | `twin_uncertain_margin` | 0.15 | ...or when the top1 − top2 margin is under this |
 | `twin_uncertain_top` | 5 | `top_logprobs` asked of the engine (clamped to 2..20) |
-| `twin_uncertain_max_recalls` | 1 | interventions per turn in `act` |
-| `twin_uncertain_k` | 2 | archived blocks injected per intervention |
+| `twin_uncertain_max_recalls` | 1 | interventions per turn in `act` (successful injections; the per-round search budget is separate and fixed at 8 spans) |
+| `twin_uncertain_k` | 2 | archived blocks injected per intervention; **0 means no intervention** |
 | `twin_uncertain_max_tokens` | 1200 | token ceiling of the injected message |
-| `twin_uncertain_piece_tokens` | 600 | token ceiling of one injected block |
+| `twin_uncertain_piece_tokens` | 600 | token ceiling of one injected block, honoured as written (a block that cannot carry its evidence within it is skipped, not enlarged) |
 | `twin_uncertain_min_score` | 8.0 | bm25 threshold (`-bm25`) |
-| `twin_uncertain_min_terms` | 2 | distinct non-common query terms a block must match |
-| `twin_uncertain_terms` | 8 | query terms taken from the span and its context |
+| `twin_uncertain_min_terms` | 2 | distinct non-common query terms a block must match — in the excerpt that is actually injected, not only in the whole block |
+| `twin_uncertain_terms` | 8 | query terms taken from the span and its context, honoured as written (`1` means one term, `0` means no search) |
 | `twin_uncertain_context` | 160 | characters of context on each side of a span |
 | `twin_uncertain_abort` | false | cut the engine's generation at the first locally suspect factual token |
 

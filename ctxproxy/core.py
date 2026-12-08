@@ -53,6 +53,12 @@ TWIN_RENDERED = "_twin_rendered"
 # header too, so the model would stop reading it as provenance. Only ever set by the proxy, next to
 # TWIN_RENDERED, and consumed with it: neither tag reaches the engine's request body.
 TWIN_COMPOSED = "_twin_composed"
+# Branch identity of an uncertainty-alarm insert: the exact fingerprint of the prefix that produced it and
+# the archive ids it replays. The insert is remembered under the PUBLIC history hash, which two branches of
+# one conversation share when they differ only in the reasoning, so without this the alarm message of one
+# branch would be replayed into the prompt of the other. Consumed at the physical boundary like the two
+# tags above, but PERSISTED with the message: `build` revalidates it before replaying anything.
+TWIN_ALARM = "_twin_alarm"
 # Fixed v1 ingestion ceilings, independent of user-configurable rendering budgets.
 TWIN_MARKS_PER_MESSAGE = 64
 TWIN_MARKS_PER_SCAN = 512
@@ -550,6 +556,40 @@ AUTO_SUFFIX = ":auto"
 def aid_for(idx: int, m: dict) -> str:
     """id d'archivio degli argomenti delle tool call di un messaggio assistant."""
     return "a" + H("args", str(idx), canon(m))[:12]
+
+
+def exact_ids(msgs: list) -> set:
+    """Ogni id d'archivio ricalcolabile dai messaggi ESATTI dati (uscita, ragionamento, argomenti).
+
+    `canon` esclude `reasoning_content` dalla catena di hash (molti client non lo rimandano identico), quindi
+    due rami della stessa conversazione che differiscono solo nel ragionamento hanno la stessa catena. Questo
+    insieme invece dipende dal testo esatto dei messaggi inviati ORA: intersecarlo con gli id derivati dalle
+    maschere tiene fuori dal prompt i blocchi di un ramo fratello (secondo giro di revisione, sicurezza).
+    """
+    out = set()
+    for i, m in enumerate(msgs or ()):
+        out.add(rid_for(i, m))
+        if m.get("role") == "assistant":
+            if m.get("reasoning_content"):
+                out.add(tid_for(i, m))
+            if m.get("tool_calls"):
+                out.add(aid_for(i, m))
+    return out
+
+
+def exact_prefix_fp(msgs: list) -> str:
+    """Impronta del prefisso ESATTO inviato ora: `canon` di ogni messaggio **più** il suo ragionamento.
+
+    È l'identità del ramo, non della storia pubblica: serve a decidere se un evento interno ricordato a un
+    turno precedente appartiene davvero a questo ramo e può essere reinserito.
+    """
+    parts = []
+    for i, m in enumerate(msgs or ()):
+        parts.append(str(i))
+        parts.append(canon(m))
+        r = m.get("reasoning_content")
+        parts.append(r if isinstance(r, str) else "")
+    return H(*parts)[:16]
 
 
 def chain_ok(idx: str = "idx", rid: str = "rid") -> str:
@@ -1557,6 +1597,9 @@ class Manager:
         self.question = ""           # ultima domanda dell'utente (recall_leaf_select), impostata dal server
         # ProfileProxy sets the concrete model here. Empty preserves the legacy hashes and conversation ids.
         self.conversation_namespace = ""
+        # 0.3.39, second review: optional hook to the window guard's own counter, set by the Proxy. The
+        # shedding of optional alarm inserts must decide with the SAME number the guard will refuse on.
+        self.guard_count = None
         # twin protocol v1: version in force in the CURRENT conversation ("" = off), state block and keyword
         # cache of the current request. All set by prepare; nothing is read anywhere else.
         self.twin = ""
@@ -2049,7 +2092,7 @@ class Manager:
                     phys.append(self._twin_safe(x)); origin.append(None)
             ins = inserts.get(hs[i])
             if ins:
-                for x in ins["msgs"]:
+                for x in self._alarm_admitted(ins["msgs"], msgs):
                     phys.append(self._twin_safe_internal(x)); origin.append(None)
                 strip = ins
         if self.twin and twin_state:
@@ -2060,6 +2103,39 @@ class Manager:
         return phys, origin
 
     _TWIN_SAFE_ROLES = ("user", "tool", "system", "developer", "assistant")
+
+    def _alarm_admitted(self, stored: list, msgs: list) -> list:
+        """Gli eventi interni ricordati, meno gli inserimenti dell'allarme che NON sono di questo ramo.
+
+        Un inserimento dell'allarme porta l'impronta del prefisso esatto che l'ha prodotto e gli id dei
+        blocchi che replica (`TWIN_ALARM`). La chiave con cui è ricordato è l'hash della storia **pubblica**,
+        che due rami che differiscono solo nel ragionamento condividono: qui l'impronta viene ricalcolata sui
+        messaggi esatti di QUESTA richiesta e gli id vengono rivalidati, così il messaggio dell'allarme di un
+        ramo non entra nel prompt dell'altro (secondo giro di revisione, sicurezza HIGH). Gli altri eventi
+        interni (chiamata e risultato di `recall`) non sono toccati: il loro testo è già nella storia che il
+        client ha rimandato.
+        """
+        if not any(isinstance(x, dict) and x.get(TWIN_ALARM) for x in stored or ()):
+            return list(stored or ())
+        fp, ids, out = None, None, []
+        for x in stored or ():
+            tag = x.get(TWIN_ALARM) if isinstance(x, dict) else None
+            if not tag:
+                out.append(x)
+                continue
+            if fp is None:
+                fp, ids = exact_prefix_fp(msgs), exact_ids(msgs)
+            want = tag.get("fp") if isinstance(tag, dict) else None
+            rids = tag.get("rids") or [] if isinstance(tag, dict) else []
+            if want != fp or any(r not in ids for r in rids):
+                self.journal.log("twin_uncertain_replay_refused", conv=self._conv,
+                                 prefix=str(want)[:16], expected=fp, rids=list(rids)[:8],
+                                 note="the remembered alarm insert belongs to another branch of this "
+                                      "conversation (exact prefix fingerprint or source ids do not match): "
+                                      "it is not replayed")
+                continue
+            out.append(x)
+        return out
 
     def _twin_safe_tools(self, tools):
         """Tool definitions with every protocol marker neutralized in their human-readable text.
@@ -2113,10 +2189,12 @@ class Manager:
         The tags are consumed here, so they never reach the engine's request body.
         """
         if m.get(TWIN_RENDERED):
-            bare = {k: v for k, v in m.items() if k not in (TWIN_RENDERED, TWIN_COMPOSED)}
+            bare = {k: v for k, v in m.items() if k not in (TWIN_RENDERED, TWIN_COMPOSED, TWIN_ALARM)}
             if bare.get("role") == "tool" or m.get(TWIN_COMPOSED):
                 return bare
             return self._twin_safe(bare)
+        if m.get(TWIN_ALARM):
+            m = {k: v for k, v in m.items() if k != TWIN_ALARM}
         return self._twin_safe(m)
 
     def _twin_safe_call_ids(self, m: dict) -> None:
@@ -2492,8 +2570,23 @@ class Manager:
             skipped = 0
             before = est
             replay_margin = max(cfg.reserve, int(cfg.window_margin or 0) if cfg.window_guard else 0)
+            gcount = getattr(self, "guard_count", None)
+
+            def shed_over(ms, ts) -> bool:
+                """Does this prompt leave no room for the answer, counted the way the GUARD counts it?
+
+                The guard applies `window_estimate_slack`, the literal-token reserve and the image
+                allowance; deciding with the bare estimate accepted a prompt the guard then refused, and
+                the turn was lost with the insert that was supposed to be optional (second review).
+                """
+                try:
+                    n = int(gcount(ms, ts)) if gcount is not None else int(self.estimate(ms, ts)[0])
+                except Exception:  # noqa: BLE001
+                    n = int(self.estimate(ms, ts)[0])
+                return n + floor + replay_margin + 8 > cfg.window
+
             for i in range(len(phys) - 1, -1, -1):
-                if est + floor + replay_margin + 8 <= cfg.window:
+                if not shed_over(phys, tools):
                     break
                 m = phys[i]
                 if origin[i] is None and m.get("role") == "user" and \
@@ -2654,9 +2747,16 @@ class Manager:
     # ---------- richiamo automatico (ricerca §6-8) ----------
     def _hidden_rids(self, msgs, hs, start) -> set:
         """id d'archivio dei pezzi della storia corrente che NON sono nel prompt fisico: uscite/ragionamenti/argomenti
-        nascosti (tabella masks per questa catena) e messaggi prima del taglio di segmento."""
+        nascosti (tabella masks per questa catena) e messaggi prima del taglio di segmento.
+
+        Gli id derivati dalle maschere vengono **intersecati** con quelli ricalcolabili dai messaggi esatti di
+        questa richiesta (`exact_ids`): la catena di hash esclude il ragionamento, quindi due rami che
+        differiscono solo nel ragionamento condividono le maschere, e senza l'intersezione il ragionamento
+        archiviato di un ramo sarebbe richiamabile dall'altro (secondo giro di revisione, sicurezza HIGH).
+        """
+        exact = exact_ids(msgs)
         masks = self._masks_for(hs + [h + THINK_SUFFIX for h in hs] + [h + ARGS_SUFFIX for h in hs])
-        out = {rid for rid, _ in masks.values()}
+        out = {rid for rid, _ in masks.values() if rid in exact}
         if self.twin:
             marks = self.store.twin_marks(self._twin_conv)
             out.update(rid_for(i, m) for i, m in enumerate(msgs)
@@ -2859,11 +2959,15 @@ class Manager:
                                 ms=round((time.time() - t0) * 1000, 1), last_user=user[:300])
 
     # ---------- 0.3.39 allarme incertezza (uncertain.py) ----------
-    def uncertain_df(self, texts):
+    def uncertain_df(self, texts, conv: str = ""):
         """Frequenza documentale dei termini dei testi dati, come callable `termine -> conteggio`.
 
         Solo i termini DI QUESTI testi vengono chiesti, e torna solo la loro frequenza: nessun testo di
         un'altra conversazione può arrivare al prompt per questa strada (come `twin_keywords`).
+
+        `conv` è la conversazione in cui contare, e va passata: con la stringa vuota il predicato SQL diventa
+        `a.conv=''`, cioè nessun documento, ogni frequenza è zero e l'ordinamento «prima i termini rari»
+        degenera nell'ordine in cui il testo li ha scritti (secondo giro di revisione, funzionale HIGH).
         """
         cand: dict = {}
         for t in texts or ():
@@ -2872,10 +2976,11 @@ class Manager:
         if not cand:
             return lambda t: 0
         probe = sorted(cand, key=lambda x: (-cand[x], x))[:400]
-        df = self.store.term_docs(probe)
+        df = self.store.term_docs(probe, conv)
         return lambda t: df.get(t, 0)
 
-    def uncertain_recall(self, conv, msgs, hs, start, span, context, budget, already=(), max_idx=None):
+    def uncertain_recall(self, conv, msgs, hs, start, span, context, budget, already=(), max_idx=None,
+                         hidden=None, df=None):
         """Un richiamo mirato per UNO span incerto e fattuale. -> (messaggio da inserire | None, info).
 
         La ricerca è lo stesso bm25 del richiamo automatico (`auto_candidates`), sui soli pezzi **nascosti**
@@ -2883,6 +2988,10 @@ class Manager:
         pezzo inserito porta l'intestazione di provenienza del protocollo v1 (`<|mem …|>`), così il modello
         lo legge esattamente come legge un risultato di `recall`, e il testo d'archivio passa dalle stesse
         difese (`quote_control_frames` + `twin.neutralize`).
+
+        `hidden` e `df` sono calcolati UNA volta per giro dal chiamante e passati qui: l'insieme nascosto non
+        cambia dentro il giro, e rifare la SQL delle frequenze per ogni span di una risposta che ne ha
+        migliaia era lavoro d'archivio non limitato dal tetto degli interventi (secondo giro, sicurezza).
 
         `info` è ciò che va nel giornale: span, termini, candidati, pezzi scelti, motivo di un non-intervento.
         """
@@ -2892,9 +3001,12 @@ class Manager:
         # per-block threshold on distinct non-common matches, not from a short query: a 160-character context
         # holds a handful of terms, and dropping one can drop the only discriminating one. Document frequency
         # orders them (rarest first) so a long context keeps the best ones, but the budget is generous.
-        terms = uncertain.query_terms(span.text, context, self.uncertain_df([span.text, context]),
-                                      max(2, int(cfg.twin_uncertain_terms or 8)))
-        hidden = self._hidden_rids(msgs, hs, start)
+        n_terms = int(cfg.twin_uncertain_terms if cfg.twin_uncertain_terms is not None else 8)
+        terms = uncertain.query_terms(span.text, context,
+                                      df if df is not None else self.uncertain_df([span.text, context], conv),
+                                      n_terms)
+        if hidden is None:
+            hidden = self._hidden_rids(msgs, hs, start)
         info = {"span": span.summary(), "terms": terms, "hidden": len(hidden), "candidates": 0,
                 "injected": 0, "tokens": 0, "pieces": [], "budget": int(budget)}
 
@@ -2903,6 +3015,10 @@ class Manager:
             info["ms"] = round((time.time() - t0) * 1000, 1)
             return None, info
 
+        k = int(cfg.twin_uncertain_k if cfg.twin_uncertain_k is not None else 2)
+        if k <= 0:
+            # the declared ceiling is zero blocks: there is no intervention to make (second review)
+            return done("k_zero")
         if not terms:
             return done("no_terms")
         if not hidden:
@@ -2913,25 +3029,32 @@ class Manager:
         info["candidates"] = len(cands)
         if not cands:
             return done("no_candidates")
-        k = max(1, int(cfg.twin_uncertain_k or 1))
-        piece = max(64, int(cfg.twin_uncertain_piece_tokens or 64))
+        piece = max(1, int(cfg.twin_uncertain_piece_tokens or 600))
         text = uncertain.head(self.lang, span.kind, span.text, self.rn)
+        marks = self.store.twin_marks(conv) if self.twin else {}
         blocks, used, chosen = [], self.tc.count(text), []
         for rid, idx, role, name, content, tokens, score, matched in cands[:k * 3]:
             if len(chosen) >= k:
                 break
             low = content.lower()
-            p = min([low.find(t) for t in matched if low.find(t) >= 0], default=0)
+            # Center the excerpt on the matches that QUALIFIED the block, not on the first one: the earliest
+            # match may be a common word thousands of characters before the discriminating ones, and the cut
+            # would then carry the header and filler without the evidence (second review).
+            hits = sorted(x for x in (low.find(t) for t in matched) if x >= 0)
+            p = hits[len(hits) // 2] if hits else 0
             s = content[max(0, p - 200):p + 1200]
             s = quote_control_frames(s)         # la copia non deve sembrare una consegna nuova (issue #61)
             kind = {"tool": "tool", "assistant-reasoning": "think",
                     "assistant-tool-args": "args"}.get(role, "msg")
             base = "tool" if kind == "tool" else (role or "")
-            mem = twinp.mem(rid, kind, int(tokens or 0), self.twin_prov(base, content, name),
+            # The provenance of a block the v1 recall would call `tool_error` must not become `tool_verified`
+            # here: the accepted `failed` mark is part of the block's identity (second review, functional).
+            mem = twinp.mem(rid, kind, int(tokens or 0),
+                            self.twin_prov(base, content, name, failed=marks.get(rid) == "failed"),
                             keys=self.twin_keywords(rid, content))
             body = self.fit_tokens(s, piece, exact=True) if self.tc.count(s) > piece else s
-            if not any(t in body.lower() for t in matched):
-                # il taglio ha portato via ogni termine che aveva fatto scattare la ricerca: il pezzo non
+            if sum(1 for t in matched if t in body.lower()) < max(1, int(cfg.twin_uncertain_min_terms or 1)):
+                # il taglio ha portato via i termini che avevano fatto scattare la ricerca: il pezzo non
                 # porta la prova che serviva, e un intervento senza prove non si fa
                 continue
             if self.twin:
@@ -2965,6 +3088,11 @@ class Manager:
         # Composed here, whole: the `<|mem …|>` headers are the proxy's own markers and the excerpts are
         # already neutralized, so the physical boundary must not encode this message a second time.
         tags = {TWIN_RENDERED: True, TWIN_COMPOSED: True} if self.twin else {}
+        # Exact-prefix identity of the branch this insert belongs to, plus the blocks it replays. Two
+        # branches of one conversation whose public history is identical share `hs`, so the public hash
+        # alone would replay this message into a sibling branch that never asked for it: the fingerprint
+        # includes the reasoning and the source ids, and `build` revalidates both (second review, security).
+        tags[TWIN_ALARM] = {"fp": exact_prefix_fp(msgs), "rids": sorted(x["rid"] for x in chosen)}
         return {"role": "user", "content": text + "".join(blocks), **tags}, info
 
     # ---------- registro delle operazioni sui file ----------

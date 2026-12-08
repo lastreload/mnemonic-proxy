@@ -50,6 +50,17 @@ TOP_MIN, TOP_MAX = 2, 20
 # A log probability at or below this is the engine's "outside the reported top" marker, not a probability.
 IMPOSSIBLE = -9000.0
 
+# ---------------------------------------------------------------- inbound limits (second review, security)
+# What the proxy accepts from the engine BEFORE looking at it. The request asks for at most TOP_MAX
+# candidates and the answer is bounded by the output clamp, so an engine that sends orders of magnitude more
+# is not a bigger answer: it is an input the proxy must refuse to spend memory and CPU on. Over a limit the
+# reader returns NOTHING, which turns the alarm off for that round and leaves the answer exactly as it is —
+# the feature's own rule (an engine that reports no probabilities simply does not get the feature).
+MAX_RECORDS = 65536        # probability records per answer (a 64K-token answer is already over any window)
+MAX_TOKEN_CHARS = 512      # characters of one token's text (a real token is a handful of bytes)
+MAX_CANDIDATES = 256       # top candidates examined per record (the request asks for at most TOP_MAX)
+MAX_TOKEN_BYTES = 1024     # bytes of one token's `bytes` piece
+
 
 # ---------------------------------------------------------------- one token, with its probabilities
 @dataclasses.dataclass
@@ -65,6 +76,7 @@ class Tok:
     p: float = -1.0
     p1: float = -1.0
     p2: float = -1.0
+    data: bytes | None = None   # the engine's own `bytes` piece, when it reported one (see `align`)
 
     @property
     def margin(self) -> float:
@@ -102,6 +114,41 @@ def _prob(d) -> float:
     return -1.0
 
 
+def _bytes_of(e) -> bytes | None:
+    """The engine's own ``bytes`` piece for one record, or None when it did not report a usable one.
+
+    A real engine reports the token's raw UTF-8 bytes beside its escaped display string, and that is the
+    only thing that lets a character split across two tokens be placed in the answer (see :func:`align`).
+    """
+    raw = e.get("bytes")
+    if not isinstance(raw, list) or len(raw) > MAX_TOKEN_BYTES:
+        return None
+    out = bytearray()
+    for v in raw:
+        if isinstance(v, bool) or not isinstance(v, int) or not 0 <= v <= 255:
+            return None
+        out.append(v)
+    return bytes(out)
+
+
+def _top_two(tops) -> tuple:
+    """The two best reported candidate probabilities, in ONE pass. -> (p1, p2), -1 when absent.
+
+    No list is materialized and nothing is sorted: an engine that answers one token with five million
+    candidates would otherwise cost the proxy that much memory and ``O(K log K)`` CPU for two numbers.
+    """
+    p1 = p2 = -1.0
+    for t in tops:
+        p = _prob(t)
+        if p < 0.0:
+            continue
+        if p > p1:
+            p1, p2 = p, p1
+        elif p > p2:
+            p2 = p
+    return p1, p2
+
+
 def read_probs(obj) -> list:
     """Token probabilities out of one engine reply, one streaming chunk or one bare choice. -> [Tok].
 
@@ -109,6 +156,12 @@ def read_probs(obj) -> list:
     like from here, and the caller turns the feature off on an empty list. A token whose probability the
     engine did not report keeps ``p1 = -1`` ("not known"), which :func:`is_low` never reads as uncertainty:
     a missing number is not evidence of a guess.
+
+    **Bounded on purpose** (second review, security): a reply over :data:`MAX_RECORDS` records, a token text
+    over :data:`MAX_TOKEN_CHARS` characters or a record with more than :data:`MAX_CANDIDATES` candidates is
+    not read at all — the empty list turns the alarm off for that round and leaves the answer untouched,
+    which is exactly what an engine without probabilities already does. The clamp the proxy puts on its own
+    ``top_logprobs`` request is a politeness to the engine, not a bound on what the engine sends back.
     """
     if not isinstance(obj, dict):
         return []
@@ -128,6 +181,8 @@ def read_probs(obj) -> list:
                 break
     if not entries:
         return []
+    if len(entries) > MAX_RECORDS:
+        return []
     out = []
     for e in entries:
         if not isinstance(e, dict):
@@ -137,14 +192,17 @@ def read_probs(obj) -> list:
             tops = e.get("top_probs")
         if not isinstance(tops, list):
             tops = []
-        probs = sorted((p for p in (_prob(t) for t in tops) if p >= 0.0), reverse=True)
+        if len(tops) > MAX_CANDIDATES:
+            return []
+        p1, p2 = _top_two(tops)
         own = _prob(e)
-        if probs:
-            p1, p2 = probs[0], probs[1] if len(probs) > 1 else -1.0
-        else:
+        if p1 < 0.0:
             # No top list: the sampled token is not necessarily top-1.
-            p1, p2 = -1.0, -1.0
-        out.append(Tok(str(e.get("token") or ""), own, p1, p2))
+            p1 = p2 = -1.0
+        text = str(e.get("token") or "")
+        if len(text) > MAX_TOKEN_CHARS:
+            return []
+        out.append(Tok(text, own, p1, p2, _bytes_of(e)))
     return out
 
 
@@ -176,8 +234,18 @@ _NAME = re.compile(r"[A-Z][a-z]{3,}$")
 
 
 def strip_wrap(word: str) -> str:
-    """A word without the punctuation prose wraps it in. ``(47213),`` -> ``47213``, ``...`` -> ``""``."""
-    return (word or "").strip().strip(_WRAP)
+    """A word without the punctuation prose wraps it in. ``(47213),`` -> ``47213``, ``...`` -> ``""``.
+
+    A documented path prefix is part of the value and is never stripped (second review): ``../cfg`` must not
+    become ``/cfg``, which is a different, absolute path, nor ``~/cfg`` become ``/cfg``.
+    """
+    w = (word or "").strip()
+    if not w:
+        return ""
+    right = w.rstrip(_WRAP)
+    if _PATH_PREFIX.match(right or w):
+        return right
+    return right.lstrip(_WRAP)
 
 
 def word_kind(word: str, at_start: bool = False) -> str:
@@ -241,6 +309,64 @@ class Span:
                 "margin": round(self.margin, 4), "kind": self.kind}
 
 
+def _text_align(toks, text: str):
+    """Offsets from the tokens' display strings. -> ``([(start, end)], exact)`` or None when they do not fit."""
+    joined = "".join(t.text for t in toks)
+    exact = joined == text
+    base = 0
+    if not exact:
+        base = joined.rfind(text) if text else -1
+        if base < 0:
+            return None
+    out, pos = [], 0
+    for t in toks:
+        a, b = pos - base, pos + len(t.text) - base
+        pos += len(t.text)
+        out.append((a, b) if 0 <= a and b <= len(text) and a < b else (-1, -1))
+    return out, exact
+
+
+def _byte_align(toks, text: str):
+    """Offsets from the engine's own ``bytes`` pieces. -> ``([(start, end)], exact)`` or None.
+
+    One UTF-8 character may be generated as two tokens (``💙`` is ``[240,159,146]`` + ``[153]``), and the
+    display string of such a token is an escaped placeholder that cannot be found in the answer. The bytes
+    can: they concatenate to exactly the answer's UTF-8. Both halves of a split character get the offsets of
+    the character that contains them, so the two low tokens become the single span of that one word, and
+    every other token of the answer keeps its exact position instead of losing it with them.
+    """
+    if not toks or any(t.data is None for t in toks):
+        return None
+    joined = b"".join(t.data for t in toks)
+    tb = text.encode("utf-8")
+    exact = joined == tb
+    base = 0
+    if not exact:
+        base = joined.rfind(tb) if tb else -1
+        if base < 0:
+            return None
+    # byte offset in `text` -> index of the character that byte belongs to, built in one pass
+    char_of = [0] * (len(tb) + 1)
+    bi = 0
+    for ci, chx in enumerate(text):
+        o = ord(chx)
+        n = 1 if o < 0x80 else 2 if o < 0x800 else 4 if o > 0xFFFF else 3
+        for k in range(n):
+            char_of[bi + k] = ci
+        bi += n
+    char_of[len(tb)] = len(text)
+    out, pos = [], 0
+    for t in toks:
+        a, b = pos - base, pos + len(t.data) - base
+        pos += len(t.data)
+        if not (0 <= a < b <= len(tb)):
+            out.append((-1, -1))
+            continue
+        # the characters CONTAINING the first and the last byte of this token
+        out.append((char_of[a], char_of[b - 1] + 1))
+    return out, exact
+
+
 def align(toks, text: str):
     """Character offsets of every token inside ``text``. -> ``([(start, end)], exact)``.
 
@@ -252,22 +378,24 @@ def align(toks, text: str):
        occurrence is taken, because the answer is generated after the reasoning: with reasoning that quotes
        the answer, the first occurrence would attach the offsets to the thought instead of the answer;
     3. neither: every token gets ``(-1, -1)``. The position is never guessed.
+
+    Each case is tried on the tokens' display strings first and then on the engine's own ``bytes`` pieces
+    (second review, functional HIGH): one validly split UTF-8 character must not cost the whole answer its
+    positions, and the bytes are information the engine actually sent.
     """
-    joined = "".join(t.text for t in toks)
     if not toks:
         return [], False
-    exact = joined == text
-    base = 0
-    if not exact:
-        base = joined.rfind(text) if text else -1
-        if base < 0:
-            return [(-1, -1)] * len(toks), False
-    out, pos = [], 0
-    for t in toks:
-        a, b = pos - base, pos + len(t.text) - base
-        pos += len(t.text)
-        out.append((a, b) if 0 <= a and b <= len(text) and a < b else (-1, -1))
-    return out, exact
+    by_text = _text_align(toks, text)
+    if by_text is not None and by_text[1]:
+        return by_text
+    by_bytes = _byte_align(toks, text)
+    if by_bytes is not None and by_bytes[1]:
+        return by_bytes
+    if by_text is not None:
+        return by_text
+    if by_bytes is not None:
+        return by_bytes
+    return [(-1, -1)] * len(toks), False
 
 
 def _word_at(text: str, a: int, b: int):
@@ -295,11 +423,54 @@ _SENT_END = ".!?:\n\r"
 
 
 def _opens_sentence(text: str, i: int) -> bool:
-    """True when the word starting at ``i`` opens the text or follows a sentence terminator."""
+    """True when the word starting at ``i`` opens the text or follows a sentence terminator.
+
+    A line terminator IS a sentence terminator here, and the backward scan over whitespace must recognize it
+    instead of walking past it (second review): in ``done\\nPlease continue``, ``Please`` opens a line.
+    """
     k = i - 1
     while k >= 0 and text[k].isspace():
+        if text[k] in "\n\r":
+            return True
         k -= 1
     return k < 0 or text[k] in _SENT_END
+
+
+def _word_table(text: str):
+    """Maximal non-space runs of ``text`` -> ``([(start, end)], char -> word index)``, in ONE pass.
+
+    Computed once per answer and shared by every token: expanding a word from each low token in turn costs a
+    scan of the whole word per token, which on a long single-word answer (a 60,000-token hexadecimal string,
+    every token low) is quadratic work for a result that does not change (second review, security).
+    """
+    words: list = []
+    idx = [-1] * (len(text) + 1)
+    i, n = 0, len(text)
+    while i < n:
+        if text[i].isspace():
+            i += 1
+            continue
+        j = i
+        while j < n and not text[j].isspace():
+            j += 1
+        w = len(words)
+        words.append((i, j))
+        for k in range(i, j):
+            idx[k] = w
+        i = j
+    return words, idx
+
+
+def _value_bounds(text: str, ws: int, we: int):
+    """Offsets of the factual VALUE inside the word ``text[ws:we]`` (the word without its prose wrapping)."""
+    word = text[ws:we]
+    val = strip_wrap(word)
+    if not val:
+        return ws, we
+    off = word.find(val)
+    if off < 0:
+        return ws, we
+    return ws + off, ws + off + len(val)
 
 
 def spans(toks, text: str, p_thr: float, margin_thr: float) -> list:
@@ -307,9 +478,16 @@ def spans(toks, text: str, p_thr: float, margin_thr: float) -> list:
 
     Consecutive low tokens inside the same word are ONE span (a BPE tokenizer splits a number into pieces and
     each piece would otherwise be reported on its own).
+
+    A low token that falls entirely on the punctuation AROUND the value is not the value being guessed
+    (second review): in ``use 42,`` a confident ``42`` followed by a low comma says nothing about the number,
+    so it does not flag it.
     """
     offs, _ = align(toks, text)
+    words, widx = _word_table(text)
+    kinds: dict = {}
     out: list = []
+    cur = -1                 # index of the word the open span belongs to
     for i, t in enumerate(toks):
         if not is_low(t, p_thr, margin_thr):
             continue
@@ -317,19 +495,36 @@ def spans(toks, text: str, p_thr: float, margin_thr: float) -> list:
         if a < 0:
             w, ws, we = strip_wrap(t.text), -1, -1
             kind = word_kind(t.text)
+            wi = -1
         else:
-            w, ws, we = _word_at(text, a, b)
-            if ws < 0:                       # the token is only whitespace: nothing to report
+            # the token's own leading and trailing whitespace is not part of any word
+            i0, j0 = a, min(len(text), max(b, a + 1))
+            while i0 < j0 and text[i0].isspace():
+                i0 += 1
+            while j0 > i0 and text[j0 - 1].isspace():
+                j0 -= 1
+            if i0 >= j0 or widx[i0] < 0:      # a token made only of whitespace: no word
                 continue
-            kind = word_kind(w, at_start=_opens_sentence(text, ws))
-            w = strip_wrap(w) or w
-        if out and out[-1].start == ws and out[-1].end == we and ws >= 0:
+            wi = widx[i0]
+            ws, we = words[wi]
+            vs, ve = _value_bounds(text, ws, we)
+            if not (i0 < ve and j0 > vs):     # only the prose wrapping, not the value itself
+                continue
+            if wi in kinds:
+                kind, w = kinds[wi]
+            else:
+                w = text[ws:we]
+                kind = word_kind(w, at_start=_opens_sentence(text, ws))
+                w = strip_wrap(w) or w
+                kinds[wi] = (kind, w)
+        if out and wi >= 0 and cur == wi:
             prev = out[-1]
             prev.i1 = i
             prev.p1 = min(prev.p1, t.p1)
             prev.margin = min(prev.margin, t.margin)
             continue
         out.append(Span(w, ws, we, i, i, t.p1, t.margin, kind))
+        cur = wi
     return out
 
 
@@ -398,6 +593,26 @@ def can_ask(kind: str, override: str = "auto") -> bool:
     if o == "off":
         return False
     return str(kind or "") in ASK_KINDS
+
+
+# llama.cpp validates `logprobs` on /v1/chat/completions and REFUSES it when `stream` is true and the tools
+# array is not empty (tools/server/server-common.cpp, "logprobs is not supported with stream and tools").
+# The proxy adds its own `recall` tool to nearly every managed request, so on that engine the streaming path
+# would ask for a field the engine always rejects: one wasted round per request, and the alarm never acts.
+# The combination is a property of the REQUEST, not of the engine, so a non-streaming request on the same
+# proxy keeps asking (second review, functional BLOCKER).
+NO_STREAM_TOOLS_KINDS = ("llama.cpp",)
+
+
+def shape_ok(kind: str, stream: bool, tools: bool) -> bool:
+    """May a request of THIS shape (streaming? tools?) carry the probability fields on THIS engine?
+
+    False only for a combination the engine's own request validation documents as refused: the refusal is
+    read off the engine's source, not guessed, so the proxy skips the probe instead of paying for it. It is
+    deliberately NOT overridable by ``twin_uncertain_logprobs="on"``: "ask anyway" is about engines whose
+    support is unknown, and this one is a known, documented, unconditional refusal.
+    """
+    return not (bool(stream) and bool(tools) and str(kind or "") in NO_STREAM_TOOLS_KINDS)
 
 
 def ask_fields(top: int) -> dict:
