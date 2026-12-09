@@ -111,6 +111,11 @@ TOOLS = [
 ATOOLS = [{"name": t["function"]["name"], "description": t["function"]["description"],
            "input_schema": t["function"]["parameters"]} for t in TOOLS]
 RTOOLS = [{"type": "function", **t["function"]} for t in TOOLS]
+# Fifth-review C1: unknown client fields are inputs, not transport noise to normalize.
+# Include the two exact counterexample keys and unrelated extensions at BOTH boundaries.
+CLIENT_EXTENSIONS = {"_twin_synth": "client-extension", "_twin_carried": {"client": True},
+                     "_twin_client_extension": ["opaque", 7, None],
+                     "vendor_extension": {"nested": [False, "value"]}}
 
 
 def blob(tag: str, lines: int) -> str:
@@ -396,6 +401,9 @@ def drive(run, turns, lines, stream, marks, api):
 def post_history(run, history, stream, api, turn, phase):
     if api == "chat":
         body = {"model": "m", "messages": history, "tools": TOOLS, "max_tokens": 512}
+        if run.script.scenario.startswith("chat-extensions-"):
+            body = {**body, **copy.deepcopy(CLIENT_EXTENSIONS),
+                    "messages": [{**copy.deepcopy(m), **copy.deepcopy(CLIENT_EXTENSIONS)} for m in history]}
         path = "/v1/chat/completions"
     elif api == "anthropic":
         messages = []
@@ -463,6 +471,8 @@ SCENARIOS += [("chat-smoke-marks", SHIPPED, "chat", False, True, ["recall", "pin
                "chat", False, False, ["recall"]),
               ("chat-tie-recall-rich", {**RICH, "recall_max_tokens": 128}, "chat", False, True,
                ["recall", "pin"])]
+SCENARIOS += [("chat-extensions-%s" % mode, SHIPPED, "chat", stream, False, ["mask", "recall", "pin"])
+              for mode, stream in (("sync", False), ("stream", True))]
 
 
 def coverage_assertions(got, claims, twin=""):
@@ -538,6 +548,9 @@ def main():
     # separately so --counter-proof permits precisely the intended OFF/ON delta.
     manifest = {name: {"config": cfg, "api": api, "stream": stream, "marks": marks,
                        "coverage_claims": claims} for name, cfg, api, stream, marks, claims in selected}
+    for name in manifest:
+        if name.startswith("chat-extensions-"):
+            manifest[name]["client_extensions"] = copy.deepcopy(CLIENT_EXTENSIONS)
     dump = {"meta": {"turns": a.turns, "lines": a.lines, "frozen_time": FROZEN, "clock_step": CLOCK_STEP,
                      "python": sys.version, "harness_version": VERSION, "twin": a.twin,
                      "harness_sha256": harness_sha, "manifest": manifest,

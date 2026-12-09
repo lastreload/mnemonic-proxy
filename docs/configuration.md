@@ -628,6 +628,33 @@ with compact structured markers and let the model send structured instructions b
 The choice is remembered per conversation, like `prompt_language` and `rich_receipts`: a conversation already in the
 archive never changes prefix under it.
 
+### Uncertainty alarm (opt-in, inside a twin conversation)
+
+Token-probability driven recall: when the engine's own probabilities say the model is **guessing** a value the
+proxy has in its archive, the proxy can hand it the real text and let it answer again.
+[Uncertainty alarm](twin-protocol.md#uncertainty-alarm) is the full specification, including the thresholds'
+rationale, the streaming strategy and its latency cost. With `twin_uncertain` empty not one field is added to the
+request body.
+
+| field | default | meaning |
+|---|---|---|
+| `twin_uncertain` | `""` | `"observe"` journals the low-confidence spans and changes nothing; `"act"` recalls and regenerates |
+| `twin_uncertain_logprobs` | `"auto"` | `auto` asks only `llama.cpp` and `openai` (the engines whose documentation defines `logprobs`); `on` asks any engine; `off` asks none |
+| `twin_uncertain_p` | 0.4 | low confidence when the top-1 probability is under this |
+| `twin_uncertain_margin` | 0.15 | ...or when the top1 − top2 margin is under this |
+| `twin_uncertain_top` | 5 | `top_logprobs` asked of the engine (clamped to 2..20) |
+| `twin_uncertain_max_recalls` | 1 | interventions per turn in `act` (successful injections; the per-round search budget is separate and fixed at 8 spans) |
+| `twin_uncertain_k` | 2 | archived blocks injected per intervention; **0 means no intervention** |
+| `twin_uncertain_max_tokens` | 1200 | token ceiling of the injected message |
+| `twin_uncertain_piece_tokens` | 600 | token ceiling of one injected block, honoured as written (a block that cannot carry its evidence within it is skipped, not enlarged) |
+| `twin_uncertain_min_score` | 8.0 | bm25 threshold (`-bm25`) |
+| `twin_uncertain_min_terms` | 2 | distinct non-common query terms a block must match — in the excerpt that is actually injected, not only in the whole block |
+| `twin_uncertain_terms` | 8 | query terms taken from the span and its context, honoured as written (`1` means one term, `0` means no search) |
+| `twin_uncertain_context` | 160 | characters of context on each side of a span |
+| `twin_uncertain_abort` | false | cut the engine's generation at the first locally suspect factual token |
+
+Start with `observe`: the thresholds above are reasoned, not fitted to any model.
+
 <!-- readme-test: illustrative; config: partial -->
 ```json
 {

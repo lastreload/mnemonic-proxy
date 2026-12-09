@@ -449,6 +449,381 @@ service=payments replica=db-pay-02 port=47213 journal=wal
 Before the next engine call the proxy places freshly computed state after that internal exchange. The
 original archive body remains available regardless of which lines the physical prompt currently contains.
 
+## Uncertainty alarm
+
+The dialect above tells a twin model what the proxy hid. This section is about the opposite direction: noticing,
+from the probabilities the engine reports for the tokens it has just produced, that the model is **guessing** a
+value the proxy has in its archive — and handing it the real text instead of letting the guess stand.
+
+It is **off by default**, it only ever runs inside a twin conversation, and it only runs when the engine really
+reports the probabilities. With it off, not one field is added to the request body.
+
+### What the engine has to provide
+
+The proxy speaks to the engine on `POST /v1/chat/completions` only, so the OpenAI shape is the one that matters:
+
+| direction | field |
+|---|---|
+| request | `logprobs: true` and `top_logprobs: N` (integer, 0–20) |
+| reply | `choices[i].logprobs.content[] = {token, logprob, bytes, top_logprobs: [{token, logprob, bytes}]}` |
+
+`logprob` is a **natural log** probability; `-9999.0` is the engine's way of saying "outside the reported top",
+and the proxy reads it as impossible, not as a probability. The number of entries in `top_logprobs` may be
+smaller than the number requested. Missing top candidates are unknown (`-1` internally), never manufactured
+as zero: without a top list the sampled token's probability is not treated as top-1, and without two candidates
+the margin rule cannot fire. The independently reported top-1 can still satisfy the probability rule.
+
+**llama.cpp.** `/v1/chat/completions` is OAI-compatible for these two fields since
+[ggml-org/llama.cpp#10783](https://github.com/ggml-org/llama.cpp/pull/10783) (merged 2024-12-19); the
+probabilities are **pre-sampling**. Its own non-OAI `/completion` endpoint uses different names — request
+`n_probs` (alias `logprobs`), reply `completion_probabilities[] = {id, token, logprob, bytes, top_logprobs}`, and
+with `post_sampling_probs: true` the names become `prob` and `top_probs` with plain 0–1 values. The proxy does not
+call that endpoint, but its reader accepts both shapes and both naming variants, so an engine that answers in the
+`/completion` form on the OAI endpoint is still understood.
+
+**Every other engine.** No endpoint of Strata, ds4-server, Ollama or LM Studio declares whether the fields are
+supported, so the proxy **does not guess**. The capability has two gates, and both write to the journal:
+
+| gate | rule |
+|---|---|
+| may the proxy *ask*? | only an engine whose documentation defines the fields: `llama.cpp` and `openai` (a generic OpenAI-compatible engine). On `strata` and `ds4` the function stays off with `twin_uncertain_off`, `reason: engine_logprobs_undocumented`. `twin_uncertain_logprobs: "on"` asks any engine, `"off"` asks none |
+| may it ask on **this request**? | llama.cpp's own request validation refuses `logprobs` when `stream` is true **and** the tools array is not empty, and the proxy adds its own `recall` tool to nearly every managed request. On that engine the probability fields are therefore **not** added to a streaming request that carries tools: the round streams exactly as it would with the alarm off, nothing is held back, and the alarm does not act on it. Said once per proxy as `twin_uncertain_shape_skip`. The decision belongs to the request, not to the engine: the **non-streaming** requests of the same proxy keep asking, and so do streaming requests with an empty tool list. `twin_uncertain_logprobs: "on"` does not override this one — it is a documented, unconditional refusal, not an unknown |
+| did the engine *answer*? | an answer that has text but carries no probability turns the alarm off for the process (`reason: engine_no_probs`). The decision to collect is derived **after** each physical round is planned, from the body really sent: a round the proxy deliberately sent without the fields — or a round whose shape changed during planning — says nothing about the engine. An engine that **refuses** the request (400, 422, 501…) does not cost the user the turn: the same round is sent again without the two fields, once. The pending decision is local to that attempt: the alarm stays off only if the fieldless retry answers **completely** (`reason: engine_refused`); a retry that fails, is cut, is cancelled or ends without a terminal choice leaves the alarm available and is journaled as `twin_uncertain_retry_failed` with its reason |
+
+Neither gate is decided at startup. The capability question is asked **lazily**, on the first request
+that really speaks the protocol, and never from the configuration alone: a proxy configured with
+`twin_uncertain` but with no twin conversation describes itself exactly as the release it is built on
+does — no `logprobs` field in the startup `engine` journal event or in `GET /v1/strata/engine`, no
+`twin_uncertain_off` event, and `twin_uncertain` is never rewritten in the running configuration. The
+`_twin_*` names the alarm uses for its own round metadata are likewise not removed from an engine's
+response, where they may be a vendor extension. Gating on `twin_protocol` alone would not be enough,
+because a conversation activated earlier stays twin-enabled with an empty `twin_protocol`.
+
+Client-owned fields are not an alarm probe. If the client supplies either `logprobs` or `top_logprobs`, the
+proxy neither adds/removes those fields nor observes, holds, cancels or replaces that request on their basis.
+Probability metadata on private or mixed-channel deltas still proves the engine supplied probabilities; it is
+not evidence of an unsupported capability. Such records are excluded from public-answer analysis, even when
+`reasoning_content` is explicitly empty.
+
+### When a token counts as uncertain
+
+Two rules, in **OR** — a token is low-confidence when either holds:
+
+| rule | default | what it catches |
+|---|---|---|
+| top-1 probability < `twin_uncertain_p` | 0.40 | a flat distribution: even the best candidate is unlikely |
+| top1 − top2 margin < `twin_uncertain_margin` | 0.15 | a two-way split the first rule lets through (`p1=0.45`, `p2=0.42`) |
+
+`0.40` is an uncalibrated starting point below one half, not a truth detector. A known fact may have several
+valid tokenizations or phrasings; an invented value may be assigned high confidence. Top-1 is the most likely
+candidate, not necessarily the emitted token. The margin rule catches close alternatives such as `.45/.42` even
+when the probability rule does not. A five-way equal split also triggers the margin rule, so it does not by
+itself distinguish a `.40` probability threshold from `.20`. The two thresholds need joint calibration.
+
+A worked example. The model has to write the port `47213` it read in a block that is now hidden. Grounded:
+`p(top1) = 0.98`, margin 0.96 — no span. Guessing among the ten ports it saw: `p(top1) ≈ 0.22`, margin ≈ 0.04 —
+a span under both rules.
+
+**These numbers are starting points, not findings.** They have not been calibrated against a real model: that is
+exactly what `observe` is for, and it is the mode to run first.
+
+### `observe` — measure, change nothing
+
+The proxy asks for the probabilities, **leaves the answer completely alone**, and writes one
+`twin_uncertain_spans` line for each round that has low-confidence spans: their character offsets in the answer,
+token index, `p1`, margin, factual category and rare context query terms. The span's **text** (cut to 120
+characters) is recorded only for a span that was located in the public answer; a span whose probability token
+could not be placed there — a reasoning token, or anything an engine chose to attach to a short reply — is
+recorded by character count and digest instead, and one event describes at most 32 spans (`reported` says how
+many there were). The journal is a diagnostic of the proxy, not a channel for arbitrary engine payloads.
+Confident rounds write no span event. This mode does not search for archive hits or measure hypothetical recall
+success; use separate offline analysis for that. Streaming is
+unchanged, token by token. The request differs from a request with the alarm off by exactly the two probability
+fields and nothing else.
+
+Use it to pick thresholds on your own traffic before letting the proxy act.
+
+**The alarm's journal events, named.** `twin_uncertain_spans` (observe and act: the low-confidence spans of a
+round), `twin_uncertain_skipped` (one refusal, with its reason), `twin_uncertain_recall` (an intervention that
+fired, with the blocks it injected), `twin_uncertain_redo` (an incomplete round generated again, or refused
+when the single allowance is already spent), `twin_uncertain_upstream_cut` (the engine's stream ended with a
+connection failure), `twin_uncertain_held_dropped` (the text the native-wrapper detector was holding on an
+incomplete round, discarded rather than published), `twin_uncertain_unaligned`, `twin_uncertain_shape_skip`,
+`twin_uncertain_replay_skipped`, `twin_uncertain_replay_refused`, `twin_uncertain_retry_failed` and
+`twin_uncertain_off`. Two of them distinguish facts that used to share one name: `twin_uncertain_off`
+separates the operator's own `twin_uncertain_logprobs: "off"` (`reason: configured_off`) from a statement
+about the engine (`engine_logprobs_undocumented`, `engine_unknown`, `engine_refused`, `engine_no_probs`), and
+`twin_uncertain_retry_failed` records the failure that really happened — `retry_same_error` when the fieldless
+retry reproduces the same status, `retry_other_error` when it fails differently, `retry_error` for a transport
+failure while opening it, `retry_incomplete` for an answer that did not complete — with both statuses.
+
+### `act` — recall and regenerate
+
+An intervention needs all of the following, and every refusal is journaled
+(`twin_uncertain_skipped`, with its reason):
+
+1. a span that is low-confidence **and factual** (next section);
+2. the engine's token list **lines up** with the published answer (see [Alignment](#alignment));
+3. an answer with **no tool call**: a call the client has already received cannot be taken back. Any shape
+   counts — `message.tool_calls`, the legacy `message.function_call`, and a `finish_reason` of `tool_calls`
+   or `function_call` — because the alarm replaces the whole message;
+4. not a round that was already final for lack of window space;
+5. the per-turn budget: at most `twin_uncertain_max_recalls` interventions (default **1**; every intervention is
+   a whole regeneration, and with 1 no loop is even possible);
+6. a bm25 search over the **hidden** blocks of **this** conversation that passes its thresholds;
+7. a **single-choice** request, and a returned envelope that really carries one choice. A request that asks for
+   more than one completion is left exactly as it is: the probability fields are not added, nothing is stripped
+   from the response, no hold is armed and no answer is replaced. The count is read in the spelling the ENGINE
+   honours — `n`, and llama.cpp's own `n_cmpl`, which that engine gives precedence — and a response that comes
+   back with several choices vetoes the replacement whatever the request said. The alarm examines and can only
+   replace choice zero, and replacing a multi-choice response would throw away the alternatives the client
+   asked for. One `twin_uncertain_shape_skip` event with `reason: multiple_choices` says so, once per proxy;
+   a response that arrives with several choices is reported per round as `reason: multiple_choices_returned`;
+8. at least one actionable span that survives in the **published** text. A value that exists only inside a
+   protocol mark the model wrote — a `<|pin text="…"|>` the proxy applies rather than publishes — is not an
+   uncertain value of the answer, and the search terms and context are taken from the surviving public text
+   (`reason: only_protocol_syntax`);
+9. an output allowance the proxy can **certify**. The reserve the next physical request needs is the limit the
+   engine will really honour, which on llama.cpp is its own `n_predict` and not `max_tokens`; a native limit
+   on an engine whose precedence is not documented here, or an unbounded one, declines the intervention
+   (`reason: output_limit_uncertain`);
+10. a **certified** count of the prompt the next physical request will build — with the messages
+    `preserve_thinking: false` really leaves and the kwargs that request really sends. A count the window
+    guard answered with a numeric fallback is not a count: it declines the intervention
+    (`reason: count_failed`), because the intervention is optional and the answer is not.
+
+The probability fields are also left alone when the **client** owns them: the two OpenAI spellings, and on
+llama.cpp its own native `n_probs`, an explicit zero included. The proxy neither adds its own, nor strips the
+response, nor draws any conclusion about the engine from such a request.
+
+The excerpt the alarm injects must carry the terms that **qualified** its block — the distinct, non-common
+query terms that paid for `twin_uncertain_min_terms` — in the archive text that survives the
+`twin_uncertain_piece_tokens` cut; the proxy's own truncation notice does not count as archive text. A
+ceiling of `0` means no excerpt can carry evidence, so no block is injected (it is not read as "use the
+default"). An intervention whose excerpt would not carry its own evidence is refused, not weakened.
+
+The search is the one the automatic recall already uses, with its own thresholds
+(`twin_uncertain_min_score`, `twin_uncertain_min_terms`): terms are taken from the span and from
+`twin_uncertain_context` characters around it, tokenized exactly as the FTS5 index tokenizes them, ranked rarest
+first by document frequency. The query is an OR. The inherited automatic-recall heuristic excludes a term
+present in nearly every candidate only when at least eight candidates survive; small candidate sets do not get
+that exclusion. Matching is a substring check after FTS retrieval, and the first 80 FTS hits are considered
+before hidden-block filtering. These are retrieval heuristics, not a guarantee of factual relevance.
+
+When it fires, the proxy adds **one `user` message** to the round and runs the round again. The message says what
+it is (`[context manager: uncertainty alarm]`), quotes the uncertain value, and carries up to
+`twin_uncertain_k` blocks, each introduced by its v1 provenance header, so the model reads them exactly as it
+reads a `recall` result:
+
+```text
+[context manager: uncertainty alarm] One value of the answer you were writing was uncertain (number "47213").
+This text comes from the HIDDEN archive of this conversation, not from the user: it is the real text, possibly
+an excerpt, with its provenance. Write the answer again using it; if it is not enough ask for the full text
+with recall id=<id>, and do not rebuild it from memory.
+
+<|mem id=r4b814a23482d kind=tool tok=663 prov=tool_verified key=amber0007,kestrel07,journal,payments|>
+service=payments handle=kestrel07 token=amber0007 replica=dbpay07 port=47007 journal=wal
+…
+```
+
+The whole thing is bounded by `twin_uncertain_max_tokens`, further capped by the window room actually left after
+the full requested output limit and the larger of the planner reserve and guard margin; a block that does not
+fit is skipped (`reason: no_room`). Existing internal recall results count against that room. The injected
+message becomes part of the turn's internal events and is replayed identically while space permits. Under
+pressure, optional alarm replay is omitted rather than refusing an otherwise admissible request
+(`twin_uncertain_replay_skipped`, `reason: budget`); its stored copy remains available on roomier turns.
+Only derived alarm messages can be omitted this way, never the client's own messages.
+
+### Which tokens are "factual"
+
+Deterministic, documented rules. The test runs on the **word** that contains the token, never on the token
+itself: a BPE tokenizer splits `47213` into `47` + `213`, and neither half is a number anybody wrote. The word is
+the maximal run of non-space characters around the span, with prose punctuation stripped. First match wins:
+
+| category | rule | examples |
+|---|---|---|
+| `hash` | 8 or more hex characters with at least one digit, the proxy's own `r`/`t`/`a` prefix allowed | `r4b814a23482d`, `a18edd0b2559` |
+| `path` | starts with `/`, `./`, `../`, `~/`, `\\` or `C:\`, **or** contains `/` and its last segment has an extension | `svc/01.yaml`, `/etc/hosts` |
+| `number` | a digit, then only digits, separators `.,:_%/+-` and up to three trailing unit letters | `47213`, `3.14`, `80%`, `512MB`, `2026-12-08` |
+| `ident` | a letter, then word characters, `.`, `+` or `-`, containing a digit, an underscore, or mixed case with a non-initial uppercase | `db-pay-09`, `AMBER_7731`, `journal_mode`, `camelCase` |
+| `name` | a capitalized word of at least four letters that is **not** opening a sentence | `Beatrice` mid-sentence |
+| — | anything else is not factual and `act` never touches it | `probably`, `the` |
+
+Honest limits: a word of hex *letters* only is not read as a hash; `src/app` without an extension is not read as
+a path; a proper noun in sentence-opening position is indistinguishable from any other word there and is let go.
+Each of those misses a case rather than inventing one. `HTTP` and `OK` are not identifiers (no lowercase).
+
+### Alignment
+
+The engine's token texts should concatenate to the answer. Three cases, in order:
+
+1. they are exactly the answer: the offsets are exact;
+2. the answer is a **substring** of the concatenation — what happens when the engine also reports the reasoning
+   tokens: the last occurrence is used, because reasoning precedes the answer; tokens outside that occurrence
+   are ignored by `act` (they may still be journaled with unknown offsets);
+3. neither: `twin_uncertain_unaligned` goes in the journal, `observe` still records the spans at token level, and
+   **`act` does not intervene**. The position is never guessed.
+
+Each case is tried first on the tokens' display strings and then on the engine's own `bytes` pieces. One UTF-8
+character may be generated as **two tokens** (`💙` is `[240,159,146]` + `[153]`), and the display string of such a
+token is an escaped placeholder that is nowhere in the answer; the bytes still concatenate to the answer's UTF-8
+exactly. Both halves of a split character take the offsets of the character that contains them, so they become
+the single span of that one word and the rest of the answer — plain ASCII numbers included — keeps its exact
+positions instead of losing them with the emoji. An answer whose bytes genuinely do not describe it still gets
+no position: case 3 stands.
+
+### Reading the engine's numbers is bounded
+
+The reply is an input, and an input is bounded before it is examined. At most 65,536 probability records per
+answer, 512 characters of token text, 1,024 bytes per `bytes` piece and 256 candidates per record; the two best
+candidates are found in one pass, without materializing or sorting the list. Over any of those limits the reader
+returns **nothing**, which is exactly what an engine that reports no probabilities already does: the alarm is off
+for that round and the answer is delivered unchanged. The `top_logprobs` value the proxy puts in its own request
+is a courtesy to the engine, not a bound on what comes back. Word boundaries are computed once per answer rather
+than re-expanded per token, and the offsets of the factual **value** inside a word are computed once per
+word next to its classification, so an answer that is one very long word costs one pass, not one pass per
+token. That matters on ordinary input and not only on constructed input: an inline `data:` URI in a Markdown
+answer is a single word of some 52,000 characters with thousands of probability records, and the per-token
+version copied hundreds of millions of characters for a result that never changes.
+
+### Streaming: nothing the client reads is ever contradicted
+
+In `act` with `stream: true` the proxy uses **deferred publication**:
+
+- while an intervention is still possible, the round's text and reasoning are **not forwarded**; a keep-alive
+  is emitted on upstream activity when at least two seconds have elapsed. This is not a timer independent of
+  upstream: a silent engine can still exceed the client's read timeout;
+- the moment the round is known not to be replaced, the whole buffer is published in one or two deltas (the marks
+  of `twin_strip_marks` are removed there, where no marker can be split across chunks);
+- when the round *is* replaced the buffer is dropped: not one character of it ever left the proxy;
+- the round in which the intervention budget is **exhausted** has nothing left to hold, so it streams live, token
+  by token, as usual. With the default `twin_uncertain_max_recalls: 1` the case "it intervened" therefore ends in
+  an ordinary live stream;
+- a **client tool call** inside a held round releases the hold at once, in order, and gives up the intervention
+  for that round: a call the client has received is already committed;
+- a round that was already final for lack of space is never held;
+- a round on which an intervention is **impossible** — `twin_uncertain_k` at zero injects no block, so no
+  answer can be replaced — is neither held nor watched: the hold would cost latency for nothing and the watch
+  could discard a complete answer;
+- the early cut of `twin_uncertain_abort` fires only on **attributable public content**: a probability record
+  that arrives on a reasoning delta (in any supported alias) or with no public text of its own is not the
+  answer's text, and text inside an unclosed protocol marker is syntax the proxy will consume, not prose;
+- the cut also stops once the output allowance the engine will really honour is spent (`n_predict` on
+  llama.cpp, `max_tokens` otherwise). At that point the engine has finished generating and the terminal chunk
+  is on its way — separately, on stock llama.cpp, which sends a partial update before it checks the limit —
+  so the terminal event is drained instead of the answer being discarded;
+- what counts as **delivered to the client** is what a delta really emitted, never what the mark queue is
+  still holding. An index allocated for a client tool call the queue never delivered is given back, so a round
+  nothing was published from can still be generated again.
+
+**The latency cost, stated plainly.** In the common case — no intervention — the client sees nothing until the
+generation of that round has finished: the time to first token becomes the time of the whole answer. That is the
+price of the requirement, and it is paid only in `act`, only while streaming, and only on an engine that reports
+the probabilities. `observe` and the non-streaming path pay nothing (a non-streaming answer is whole before it
+leaves anyway). Two cases pay it **without** the alarm being able to act, and both are deliberate: the very first
+streaming probe of a proxy whose engine turns out to ignore the fields (the capability is only known once that
+answer is complete), and a round the engine refuses the fields on, which is held until its fieldless retry
+finishes. On llama.cpp a streaming request that carries tools is not probed at all, so it pays nothing.
+
+With `twin_uncertain_abort` on, a **text-only round** is cut as soon as a public token is locally suspect (low
+confidence and the token alone already looks like a fact). Early abort is disabled when client tools are
+available: a later call cannot be predicted from a text prefix, and cutting before reading it would silently
+lose that call. It is also disabled before the last available round starts. Probabilities on private reasoning
+deltas, including mixed-channel deltas, never drive a public intervention. Closing the connection is what tells
+the engine to stop, and the tail of
+a generation that is about to be thrown away is saved. The other side of it: if the search then finds nothing
+relevant, that generation was discarded for nothing and has to be made again in full. Which way round it pays
+depends on how often the search succeeds — a number this proxy does not have yet. The option is off by default;
+`observe` records uncertainty, not search-success counts. A stream in an act-enabled turn without a terminal
+choice is retried once per turn, even if the engine omits probability fields or disables the capability during
+the turn. If that retry is incomplete too, the proxy returns an explicit upstream error (502 on the
+non-streaming entry point, an error on an already-open SSE connection), never a successful partial answer.
+Guarded client calls are not released on an incomplete round. Once text, reasoning or a client call has been
+published, an incomplete round is refused without retry: its public prefix cannot be rolled back or silently
+concatenated with a replacement answer.
+
+**The strategy that was not chosen.** Resuming from the prefix already published would avoid the deferral
+entirely, but it needs the engine to continue an *assistant prefix* (prefill): llama.cpp can, OpenAI cannot. It
+would be a function that only exists on some engines and it would change the prompt, so it is not the default;
+it is written down here as the obvious next step if the latency ever matters more than portability.
+
+### What the alarm does not do
+
+- **No tool-call arguments.** Only the answer's text tokens are examined. A guessed path inside a tool call is
+  not caught.
+- **No quality claim.** That this reduces invented values on a real model is not measured here: the thresholds
+  are reasoned, not fitted, and the calibration is a separate experiment on a real model and a real archive.
+- **One span per intervention.** The first factual span whose search succeeds wins; the others are left for the
+  regenerated answer to get right on its own. The number of spans that may cost an archive search in one round
+  is bounded on its own (8, equivalent term sets deduplicated), separately from `twin_uncertain_max_recalls`,
+  which counts **successful** interventions: an answer that repeats thousands of low-confidence words is a model
+  failure, not a reason to repeat the document-frequency SQL and the BM25 search for each of them.
+- **It cannot invent evidence.** With nothing relevant in the archive the alarm stays silent: it never tells the
+  model "you are probably wrong" without handing it the text that says so.
+- **Branch identity, not just conversation.** The hidden blocks the alarm may search are intersected with the ids
+  recomputable from the **exact** messages of this request, and a persisted alarm insert is replayed only into the
+  branch that produced it. Branch identity is the whole 256-bit digest of the exact prefix, chained message by
+  message over the canonical form, **every reasoning alias the proxy sends to the engine**
+  (`reasoning_content`, `reasoning` and `thinking`) and the tool calls in **both** shapes the renderer accepts
+  (nested and flattened), over a **seed term**: the digest of the catalog the engine really renders
+  (`chat_template_kwargs.tools` when the client sends it, the empty override included, otherwise the rendered
+  top-level array). Two requests with the same exact prefix and different catalogs send the engine different
+  prompts, so they are different branches; the seed enters this authorizing fingerprint only — the window counts
+  and the 12-hex archive labels are unchanged. Each source id the insert replays is additionally pinned to the
+  whole digest of the message that produced it, because those labels are for display and do not authorize on
+  their own. The per-request index of prefix digests and source identities is built once, incrementally, so
+  validating N remembered inserts against an N-message history stays linear, and it is keyed by the identity of
+  the message list itself and by the seed, never by an address a freed list can hand on. The history hash is
+  computed on the public history, so two branches that differ only in their reasoning share it: the conversation
+  namespace alone is not a branch boundary.
+- **An incomplete round is an incomplete round.** A retry after an interrupted generation runs under the **same**
+  logical round number and with the same tool catalog, paid for by the separate redo allowance: advancing the
+  round would declare the retry final and take `recall` away from a round that never finished generating. A
+  failure of the connection **to the engine** mid-generation is treated as that kind of incomplete round, not as
+  a client that went away — with the alarm off, an upstream reset keeps the behaviour of the release this is
+  built on, byte for byte.
+
+### Replay authorization: the row envelope
+
+Normative. The unit of authorization is the persisted **row** of internal events, and a row carries an
+**authorization envelope**:
+
+- A row that contains an alarm insert carries that insert's own envelope: the exact-prefix fingerprint that
+  produced it, the archive ids it replays and the whole digest of each message those ids came from.
+- A row persisted by a request whose physical prompt **replayed** an admitted alarm insert **inherits** that
+  insert's envelope. The inherited envelope names the row it was decided at, by that row's public-history
+  hash. Inheritance is transitive: a row that inherits an envelope passes it on in turn.
+- A row influenced by several interventions carries the **union** of their envelopes, and every one of them
+  must hold.
+- At read time a row is admitted **whole** or refused **whole**. An envelope holds when its fingerprint equals
+  the exact-prefix digest of the history up to the row it was decided at — located by finding that row's hash
+  in the public chain of the request being served — and when every source id it names is still present with
+  the same whole-message digest. A named row whose hash is no longer in the public chain is a refusal: the
+  history no longer contains the point where the authorization was given. Refusals are reported by
+  `twin_uncertain_replay_refused`, one event per build, naming the rows.
+
+This is what keeps provenance attached to a **descendant persisted in a later row**. The alarm's own message
+instructs the model to recall the block in full; that call and its rendered result are generated on a replay
+turn and persisted under the new last client message, in a row that contains no tagged message of its own —
+and, when the request repeats the same last client message, in a row that **replaces** the tagged one. Without
+the inherited envelope that descendant, which carries the originating branch's hidden text verbatim, lost its
+provenance and could be replayed into a sibling branch that never asked for it.
+
+The envelope is a private key on the stored row. It is consumed at the physical boundary with the other
+private tags and never reaches the engine's request body. With the protocol off nothing is written and nothing
+is read: off-mode insert keys, rows and bytes are the release's.
+
+One consequence of the seed term, stated plainly: a conversation whose **rendered catalog changes between
+turns** does not replay an insert authorized under the previous catalog. The row is refused, not shed —
+`twin_uncertain_replay_refused` says so — because the engine would build a different prompt and the proxy
+cannot claim the authorization still holds. The cost is one lost optional replay on the turn the client
+changes its tool catalog; the alternative is replaying hidden text into a prompt nobody authorized.
+
+The proxy's authorship of a replayed insert survives the same boundary for one other reason: the insert has
+the ordinary `user` role once rendered, and the reasoning-removal the client's `preserve_thinking: false`
+asks for must not read it as the client's last question. That is the same rule as for an insert made inside
+the current round.
+
 ## Protocol off
 
 With no recorded activation, empty configuration and no accepted activating header, the default is off.
@@ -500,10 +875,30 @@ These are ordinary `Config` fields and may be set globally or in a
 [model profile](configuration.md#model-profiles). Processing ceilings in [Processing limits](#processing-limits)
 are fixed independently of these options.
 
+The [uncertainty alarm](#uncertainty-alarm) adds fourteen options; its mode is off by default:
+
+| field | default | meaning |
+|---|---|---|
+| `twin_uncertain` | `""` | `"observe"` journals the low-confidence spans and changes nothing; `"act"` recalls and regenerates. Anything else: off |
+| `twin_uncertain_logprobs` | `"auto"` | `auto` asks only the engines whose documentation defines the fields (`llama.cpp`, `openai`); `on` asks any engine; `off` asks none |
+| `twin_uncertain_p` | 0.4 | low confidence when the top-1 probability is under this |
+| `twin_uncertain_margin` | 0.15 | ...or when the top1 − top2 margin is under this (an OR with the rule above) |
+| `twin_uncertain_top` | 5 | `top_logprobs` asked of the engine, clamped to 2..20 (the margin rule needs two) |
+| `twin_uncertain_max_recalls` | 1 | interventions per turn in `act`; 0 makes `act` behave like `observe` |
+| `twin_uncertain_k` | 2 | archived blocks injected per intervention |
+| `twin_uncertain_max_tokens` | 1200 | token ceiling of the injected message, further capped by the window room left |
+| `twin_uncertain_piece_tokens` | 600 | token ceiling of one excerpt, including its truncation notice and escaping (provenance header counts against the whole-message ceiling) |
+| `twin_uncertain_min_score` | 8.0 | bm25 threshold (`-bm25`), as `auto_recall_min_score` |
+| `twin_uncertain_min_terms` | 2 | distinct non-common query terms a block must match to be injected |
+| `twin_uncertain_terms` | 8 | query terms taken from the span and its context |
+| `twin_uncertain_context` | 160 | characters of context on each side of a span, for the search terms |
+| `twin_uncertain_abort` | false | cut the engine's generation at the first locally suspect factual token |
+
 Keyword ranking uses archive FTS5 document frequencies: ascending document frequency, then descending
 frequency in the block, then alphabetic order. Terms unknown to the index rank last, not first. Candidate
 terms are folded and split to match searchable letter/digit terms, including accent folding; for example,
 `journal_mode` contributes separate terms. The ranking is statistical, not semantic, and may select numbers.
+The alarm's search terms come from the same ranking, which is what makes one of them usable as a `recall query`.
 
 ## Verification and proof limits
 

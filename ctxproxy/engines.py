@@ -120,6 +120,11 @@ class Engine:
     # Only an "earlier" folder keeps the automatic choices unapplied, as an upgrade must.
     data_origin: str = ""
     data_origin_why: str = ""
+    # 0.3.39 uncertainty alarm (uncertain.py): may this engine be asked for the token probabilities?
+    #   "oai"  = logprobs / top_logprobs on /v1/chat/completions (documented: OpenAI, llama.cpp #10783)
+    #   "none" = not documented for this engine: the proxy does not ask
+    #   ""     = not decided yet (apply() decides, from the engine kind and twin_uncertain_logprobs)
+    logprobs: str = ""
 
     # il contatore richieste di llama-server (id_task) cresce di più di 1 per richiesta: va riletto dopo
     @property
@@ -136,6 +141,8 @@ class Engine:
             d["flavor"] = self.flavor
         if self.version:           # 0.3.23: only when the engine reports it
             d["version"] = self.version
+        if self.logprobs:          # 0.3.39: only when the uncertainty alarm has asked the question
+            d["logprobs"] = self.logprobs
         return d
 
 
@@ -406,6 +413,19 @@ def apply(cfg, engine: Engine, journal=None, explicit: set | None = None, log=pr
     for field, was, value in budget_adjustments(cfg):
         setattr(cfg, field, value)
         warn.append("%s %d too large for window %d: lowered to %d" % (field, was, cfg.window, value))
+    # 0.3.39 uncertainty alarm: the token probabilities are only asked of an engine whose documentation
+    # defines logprobs/top_logprobs on /v1/chat/completions (OpenAI, llama.cpp #10783). On any other engine
+    # the field could be refused, and a working turn must not be risked on a guess: the function stays off
+    # and says why. `twin_uncertain_logprobs: "on"` asks anyway, `"off"` never asks.
+    #
+    # Third review, security BLOCKER: that question is NOT asked here. Deciding it from the configuration
+    # alone made `{"twin_protocol": "", "twin_uncertain": "act"}` — ordinary configuration, no twin
+    # conversation anywhere — change the startup journal, `/v1/strata/engine` and `cfg.twin_uncertain`,
+    # while the protocol is off and the proxy must describe itself exactly as the release it is built on
+    # does. Gating on `twin_protocol` alone would not be enough either, because a conversation activated
+    # earlier stays twin-enabled with an empty `twin_protocol`. The capability is therefore decided
+    # LAZILY, by `Proxy._uncertain_asking()`, on the first request that really speaks the protocol:
+    # `engine.logprobs` stays "" until then and `Engine.summary()` keeps its released shape.
     for w in warn:
         if log:
             log("[mnemonic-proxy] warning: " + w)

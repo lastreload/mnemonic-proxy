@@ -46,6 +46,10 @@ TEXT_TYPES = ("text", "input_text", None)
 # Private key marking the twin protocol's own state block: it is a required PHYSICAL tail, never the
 # client's last question. window.clean() removes it before the body reaches the engine.
 TWIN_STATE = "_twin_state"
+# Private key marking a message the PROXY authored which is already part of the fixed prefix (an alarm
+# insert replayed from a previous turn). Same role as `synthetic` below, across the request boundary;
+# window.clean() removes it before the body reaches the engine (fourth review, P6).
+TWIN_SYNTH = "_twin_synth"
 # Nessuno di questi motori legge filmati o audio: un marcatore visivo per un video varrebbe un costo non contato.
 VIDEO_TYPES = ("video_url", "video", "input_video", "input_audio", "audio")
 # Chiavi che portano i binari di un'immagine: non sono testo del prompt (il template scrive un marcatore).
@@ -148,7 +152,7 @@ def text_runs(c) -> list[list[int]]:
     return runs
 
 
-def drop_thinking(messages: list) -> list:
+def drop_thinking(messages: list, synthetic=()) -> list:
     """Remove exactly the reasoning the template removes with ``preserve_thinking=false``.
 
     The template keeps the reasoning only of the turns AFTER the last real user question. When the proxy
@@ -156,12 +160,23 @@ def drop_thinking(messages: list) -> list:
     user question and throws away the reasoning of the tool turn in progress. The proxy therefore does the
     removal itself, on the turns the client's own setting would have removed, and then asks the engine to
     preserve what is left: the prompt is the one the client asked for (third review, functional HIGH 5).
+
+    ``synthetic`` carries the identity (``id()``) of the messages the PROXY authored inside the round —
+    the uncertainty alarm's evidence insert among them. They have the ordinary ``user`` role by the time
+    they reach here, and without this the alarm's own insert became "the client's last question" and
+    deleted the reasoning of the tool turn in progress (third review, functional HIGH 10).
+
+    An insert REPLAYED from a previous turn is not in this round's loop: it is already part of the fixed
+    prefix, and its private tag was consumed when it was rendered. ``TWIN_SYNTH`` carries the same
+    authorship across that boundary, so the next tool continuation does not lose the reasoning this
+    removal was introduced to preserve (fourth review, P6).
     """
     msgs = _normalized(messages)
+    synthetic = set(synthetic or ())
     last_q = len(msgs) - 1
     for k in range(len(msgs) - 1, -1, -1):
         _i, role, m = msgs[k]
-        if m.get(TWIN_STATE):
+        if m.get(TWIN_STATE) or m.get(TWIN_SYNTH) or id(m) in synthetic:
             continue                       # the proxy's own block is not the client's last question
         if role == "user":
             c = _content(m.get("content"), [0]).strip()

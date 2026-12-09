@@ -10,6 +10,9 @@
 from __future__ import annotations
 
 import json
+import math
+import socket
+import struct
 import threading
 import time
 import urllib.error
@@ -36,6 +39,46 @@ def render(body: dict) -> str:
             json.dumps(m.get("tool_calls"), sort_keys=True, ensure_ascii=False) if m.get("tool_calls") else "",
             m.get("tool_call_id") or ""))
     return "".join(out)
+
+
+def probs_entries(spec, post_sampling: bool = False) -> list:
+    """Scripted token probabilities -> the entries a real engine puts in its reply.
+
+    `spec` is what a test's policy wrote in `_probs`: either `(token, p_top1, p_top2)` tuples or ready dicts
+    `{"token":…, "p1":…, "p2":…}`. `p_top1` is the probability of the MOST LIKELY token at that position (the
+    scripted token is taken to be that one, as a greedy engine would) and `p_top2` that of the runner-up.
+
+    A dict carrying `"raw"` is passed through **verbatim**, exactly as written: that is how a test puts a
+    real wire record on the wire (an escaped split-byte token, an explicitly zero runner-up, a malformed
+    number, a sampled token that is not top-1) instead of a record this helper normalized into a valid one.
+
+    Shapes produced (both documented by the engines, see ctxproxy/uncertain.py):
+      post_sampling=False  {"token", "logprob", "bytes", "top_logprobs": [{"token", "logprob", "bytes"}]}
+      post_sampling=True   {"token", "prob",    "bytes", "top_probs":    [{"token", "prob",    "bytes"}]}
+    """
+    def one(p):
+        return math.log(p) if p > 0 else -9999.0
+
+    out = []
+    for item in spec or ():
+        if isinstance(item, dict) and "raw" in item:
+            out.append(item["raw"])
+            continue
+        if isinstance(item, dict):
+            tok, p1, p2 = item.get("token", ""), float(item.get("p1", 1.0)), float(item.get("p2", 0.0))
+        else:
+            tok, p1, p2 = item[0], float(item[1]), float(item[2]) if len(item) > 2 else 0.0
+        alt = "\u00ab?\u00bb"            # a runner-up that is never the scripted token
+        tops = [(tok, p1)] + ([(alt, p2)] if p2 > 0 else [])
+        if post_sampling:
+            out.append({"id": len(out), "token": tok, "prob": p1, "bytes": list(tok.encode("utf-8")),
+                        "top_probs": [{"id": i, "token": t, "prob": p, "bytes": list(t.encode("utf-8"))}
+                                      for i, (t, p) in enumerate(tops)]})
+        else:
+            out.append({"id": len(out), "token": tok, "logprob": one(p1), "bytes": list(tok.encode("utf-8")),
+                        "top_logprobs": [{"id": i, "token": t, "logprob": one(p), "bytes": list(t.encode("utf-8"))}
+                                         for i, (t, p) in enumerate(tops)]})
+    return out
 
 
 class FakeEngine:
@@ -69,6 +112,8 @@ class FakeEngine:
         self.slots: list[tuple] = []
         self.files: dict[str, str] = {}
         self.cancelled = 0
+        self.resets = 0                  # streams the fake broke with a connection reset (`_reset_after`)
+        self.probs_requests: list = []   # every chat request that carried logprobs/top_logprobs, as sent
         self.cpt = cpt
         self.live = ""
         self.srv = None
@@ -103,6 +148,23 @@ class FakeEngine:
         # che non la espongono). Serve al gate della separazione catalogo-reso / array-di-grammatica.
         self.chat_template = ""
         self.gpu = flavor in ("strata", "strata-poly")
+        # Token probabilities (uncertainty alarm, uncertain.py). The policy scripts them per token with the
+        # private key `_probs` in its message; they appear in the reply ONLY when the request asked for them
+        # (`logprobs`), which is what makes capability detection and the byte-for-byte identity testable.
+        #   probs_shape      "oai" = choices[0].logprobs.content (OpenAI and llama.cpp /v1/chat/completions)
+        #                    "llama_native" = completion_probabilities (llama.cpp /completion)
+        #   ignore_logprobs  the engine accepts the request and answers WITHOUT probabilities
+        #   reject_logprobs  the engine refuses the request with HTTP 400 (unknown field)
+        #   reject_logprobs_stream_tools  what a real llama.cpp does: `logprobs` is refused when `stream`
+        #                    is true AND the tools array is not empty (server-common.cpp), and accepted on
+        #                    the same engine for a non-streaming request. On by default for the llama
+        #                    flavor, because that is the engine's documented validation.
+        self.probs_shape = "oai"
+        self.ignore_logprobs = False
+        self.reject_logprobs = False
+        self.reject_logprobs_stream_tools = flavor == "llama"
+        self.probs_asked = 0
+        self.probs_asked_stream = 0
 
     def activate_model(self, name) -> bool:
         """Select the one active model. False = this multi-model fake does not serve the requested id."""
@@ -255,6 +317,11 @@ class FakeEngine:
         self.n_requests += 1
         self.id_task += 3
         msg = self.policy(body)
+        probs = msg.pop("_probs", None) if isinstance(msg, dict) else None
+        # TEST INSTRUMENT (declared, third review): a policy may return `_alt` = [message, ...] to make the
+        # engine answer with MORE THAN ONE choice, which is what an `n > 1` request asks of a real engine.
+        # Nothing in the product reads this key; it exists so the n>1 bypass can be exercised end to end.
+        alt = msg.pop("_alt", None) if isinstance(msg, dict) else None
         if self.flavor == "ds4":
             msg = self.ds4_after(body, msg)
         self.live = p
@@ -266,11 +333,23 @@ class FakeEngine:
         cached = int(common / self.cpt)
         finish = "tool_calls" if msg.get("tool_calls") else "stop"
         ct = int(len(json.dumps(msg)) / self.cpt)
-        return {"id": "chatcmpl-" + uuid.uuid4().hex[:8], "object": "chat.completion", "created": int(time.time()),
-                "model": self.active_model or "fake", "choices": [{"index": 0, "message": msg, "finish_reason": finish}],
-                "usage": {"prompt_tokens": pt, "completion_tokens": ct, "total_tokens": pt + ct,
-                          "prompt_tokens_details": {"cached_tokens": cached}},
-                "timings": {"cache_n": cached, "prompt_n": pt - cached, "prompt_ms": (pt - cached) * 0.4}}
+        r = {"id": "chatcmpl-" + uuid.uuid4().hex[:8], "object": "chat.completion", "created": int(time.time()),
+             "model": self.active_model or "fake", "choices": [{"index": 0, "message": msg,
+                                                                "finish_reason": finish}],
+             "usage": {"prompt_tokens": pt, "completion_tokens": ct, "total_tokens": pt + ct,
+                       "prompt_tokens_details": {"cached_tokens": cached}},
+             "timings": {"cache_n": cached, "prompt_n": pt - cached, "prompt_ms": (pt - cached) * 0.4}}
+        if probs and body.get("logprobs") and not self.ignore_logprobs:
+            self.probs_asked += 1
+            entries = probs_entries(probs, post_sampling=self.probs_shape == "post_sampling")
+            if self.probs_shape == "oai":
+                r["choices"][0]["logprobs"] = {"content": entries, "refusal": None}
+            else:                                  # llama.cpp /completion shape, both naming variants
+                r["completion_probabilities"] = entries
+        for k, extra in enumerate(alt or ()):      # declared test instrument, see `_alt` above
+            r["choices"].append({"index": k + 1, "message": extra,
+                                 "finish_reason": "tool_calls" if extra.get("tool_calls") else "stop"})
+        return r
 
     def start(self, port: int = 0):
         eng = self
@@ -432,6 +511,36 @@ class FakeEngine:
                                             "n_saved": int(len(eng.live) / eng.cpt),
                                             "n_restored": int(len(eng.live) / eng.cpt),
                                             "n_written": len(eng.live) * 10, "timings": {"save_ms": 1.0}})
+                if self.path.startswith("/v1/chat") and (body.get("logprobs") is not None
+                                                         or "top_logprobs" in body):
+                    # Recorded BEFORE any validation: a count of ACCEPTED requests cannot prove that no
+                    # forbidden request was sent (third review, test strength). Both fields count, because
+                    # llama.cpp rejects a standalone `top_logprobs` too.
+                    if body.get("stream"):
+                        eng.probs_asked_stream += 1
+                    eng.probs_requests.append({k: body.get(k) for k in
+                                               ("logprobs", "top_logprobs", "stream")} |
+                                              {"tools": len(body.get("tools") or [])})
+                if eng.reject_logprobs and self.path.startswith("/v1/chat") and body.get("logprobs") is not None:
+                    # an engine that does not know the field: the proxy must fall back, not lose the turn
+                    return self._send(400, {"error": {"message": "unknown field 'logprobs'",
+                                                      "type": "invalid_request_error"}})
+                if eng.reject_logprobs_stream_tools and self.path.startswith("/v1/chat"):
+                    # llama.cpp's own request validation, mirrored (tools/server/server-common.cpp):
+                    #   * `logprobs` TRUE with stream and a non-empty tools array -> refused;
+                    #   * `logprobs: false` with the same shape -> accepted (nothing is asked for);
+                    #   * `top_logprobs` NON-NULL without a true `logprobs` -> refused, whatever the shape;
+                    #     an explicit `top_logprobs: null` is accepted, like the upstream predicate, which
+                    #     tests the value and not the key (fourth review, R6).
+                    # The previous predicate ("logprobs is not null") got both of the edge cases wrong and
+                    # hid wire-level regressions (third review, test strength).
+                    if body.get("top_logprobs") is not None and not body.get("logprobs"):
+                        return self._send(400, {"error": {
+                            "message": "top_logprobs requires logprobs", "type": "invalid_request_error"}})
+                    if body.get("logprobs") and body.get("stream") and (body.get("tools") or []):
+                        return self._send(400, {"error": {
+                            "message": "logprobs is not supported with stream and tools",
+                            "type": "invalid_request_error"}})
                 if eng.strict_window and self.path.startswith("/v1/chat"):
                     err = eng.window_check(body)
                     if err:
@@ -444,21 +553,49 @@ class FakeEngine:
                 r = eng.handle_chat(body)
                 msg = dict(r["choices"][0]["message"])
                 slow = msg.pop("_slow", 0)
+                cut = msg.pop("_cut", False)     # lo stream finisce senza il pezzo finale (connessione rotta)
+                reset_after = msg.pop("_reset_after", None)   # chunk index after which the socket is RESET
+                reset = reset_after is not None
                 deltas = msg.pop("_deltas", None)
                 base = {k: r[k] for k in ("id", "object", "created", "model")}
                 base["object"] = "chat.completion.chunk"
+                entries = ((r["choices"][0].get("logprobs") or {}).get("content")
+                           or r.get("completion_probabilities") or [])
+                native = "completion_probabilities" in r
 
-                def ch(delta, fin=None, **x):
-                    return {**base, "choices": [{"index": 0, "delta": delta, "finish_reason": fin}], **x}
+                def ch(delta, fin=None, choice=None, **x):
+                    c = {"index": 0, "delta": delta, "finish_reason": fin}
+                    if choice:
+                        c.update(choice)
+                    return {**base, "choices": [c], **x}
 
                 parts = [ch({"role": "assistant", "content": ""})]
                 if deltas is not None:
                     # sequenza di delta dettata dal test (nomi e argomenti divisi o intercalati come li
                     # manda un motore reale); il messaggio non-stream resta quello della policy
-                    parts += [ch(d) for d in deltas]
+                    for delta in deltas:
+                        delta = dict(delta)
+                        spec = delta.pop("_probs", None)
+                        reported = (probs_entries(spec, post_sampling=eng.probs_shape == "post_sampling")
+                                    if spec and body.get("logprobs") and not eng.ignore_logprobs else [])
+                        parts.append(ch(delta, completion_probabilities=reported) if reported and native
+                                     else ch(delta, choice={"logprobs": {"content": reported}}) if reported
+                                     else ch(delta))
                 else:
+                    text = msg.get("content") or ""
+                    per_token = bool(entries) and "".join(str(e.get("token") or "") for e in entries) == text
                     for key in ("reasoning_content", "content"):
                         t = msg.get(key) or ""
+                        if key == "content" and per_token:
+                            # one chunk per token, with that token's probabilities, as a real engine does
+                            for e in entries:
+                                tok = str(e.get("token") or "")
+                                if native:
+                                    parts.append(ch({"content": tok}, completion_probabilities=[e]))
+                                else:
+                                    parts.append(ch({"content": tok},
+                                                    choice={"logprobs": {"content": [e]}}))
+                            continue
                         for i in range(0, len(t), 10):
                             parts.append(ch({key: t[i:i + 10]}))
                     for i, c in enumerate(msg.get("tool_calls") or []):
@@ -468,19 +605,47 @@ class FakeEngine:
                         a = c["function"]["arguments"]
                         for k in range(0, len(a), 7):
                             parts.append(ch({"tool_calls": [{"index": i, "function": {"arguments": a[k:k + 7]}}]}))
+                    if entries and not per_token:
+                        # tokens that do not line up with the published text: the whole block at the end,
+                        # which is what the proxy's alignment fallback has to cope with
+                        parts.append(ch({}, completion_probabilities=entries) if native
+                                     else ch({}, choice={"logprobs": {"content": entries}}))
                 parts.append(ch({}, r["choices"][0]["finish_reason"], usage=r["usage"], timings=r["timings"]))
+                if cut:
+                    # un motore che smette di parlare a metà: niente pezzo finale, niente [DONE]. Il proxy
+                    # deve accorgersi che la risposta è incompleta invece di pubblicarla come riuscita.
+                    parts = parts[:-1]
                 self.send_response(200)
                 self.send_header("Content-Type", "text/event-stream")
                 self.send_header("Connection", "close")
                 self.end_headers()
                 try:
-                    for p in parts:
+                    for pi, p in enumerate(parts):
                         self.wfile.write(b"data: " + json.dumps(p).encode() + b"\n\n")
                         self.wfile.flush()
                         if slow:
                             time.sleep(slow)
-                    self.wfile.write(b"data: [DONE]\n\n")
-                    self.wfile.flush()
+                        if reset and reset_after is not None and pi >= reset_after:
+                            # a connection RESET in the middle of the generation, not an orderly EOF: the
+                            # reader gets ECONNRESET, which is a failure of the ENGINE and not a client
+                            # that went away (second review, functional HIGH). Positional: `parts.index(p)`
+                            # returned the FIRST equal chunk, so two identical deltas moved the reset past
+                            # `stop` and the test proved nothing (third review, test strength).
+                            eng.resets += 1
+                            try:
+                                self.connection.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER,
+                                                           struct.pack("ii", 1, 0))
+                            except OSError:
+                                pass
+                            self.close_connection = True
+                            try:
+                                self.connection.close()
+                            except OSError:
+                                pass
+                            return
+                    if not cut:
+                        self.wfile.write(b"data: [DONE]\n\n")
+                        self.wfile.flush()
                 except ConnectionError:   # Windows: ConnectionAbortedError (WinError 10053) too
                     eng.cancelled += 1
                 self.close_connection = True

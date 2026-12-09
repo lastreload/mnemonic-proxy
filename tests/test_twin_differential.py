@@ -47,6 +47,24 @@ class TestTwinDifferentialHarness(unittest.TestCase):
         return subprocess.run([sys.executable, COMPARE, left or self.a_path, right, *extra], cwd=ROOT,
                               capture_output=True, text=True, timeout=30)
 
+    def test_extension_scenarios_send_unknown_message_and_request_fields(self):
+        names = ("chat-extensions-sync", "chat-extensions-stream")
+        _, dump = self.run_dump("extensions", scenario=",".join(names), turns=20, lines=230)
+        self.assertEqual(set(dump["scenarios"]), set(names))
+        expected = {"_twin_synth": "client-extension", "_twin_carried": {"client": True},
+                    "_twin_client_extension": ["opaque", 7, None],
+                    "vendor_extension": {"nested": [False, "value"]}}
+        for name in names:
+            with self.subTest(scenario=name):
+                scenario = dump["scenarios"][name]
+                self.assertEqual(dump["meta"]["manifest"][name]["client_extensions"], expected)
+                for request in scenario["driver_requests"]:
+                    body = json.loads(bytes.fromhex(request["body_hex"]))
+                    self.assertEqual({key: body[key] for key in expected}, expected)
+                    for message in body["messages"]:
+                        self.assertEqual({key: message[key] for key in expected}, expected)
+                self.assertTrue(scenario["engine_http"])
+
     def test_twin_small_window_switch_reserves_the_complete_rebuilt_prompt(self):
         _, dump = self.run_dump("on-small-window", "--twin", "v1",
                                 scenario="chat-sync-small-default", turns=20, lines=230)
