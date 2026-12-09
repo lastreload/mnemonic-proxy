@@ -2092,7 +2092,7 @@ class Manager:
                     phys.append(self._twin_safe(x)); origin.append(None)
             ins = inserts.get(hs[i])
             if ins:
-                for x in self._alarm_admitted(ins["msgs"], msgs):
+                for x in self._alarm_admitted(ins["msgs"], msgs, i + 1):
                     phys.append(self._twin_safe_internal(x)); origin.append(None)
                 strip = ins
         if self.twin and twin_state:
@@ -2104,37 +2104,44 @@ class Manager:
 
     _TWIN_SAFE_ROLES = ("user", "tool", "system", "developer", "assistant")
 
-    def _alarm_admitted(self, stored: list, msgs: list) -> list:
+    def _alarm_admitted(self, stored: list, msgs: list, upto: int) -> list:
         """Gli eventi interni ricordati, meno gli inserimenti dell'allarme che NON sono di questo ramo.
 
         Un inserimento dell'allarme porta l'impronta del prefisso esatto che l'ha prodotto e gli id dei
         blocchi che replica (`TWIN_ALARM`). La chiave con cui è ricordato è l'hash della storia **pubblica**,
-        che due rami che differiscono solo nel ragionamento condividono: qui l'impronta viene ricalcolata sui
-        messaggi esatti di QUESTA richiesta e gli id vengono rivalidati, così il messaggio dell'allarme di un
-        ramo non entra nel prompt dell'altro (secondo giro di revisione, sicurezza HIGH). Gli altri eventi
-        interni (chiamata e risultato di `recall`) non sono toccati: il loro testo è già nella storia che il
-        client ha rimandato.
+        che due rami che differiscono solo nel ragionamento condividono: qui l'impronta viene ricalcolata sul
+        prefisso esatto che finisce dove l'inserimento è stato deciso — `msgs[:upto]`, non la storia intera,
+        altrimenti al turno dopo l'inserimento legittimo della sua stessa conversazione verrebbe rifiutato
+        (terzo giro, HIGH) — e gli id vengono rivalidati, così il messaggio dell'allarme di un ramo non entra
+        nel prompt dell'altro (secondo giro, sicurezza HIGH). Gli altri eventi interni (chiamata e risultato
+        di `recall`) non sono toccati: il loro testo è già nella storia che il client ha rimandato.
         """
         if not any(isinstance(x, dict) and x.get(TWIN_ALARM) for x in stored or ()):
             return list(stored or ())
+        prefix = msgs[:max(0, int(upto))]
         fp, ids, out = None, None, []
+        refused: list = []
         for x in stored or ():
             tag = x.get(TWIN_ALARM) if isinstance(x, dict) else None
             if not tag:
                 out.append(x)
                 continue
             if fp is None:
-                fp, ids = exact_prefix_fp(msgs), exact_ids(msgs)
+                fp, ids = exact_prefix_fp(prefix), exact_ids(prefix)
             want = tag.get("fp") if isinstance(tag, dict) else None
             rids = tag.get("rids") or [] if isinstance(tag, dict) else []
             if want != fp or any(r not in ids for r in rids):
-                self.journal.log("twin_uncertain_replay_refused", conv=self._conv,
-                                 prefix=str(want)[:16], expected=fp, rids=list(rids)[:8],
-                                 note="the remembered alarm insert belongs to another branch of this "
-                                      "conversation (exact prefix fingerprint or source ids do not match): "
-                                      "it is not replayed")
+                refused.append({"prefix": str(want)[:16], "rids": list(rids)[:8]})
                 continue
             out.append(x)
+        if refused:
+            # one event per build, not one per refused insert: a long history has many of them and the
+            # journal write is synchronous (third giro, HIGH)
+            self.journal.log("twin_uncertain_replay_refused", conv=self._conv, expected=fp,
+                             refused=len(refused), inserts=refused[:8],
+                             note="the remembered alarm insert belongs to another branch of this "
+                                  "conversation (exact prefix fingerprint or source ids do not match): "
+                                  "it is not replayed")
         return out
 
     def _twin_safe_tools(self, tools):
@@ -2745,18 +2752,25 @@ class Manager:
                 "expected_reused": max(0, int(pest) - int(lost))}
 
     # ---------- richiamo automatico (ricerca §6-8) ----------
-    def _hidden_rids(self, msgs, hs, start) -> set:
+    def _hidden_rids(self, msgs, hs, start, exact_only: bool = False) -> set:
         """id d'archivio dei pezzi della storia corrente che NON sono nel prompt fisico: uscite/ragionamenti/argomenti
         nascosti (tabella masks per questa catena) e messaggi prima del taglio di segmento.
 
-        Gli id derivati dalle maschere vengono **intersecati** con quelli ricalcolabili dai messaggi esatti di
-        questa richiesta (`exact_ids`): la catena di hash esclude il ragionamento, quindi due rami che
-        differiscono solo nel ragionamento condividono le maschere, e senza l'intersezione il ragionamento
-        archiviato di un ramo sarebbe richiamabile dall'altro (secondo giro di revisione, sicurezza HIGH).
+        Con `exact_only` gli id derivati dalle maschere vengono **intersecati** con quelli ricalcolabili dai
+        messaggi esatti di questa richiesta (`exact_ids`): la catena di hash esclude il ragionamento, quindi
+        due rami che differiscono solo nel ragionamento condividono le maschere, e senza l'intersezione il
+        ragionamento archiviato di un ramo sarebbe richiamabile dall'altro (secondo giro, sicurezza HIGH).
+
+        L'intersezione la chiede **solo** l'allarme d'incertezza, che è opt-in. Il richiamo automatico della
+        base la fa senza: un client che non rimanda il `reasoning_content` (cosa che `canon` ammette per
+        progetto) perderebbe altrimenti dei candidati che il rilascio 0.3.38 trova, e cambiare il
+        comportamento del prodotto rilasciato sotto le spoglie di un protocollo opzionale è esattamente ciò
+        che questo ramo non fa (terzo giro, BLOCKER a protocollo spento).
         """
-        exact = exact_ids(msgs)
         masks = self._masks_for(hs + [h + THINK_SUFFIX for h in hs] + [h + ARGS_SUFFIX for h in hs])
-        out = {rid for rid, _ in masks.values() if rid in exact}
+        out = {rid for rid, _ in masks.values()}
+        if exact_only:
+            out &= exact_ids(msgs)
         if self.twin:
             marks = self.store.twin_marks(self._twin_conv)
             out.update(rid_for(i, m) for i, m in enumerate(msgs)

@@ -1331,7 +1331,7 @@ class Proxy:
         # SEARCHES is bounded on its own: the intervention ceiling counts successes, so without this an
         # answer repeating thousands of low-confidence words would repeat the archive and SQL work for each
         # one of them (second review, security HIGH).
-        hidden = self.mgr._hidden_rids(p.client_msgs, p.hs, p.start)
+        hidden = self.mgr._hidden_rids(p.client_msgs, p.hs, p.start, exact_only=True)
         tried: set = set()
         attempts = 0
         max_attempts = max(1, int(getattr(self.cfg, "twin_uncertain_max_searches", 0) or
@@ -1843,12 +1843,15 @@ class Proxy:
                 except StopIteration:
                     break
                 except (OSError, http.client.HTTPException) as e:
-                    # The ENGINE's connection broke (a reset, a half-read chunked body), which is not the
-                    # client going away: the generation is incomplete and must go through the same
-                    # committed-output and retry checks as any other incomplete round (second review,
-                    # functional HIGH). With the alarm off the 0.3.38 behavior is kept exactly.
+                    # The ENGINE's connection broke (a reset, a timeout, a half-read chunked body), which
+                    # is not the client going away: the generation is incomplete and must go through the
+                    # same committed-output and retry checks as any other incomplete round (second review,
+                    # functional HIGH). With the alarm off the exception is re-raised UNTOUCHED, so the
+                    # outer handlers translate exactly what they translated in the release: catching it
+                    # here and calling it a client disconnect changed the off path for a timeout and for
+                    # `IncompleteRead`, which never were `ConnectionError` (third review, BLOCKER).
                     if not state.get("twin_integrity"):
-                        raise ClientGone() from None
+                        raise
                     upstream_broken = type(e).__name__
                     self.journal.log("twin_uncertain_upstream_cut", conv=state.get("conv"),
                                      error=str(e)[:200], kind=upstream_broken,

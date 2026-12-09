@@ -359,13 +359,17 @@ def branch(reasoning: str) -> list:
     return h
 
 
-def hidden_ids(mgr, msgs, tools=None):
-    """The archive ids the proxy considers hidden for THIS exact message list."""
+def hidden_ids(mgr, msgs, tools=None, exact_only: bool = True):
+    """The archive ids the proxy considers hidden for THIS exact message list.
+
+    `exact_only` is the alarm's own call shape. The legacy automatic recall calls without it, on purpose:
+    narrowing the released selection would be a change of the released product (third review, off-path).
+    """
     from ctxproxy.core import chain
     hs = chain(msgs, tools if tools is not None else TOOLS)
     conv = mgr._twin_conv or mgr._conv
     start = mgr._segment_for(conv, hs)[1]
-    return mgr._hidden_rids(msgs, hs, start)
+    return mgr._hidden_rids(msgs, hs, start, exact_only=exact_only)
 
 
 class TestSiblingBranchesAreIsolated(unittest.TestCase):
@@ -397,6 +401,10 @@ class TestSiblingBranchesAreIsolated(unittest.TestCase):
             self.assertEqual(st, 200)
             self.assertNotIn(tid_a, hidden_ids(mgr, full_b),
                              "branch A's archived reasoning is recallable from branch B")
+            # ...and the LEGACY selection is untouched: the released automatic recall keeps finding a
+            # masked block whose reasoning the client did not send back (third review, off-path BLOCKER)
+            self.assertIn(tid_a, hidden_ids(mgr, full_a, exact_only=False))
+            self.assertIn(tid_a, hidden_ids(mgr, full_b, exact_only=False))
             for prompt in run.prompts():
                 self.assertNotIn(SECRET, Run.flat(prompt),
                                  "branch A's reasoning reached branch B's prompt")
