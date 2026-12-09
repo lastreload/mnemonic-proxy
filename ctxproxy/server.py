@@ -485,8 +485,12 @@ class Proxy:
             self._live(p, phys, rnd, body)
             if stream_state is not None:
                 # 0.3.39, third review (functional HIGH 1): the alarm's collection flags are derived HERE,
-                # after this round has been planned and `body_r` is the body really going out.
-                self._uncertain_stream_state(p, stream_state, body, body_r)
+                # after this round has been planned and `body_r` is the body really going out. The
+                # REMAINING intervention count goes with them: re-reading the configured maximum re-armed
+                # the hold and the abort on a round that could no longer be replaced (fourth review, R1).
+                self._uncertain_stream_state(p, stream_state, body, body_r,
+                                             left=int(self.cfg.twin_uncertain_max_recalls or 0)
+                                             - st_u["done"])
                 stream_state["internal"] = self._internal_names(p, phys)
                 stream_state["final"] = final
                 stream_state["twin_last"] = self._last_round(rnd)
@@ -1098,10 +1102,15 @@ class Proxy:
         in the documentation but not in the code (third review, functional HIGH 9), so the check lands
         here, **before** the fields are added, the metadata stripped, the hold armed or a response
         replaced — everything the alarm does of its own accord goes through this gate.
+
+        It journals only when the alarm is REALLY active for this request. The first version of this
+        gate was consulted before the mode and capability were established, so a protocol-off streaming
+        request with ``n: 2`` wrote a ``twin_uncertain_shape_skip`` row that release 0.3.38 does not
+        write (fourth review, protocol-off BLOCKER introduced by the previous repair).
         """
         if self._uncertain_choices(body) <= 1:
             return True
-        if not self._probs_n_said:
+        if not self._probs_n_said and self._probs == "ask" and self._uncertain_mode(p):
             self._probs_n_said = True
             self.journal.log("twin_uncertain_shape_skip", conv=getattr(p, "conv", None),
                              reason="multiple_choices", n=self._uncertain_choices(body),
@@ -1132,7 +1141,7 @@ class Proxy:
         """Did the request really go out with the probability fields the proxy adds?"""
         return isinstance(body_r, dict) and body_r.get("logprobs") is True
 
-    def _uncertain_stream_state(self, p, state, body, body_r=None) -> None:
+    def _uncertain_stream_state(self, p, state, body, body_r=None, left=None) -> None:
         """Set the streaming flags of the alarm on ``stream_state``, for THIS physical round.
 
         ``twin_probs``: the proxy asked for the token probabilities, so the round collects them. Without
@@ -1146,12 +1155,24 @@ class Proxy:
         them wrong whenever planning changed the request: a final round that drops the only tool is a
         legitimate shape, ``_send_body`` asks for the probabilities, the engine sends them, and the round
         was not looking — so ``_uncertain_confirm`` concluded the engine has none and stopped probing for
-        the whole process (third review, functional HIGH 1). The stream-integrity policy below is kept
-        separate from that decision: it depends on the mode and the budget, not on the shape.
+        the whole process (third review, functional HIGH 1).
+
+        Three decisions of the TURN survive this per-round recomputation, because re-deriving the flags
+        from the configuration alone undid them (fourth review, regressions R1 and R2 of the third
+        repair):
+
+        * ``left`` is how many interventions the turn has LEFT. At zero the round can no longer be
+          replaced, so there is nothing to hold back and nothing to cut: it streams live. Re-reading
+          ``twin_uncertain_max_recalls`` instead re-armed the hold and the abort after the budget was
+          already spent, which cut a healthy answer and spent the redo on it.
+        * ``twin_integrity`` is **latched**: once a turn has armed it, losing the capability mid-turn must
+          not turn an incomplete round into a success. It is therefore not cleared below.
+        * ``twin_no_watch``: once a round has been cut and is being generated again, the watch stays off
+          for the rest of the turn (a second cut would refuse the answer outright).
         """
         if state is None:
             return
-        for key in ("twin_probs", "twin_hold", "twin_integrity", "twin_watch"):
+        for key in ("twin_probs", "twin_hold", "twin_watch"):
             state.pop(key, None)
         if not self._uncertain_mymove(p, body):
             return
@@ -1168,14 +1189,12 @@ class Proxy:
         state["twin_probs"] = True
         if self._uncertain_mode(p) != "act":
             return
-        if int(getattr(self.cfg, "twin_uncertain_max_recalls", 0) or 0) <= 0:
+        budget = int(getattr(self.cfg, "twin_uncertain_max_recalls", 0) or 0)
+        if budget <= 0 or (left is not None and left <= 0):
             return
         state["twin_hold"] = True
-        state["twin_integrity"] = True  # a capability downgrade cannot make an incomplete retry a success
+        state["twin_integrity"] = True  # latched for the turn: a downgrade cannot make a partial a success
         if getattr(self.cfg, "twin_uncertain_abort", False) and not state.get("twin_no_watch"):
-            # `twin_no_watch` survives the per-round reset on purpose: once a round has been cut and is
-            # being generated again, the watch stays off for the rest of the turn (a second cut would
-            # refuse the answer outright), and re-deriving the flags must not re-arm it.
             state["twin_watch"] = (float(self.cfg.twin_uncertain_p), float(self.cfg.twin_uncertain_margin))
 
     def _uncertain_mymove(self, p, body: dict) -> bool:
@@ -1187,9 +1206,11 @@ class Proxy:
         """
         if not isinstance(body, dict) or any(k in body for k in ("logprobs", "top_logprobs")):
             return False
-        if not self._uncertain_single_choice(p, body):
+        # The alarm's own decisions come FIRST: `_uncertain_single_choice` may journal, and with the
+        # protocol off nothing of the alarm may touch the journal (fourth review, protocol-off BLOCKER).
+        if not (bool(self._uncertain_mode(p)) and self._uncertain_asking(p)):
             return False
-        return bool(self._uncertain_mode(p)) and self._uncertain_asking(p)
+        return self._uncertain_single_choice(p, body)
 
     def _uncertain_probs(self, resp) -> list:
         """Token probabilities of one round, from either path (the stream collects them chunk by chunk)."""
@@ -1497,7 +1518,9 @@ class Proxy:
             st_u["done"] += 1
             st_u["rids"].update(x["rid"] for x in info["pieces"])
             if state is not None and st_u["done"] >= int(self.cfg.twin_uncertain_max_recalls or 0):
-                # no intervention left: the next round has nothing to hold back and streams live
+                # no intervention left: the next round has nothing to hold back and streams live. The
+                # next round's `_uncertain_stream_state` is told the same thing through `left`, which is
+                # what makes the decision survive the per-round recomputation (fourth review, R1).
                 state.pop("twin_hold", None)
                 state.pop("twin_watch", None)
             if isinstance(resp, dict):

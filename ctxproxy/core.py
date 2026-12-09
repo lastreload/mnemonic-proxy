@@ -558,14 +558,15 @@ def aid_for(idx: int, m: dict) -> str:
     return "a" + H("args", str(idx), canon(m))[:12]
 
 
-REASONING_KEYS = ("reasoning_content", "reasoning")
+REASONING_KEYS = ("reasoning_content", "reasoning", "thinking")
 """Ogni alias del ragionamento che il proxy conserva e **rimanda al motore** (`_twin_safe`, core.py:2252).
 
-`reasoning_content` è quello di DeepSeek/llama.cpp, `reasoning` quello di OpenRouter e di vari adattatori; i
-template di questo albero consumano entrambi (`tests/fixtures/spark_chat_template.jinja`). Gli alias NON
-vengono fusi in ingresso: fonderli cambierebbe il prompt che il motore riceve anche a protocollo spento, che
-è esattamente ciò che questo ramo non fa. Vengono invece normalizzati **nell'identità** del ramo, dove
-l'impronta deve descrivere tutto ciò che il motore vedrà (terzo giro, sicurezza HIGH).
+`reasoning_content` è quello di DeepSeek/llama.cpp, `reasoning` e `thinking` quelli che gli schemi
+OpenAI-compatibile e Responses di vLLM restituiscono: i template di questo albero leggono tutti e tre
+(`tests/fixtures/spark_chat_template.jinja`). Gli alias NON vengono fusi in ingresso: fonderli cambierebbe
+il prompt che il motore riceve anche a protocollo spento. Vengono invece normalizzati **nell'identità** del
+ramo, dove l'impronta deve descrivere tutto ciò che il motore vedrà (terzo giro, sicurezza HIGH; `thinking`
+aggiunto nel quarto giro, stesso rilievo).
 """
 
 
@@ -578,10 +579,33 @@ def reasoning_parts(m: dict) -> list[str]:
     return out
 
 
+def wire_calls(m: dict) -> str:
+    """Le tool call come il RENDERER le scrive, forma annidata **e appiattita**.
+
+    `canon` legge solo `tool_calls[i]["function"]`, mentre `render.message_piece` accetta anche la forma
+    appiattita (`tc.get("function", tc)`): due messaggi con lo stesso id di chiamata ma nome o argomenti
+    appiattiti diversi hanno quindi la stessa forma canonica e prompt diversi. L'identità del ramo li deve
+    distinguere (quarto giro, sicurezza HIGH).
+    """
+    out = []
+    for c in m.get("tool_calls") or ():
+        if not isinstance(c, dict):
+            out.append(repr(c))
+            continue
+        f = c.get("function") if isinstance(c.get("function"), dict) else c
+        a = f.get("arguments")
+        out.append(json.dumps({"id": c.get("id"), "type": c.get("type"), "name": f.get("name"),
+                               "arguments": a if isinstance(a, str) else json.dumps(a, sort_keys=True,
+                                                                                    ensure_ascii=False)},
+                              sort_keys=True, ensure_ascii=False))
+    return "\n".join(out)
+
+
 def exact_msg_digest(idx: int, m: dict) -> str:
-    """Digest **intero** (256 bit) di UN messaggio come il motore lo vedrà: posizione, forma canonica e
-    ogni alias del ragionamento. Non è troncato: autorizza, non si visualizza."""
-    return H("exact-msg", str(idx), canon(m), *reasoning_parts(m))
+    """Digest **intero** (256 bit) di UN messaggio come il motore lo vedrà: posizione, forma canonica,
+    ogni alias del ragionamento e le tool call nella forma che il renderer scrive. Non è troncato:
+    autorizza, non si visualizza."""
+    return H("exact-msg", str(idx), canon(m), wire_calls(m), *reasoning_parts(m))
 
 
 def exact_ids(msgs: list) -> set:
@@ -2229,16 +2253,18 @@ class Manager:
     def _alarm_index(self, msgs: list):
         """`(digest di ogni prefisso, id esatto -> digest intero)` per QUESTA richiesta, calcolati una volta.
 
-        La cache è per oggetto-lista: `build` può essere chiamata più volte sulla stessa richiesta
-        (preparazione, misura, invio) e la storia non cambia fra una e l'altra.
+        La cache tiene un riferimento **forte** alla lista e la confronta per identità con `is`. Chiavarla
+        su `id(msgs)` era un buco di autorizzazione: CPython riusa l'indirizzo di una lista liberata, quindi
+        una richiesta successiva con una storia diversa della stessa lunghezza poteva ricevere i digest di
+        quella precedente e farsi ammettere l'inserimento di un altro ramo (quarto giro, sicurezza HIGH).
+        Il riferimento forte rende il riuso dell'indirizzo impossibile per costruzione.
         """
-        key = id(msgs), len(msgs or ())
         got = getattr(self, "_alarm_idx_cache", None)
-        if got is not None and got[0] == key:
+        if got is not None and got[0] is msgs:
             return got[1], got[2]
         fps = exact_prefix_digests(msgs)
         src = exact_source_digests(msgs)
-        self._alarm_idx_cache = (key, fps, src)
+        self._alarm_idx_cache = (msgs, fps, src)
         return fps, src
 
 

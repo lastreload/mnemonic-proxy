@@ -17,6 +17,7 @@ import json
 import os
 import sys
 import time
+import types
 import unittest
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -159,6 +160,54 @@ class TestTheExactIdentityCoversEveryReasoningAlias(unittest.TestCase):
         self.assertNotEqual(exact_msg_digest(i, a[i]), exact_msg_digest(i, b[i]))   # the digest does not
         da, db = exact_source_digests(a), exact_source_digests(b)
         self.assertNotEqual(da[rid_for(i, a[i])], db[rid_for(i, b[i])])
+
+    @needs_identity
+    def test_the_thinking_alias_separates_two_branches_too(self):
+        """Fourth review, security HIGH: the supported templates read `thinking` as well."""
+        a = alias_branch(SECRET, key="thinking")
+        b = alias_branch("unrelated", key="thinking")
+        self.assertEqual([m.get("content") for m in a], [m.get("content") for m in b])
+        self.assertNotEqual(exact_prefix_fp(a), exact_prefix_fp(b))
+        i = next(i for i, m in enumerate(a) if m.get("thinking"))
+        self.assertEqual(rid_for(i, a[i]), rid_for(i, b[i]))
+        self.assertNotEqual(exact_msg_digest(i, a[i]), exact_msg_digest(i, b[i]))
+
+    @needs_identity
+    def test_a_flattened_tool_call_is_part_of_the_identity(self):
+        """Fourth review, security HIGH: the renderer accepts `tc.get("function", tc)`, `canon` does not."""
+        base = {"role": "assistant", "content": ""}
+        nested = {**base, "tool_calls": [{"id": "c1", "type": "function",
+                                          "function": {"name": "read", "arguments": '{"path":"a"}'}}]}
+        flat_a = {**base, "tool_calls": [{"id": "c1", "type": "function",
+                                          "name": "read", "arguments": '{"path":"a"}'}]}
+        flat_b = {**base, "tool_calls": [{"id": "c1", "type": "function",
+                                          "name": "write", "arguments": '{"path":"b"}'}]}
+        self.assertEqual(rid_for(0, flat_a), rid_for(0, flat_b),
+                         "the fixture is wrong: canon already tells them apart")
+        self.assertNotEqual(exact_msg_digest(0, flat_a), exact_msg_digest(0, flat_b))
+        self.assertNotEqual(exact_prefix_fp([flat_a]), exact_prefix_fp([flat_b]))
+        # the nested shape keeps its own identity, unchanged
+        self.assertEqual(exact_msg_digest(0, nested), exact_msg_digest(0, dict(nested)))
+
+    @needs_identity
+    def test_the_replay_index_cache_cannot_authorize_another_history(self):
+        """Fourth review, security HIGH: keyed on `id(msgs)`, CPython reuses a freed list's address."""
+        run = Run(two_stage(BAD, GOOD, low=(INVENTED,)), {"twin_uncertain": "act"})
+        try:
+            mgr = run.proxy.mgr
+            a = alias_branch(SECRET)
+            fps_a, src_a = mgr._alarm_index(a)
+            # a DIFFERENT list of the same length must never be served A's digests
+            b = alias_branch("unrelated")
+            self.assertEqual(len(a), len(b))
+            fps_b, src_b = mgr._alarm_index(b)
+            self.assertNotEqual(fps_a[-1], fps_b[-1])
+            # and the cache still works for the same list object (that is what it is for)
+            self.assertIs(mgr._alarm_index(b)[0], fps_b)
+            # the cache holds a STRONG reference, so the address of a cached list cannot be reused
+            self.assertIs(mgr._alarm_idx_cache[0], b)
+        finally:
+            run.close()
 
     def test_an_alarm_insert_of_the_alias_branch_is_not_replayed_into_the_other(self):
         run = Run(two_stage(BAD, GOOD, low=(INVENTED,)),
@@ -782,6 +831,28 @@ class TestTheAlarmDoesNotArmOnMultipleChoices(unittest.TestCase):
         self.assertEqual(Proxy._uncertain_choices({"n": "x"}), 1)
         self.assertEqual(Proxy._uncertain_choices({"n": 2}), 2)
 
+    def test_with_the_protocol_off_the_gate_writes_nothing(self):
+        """Fourth review, protocol-off BLOCKER introduced by the previous repair.
+
+        The gate used to be consulted before the mode and the capability were established, so an ordinary
+        streaming request with `n: 2` and the protocol OFF wrote a `twin_uncertain_shape_skip` row that
+        the release does not write. With the protocol off the journal must be the release's, byte for byte.
+        """
+        for over in ({"twin_uncertain": ""}, {"twin_uncertain": "act"}):
+            with self.subTest(**over):
+                run = Run(self.policy(), {**over, "twin_protocol": ""})
+                try:
+                    h = history(10) + [{"role": "user", "content": ASK}]
+                    st, r, _ = run.proxy.chat({"model": "m", "messages": h, "tools": TOOLS,
+                                               "max_tokens": 300, "n": 2, "stream": True},
+                                              emit=lambda c: None)
+                    self.assertEqual(st, 200)
+                    self.assertEqual(run.events("twin_uncertain_shape_skip"), [],
+                                     "the alarm wrote a journal row with the protocol off")
+                    self.assertEqual([e for e in run.events() if "uncertain" in e["event"]], [])
+                finally:
+                    run.close()
+
 
 # ========================================== third review, functional HIGH 10: the current turn's thought
 class TestRegenerationKeepsTheReasoningOfTheTurnInProgress(unittest.TestCase):
@@ -892,5 +963,100 @@ class TestAbortDoesNotThrowAwayAFinishedAnswer(unittest.TestCase):
             self.assertEqual([e["reason"] for e in run.events("twin_uncertain_redo")],
                              ["abort_without_recall"])
             self.assertEqual(response["choices"][0]["message"]["content"], "whole")
+        finally:
+            run.close()
+
+
+class TestTurnDecisionsSurviveThePerRoundRecomputation(unittest.TestCase):
+    """Fourth review, regressions R1 and R2 of the third repair.
+
+    Deriving the streaming flags again for every physical round (the third round's own repair of
+    functional HIGH 1) undid two decisions that belong to the TURN, not to the round:
+
+    * R1 — the hold and the abort were re-armed from the configured maximum after the turn's last
+      intervention had already been spent, so a healthy second generation was cut and the single redo
+      allowance was spent on it;
+    * R2 — ``twin_integrity`` was cleared and the function returned early once the capability was lost
+      mid-turn, so an incomplete round was reported to the client as a success with a null finish reason.
+
+    These are unit tests on the state the streaming loop reads, which is exactly where the regression
+    lives: the end-to-end behaviour of both flags is already covered by the alarm suite.
+    """
+
+    def _proxy(self, **over):
+        from tests.test_uncertain_regressions import MemoryRun, delta
+        run = MemoryRun(lambda n, b: [delta("x"), delta(end="stop")], **over)
+        self.addCleanup(run.close)
+        p = types.SimpleNamespace(conv="c", twin=True, tools=[])
+        run.proxy._probs = "ask"
+        return run.proxy, p
+
+    def test_the_hold_is_not_rearmed_once_the_budget_is_spent(self):
+        px, p = self._proxy(twin_uncertain="act", twin_uncertain_max_recalls=1,
+                            twin_uncertain_abort=True)
+        st, body, body_r = {}, {"model": "m", "messages": []}, {"logprobs": True}
+        px._uncertain_stream_state(p, st, body, body_r, left=1)
+        self.assertTrue(st.get("twin_hold"), "the first round must be able to hold")
+        self.assertTrue(st.get("twin_watch"))
+        px._uncertain_stream_state(p, st, body, body_r, left=0)
+        self.assertIsNone(st.get("twin_hold"), "the hold was re-armed with no intervention left")
+        self.assertIsNone(st.get("twin_watch"), "the abort was re-armed with no intervention left")
+        self.assertTrue(st.get("twin_probs"), "the round must still collect the probabilities")
+
+    def test_the_integrity_decision_is_latched_for_the_turn(self):
+        px, p = self._proxy(twin_uncertain="act", twin_uncertain_max_recalls=1)
+        st, body = {}, {"model": "m", "messages": []}
+        px._uncertain_stream_state(p, st, body, {"logprobs": True}, left=1)
+        self.assertTrue(st.get("twin_integrity"))
+        # the capability is lost mid-turn: the next round goes out with no fields at all
+        px._uncertain_stream_state(p, st, body, {"model": "m"}, left=1)
+        self.assertIsNone(st.get("twin_probs"), "a fieldless round must not collect")
+        self.assertTrue(st.get("twin_integrity"),
+                        "a partial round would be reported as a success after the downgrade")
+        # and with the alarm never armed at all, integrity is not invented
+        st2 = {}
+        px._uncertain_stream_state(p, st2, body, {"model": "m"}, left=1)
+        self.assertIsNone(st2.get("twin_integrity"))
+
+    def test_the_watch_stays_off_after_a_cut_round(self):
+        px, p = self._proxy(twin_uncertain="act", twin_uncertain_max_recalls=1,
+                            twin_uncertain_abort=True)
+        st, body, body_r = {"twin_no_watch": True}, {"model": "m", "messages": []}, {"logprobs": True}
+        px._uncertain_stream_state(p, st, body, body_r, left=1)
+        self.assertIsNone(st.get("twin_watch"))
+        self.assertTrue(st.get("twin_hold"), "only the watch is disabled by a previous cut")
+
+    def test_the_second_generation_is_live_after_the_last_intervention(self):
+        """Fourth review R1, the functional reviewer's own reproduction, end to end.
+
+        One intervention configured and spent on the first generation. The second generation opens with a
+        locally suspect token and then goes on to a complete, correct answer. Nothing can replace it any
+        more, so it must stream LIVE and in full. The published head cut it, journalled a budget skip,
+        spent the single redo on it and published a third generation instead.
+        """
+        from tests.test_uncertain_regressions import MemoryRun, delta, text
+        from tests.test_uncertain_alarm import BAD, INVENTED
+        seen = []
+
+        def scenario(n, body):
+            seen.append(n)
+            if n == 1:
+                return text(BAD, low=(INVENTED,)) + [delta(end="stop")]
+            if n == 2:
+                return ([delta("42", prob=("42", 0.22, 0.20)), delta(" is correct"),
+                         delta(end="stop")])
+            return [delta("third generation"), delta(end="stop")]
+
+        run = MemoryRun(scenario, twin_uncertain_max_recalls=1, twin_uncertain_abort=True,
+                        max_recall_rounds=4)
+        try:
+            status, response, sent, _ = run.ask(tools=[])
+            self.assertEqual(status, 200)
+            self.assertEqual(len(run.bodies), 2,
+                             "a third generation was requested: the spent budget re-armed the abort")
+            self.assertEqual(response["choices"][0]["message"]["content"], "42 is correct")
+            self.assertEqual(sent, "42 is correct", "the healthy second generation was not streamed live")
+            self.assertEqual(run.events("twin_uncertain_redo"), [],
+                             "the single redo allowance was spent on a healthy answer")
         finally:
             run.close()
