@@ -28,6 +28,8 @@ import re
 import threading
 import uuid
 
+from .twin import HEADER as TWIN_HEADER, Refused as TwinRefused
+
 IMAGE_NOTE = "[immagine omessa: il proxy non inoltra immagini al motore]"
 BILLING = re.compile(r"^\s*x-anthropic-billing-header\s*:", re.I)
 _ID_BAD = re.compile(r"[^A-Za-z0-9_-]")
@@ -380,20 +382,28 @@ def handle(h, proxy, path: str, raw: bytes):
         n, _ = proxy.mgr.estimate(req["messages"], req.get("tools"))
         return h._send(200, {"input_tokens": int(n)})
     hint = h.headers.get("X-Strata-Conversation")
+    twin = h.headers.get(TWIN_HEADER)
     model = a.get("model")
+    try:
+        # Twin protocol v1: the documented refusal is 400, decided before any header is committed.
+        proxy.twin_precheck(req, hint, twin)
+    except TwinRefused as e:
+        return h._send(400, error_body(400, str(e)))
     if not req.get("stream"):
         try:
-            st, resp, hdr = proxy.chat(req, hint)
+            st, resp, hdr = proxy.chat(req, hint, twin=twin)
+        except TwinRefused as e:
+            return h._send(400, error_body(400, str(e)))
         except Exception as e:  # noqa: BLE001
             proxy.journal.log("proxy_error", api="anthropic", error=repr(e)[:500])
             return h._send(500, error_body(500, "proxy: %r" % e))
         if st != 200:
             return h._send(st, error_body(st, _err_message(resp)))
         return h._send(200, from_chat_response(resp, model), hdr)
-    return _stream(h, proxy, req, hint, model)
+    return _stream(h, proxy, req, hint, model, twin)
 
 
-def _stream(h, proxy, req, hint, model):
+def _stream(h, proxy, req, hint, model, twin=None):
     from .server import ClientGone
     h.send_response(200)
     h.send_header("Content-Type", "text/event-stream")
@@ -414,7 +424,7 @@ def _stream(h, proxy, req, hint, model):
     w = StreamWriter(write, model)
     try:
         w.start()
-        st, resp, _ = proxy.chat(req, hint, emit=w.feed)
+        st, resp, _ = proxy.chat(req, hint, emit=w.feed, twin=twin)
         if st != 200:
             w.error(st, _err_message(resp))
         elif not w.done:       # il cuore chiude sempre con un chunk finale; per sicurezza

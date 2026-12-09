@@ -1,5 +1,78 @@
 # Changelog
 
+## Unreleased
+
+- **Twin protocol v1 (opt-in, `twin_protocol: "v1"`).** A compact marker dialect for *twin* models — models
+  trained, or fine-tuned, to work with this proxy. In place of the prose placeholder the proxy writes a
+  structured line, `<|mem id=… kind=tool tok=3200 prov=tool_verified key=…,… src="read src/app.py"|>`, with
+  provenance (`tool_verified | tool_error | note | user | assistant | pin`) and, when the criterion is certain,
+  `superseded=<id>` (same normalized path, or the same command run by the same tool; a failed re-run and an
+  unidentifiable resource are never marked). It adds an index of the hidden blocks, a facts register where every
+  fact must cite the archive id it comes from, and a one-line window budget; and it accepts four marks back from
+  the model — `<|pin …|>`, `<|fact key=… value=… src=…|>`, `<|drop id=…|>`, `<|failed id=…|>` — which reuse the
+  existing pins and masking. `recall id=…` works unchanged from the new placeholder, and `drop` hides a block
+  from the prompt without deleting anything. The handshake is the option (global or per profile) or the
+  `X-Mnemonic-Twin: v1` header with `twin_accept_header` on; an unknown version leaves the protocol off and
+  writes `twin_unknown_version` to the journal. The choice is per conversation and sticky, like
+  `prompt_language` and `rich_receipts`: a conversation already in the archive never changes prefix under it.
+  New options: `twin_protocol`, `twin_accept_header`, `twin_index_max_tokens` (1200),
+  `twin_facts_max_tokens` (800), `twin_keywords` (4), `twin_budget_bucket` (5), `twin_strip_marks` (false).
+  Full specification, enough to train a model without reading the code: `docs/twin-protocol.md`.
+- **Injection defence for the dialect.** With the protocol on, every protocol marker in content the proxy did
+  not write — user text, tool output, files, the web, the free-text descriptions of the client's tool
+  definitions, the pieces an automatic recall copies back, the segment block (verbatim first request, archive
+  index, handoff notes), the pinned points, and the blocks returned by `recall` — is neutralized with a
+  reversible escape (`<|mem` becomes `<\|mem`), including the spaced and upper-case variants; no other `<|`
+  is touched, so a chat template's special tokens pass through byte for byte. A marker split across two content
+  parts of the same message is caught too (the parts are checked as a whole, because the template concatenates
+  them). Inside a marker's own fields a value containing `|` is quoted and its pipes encoded, so hostile text in
+  a path or a command can neither close a marker nor open one. The four marks are accepted only from the TEXT of
+  an `assistant` message of the current conversation — a mark inside a reasoning block does nothing — and an
+  `id`/`src` of another conversation is refused with its journal line.
+- **Off by default, byte for byte.** With `twin_protocol` empty and no accepted header, the physical prompt is
+  identical to 0.3.38: no handshake line, no state block, no escaping, no mark read, nothing written to the new
+  tables. `tests/test_default_identity.py` was extended to pin it; `tests/test_twin_protocol.py`,
+  `tests/test_twin_grammar.py` and `tests/test_twin_e2e.py` cover the dialect itself (end to end against the
+  fake engine, with the physical prompts saved under `tests/data/twin-e2e/`). Proved against the *other tree*
+  as well, not only inside this one: `tools/twin_differential.py` drives the same traffic (two configurations,
+  the three client APIs, streaming and not, conversations past `keep_recent_tokens`, content that already
+  carries protocol markers) and dumps every physical prompt and every client reply;
+  `tools/twin_differential_compare.py` compares two dumps and points at the first difference. On 0.3.38
+  (178da0d) and on this tree the 24 scenarios give 987 physical prompts and 936 client replies identical byte
+  for byte — raw request and response bytes, every response header, the transfer framing, whole journal lines
+  and the on-disk state (SQLite rows, `kv`, the protocol tables, inserts, saved slots) included.
+  `tests/test_twin_differential.py` keeps the harness honest in CI: it runs the harness, calls the comparator,
+  and checks the raw capture, the metadata, the per-scenario coverage claims and the `--twin v1` counter-proof.
+  The harness replays a prewritten transcript, so no reply depends on the prompt being compared, and its clock
+  advances one step per read instead of being frozen, so creation order and elapsed-time decisions stay visible.
+- **Hardening of the dialect after an adversarial review.** Marks and masking are scoped to their conversation:
+  a `drop` in one conversation can no longer hide the same block in another, and the protocol no longer writes
+  into the ordinary masking table. Persisted internal inserts are stored raw and encoded once per request, so
+  they cannot cross conversations or carry an escape from another mode. Assistant content, reasoning fields and
+  tool-call arguments are encoded like everything else the proxy did not write; a live marker in a tool schema
+  field that is not a free-text `description` is **refused with HTTP 400** rather than rewritten, so schemas are
+  preserved exactly. The escape is reversible for text that already contained `<\|`, which can therefore never
+  be promoted to a live marker on the way back. The marker grammar is the specified one: delimited keyword,
+  single line, valid fields and quoting. The streaming filter is independent of chunk boundaries, never
+  publishes a half marker, and holds back reasoning and tool-call deltas so nothing is reordered. Marks are
+  bounded per request (count, field size, one scan budget per history) and journalled once; an explicit
+  `<|failed id=…|>` fixes provenance everywhere and blocks supersession; supersession lives only in the trailing
+  index, so a frozen placeholder is never rewritten; an invalid `twin_protocol` value means off and cannot be
+  overridden by a header; and the state block is rebuilt as the last physical message of each internal recall
+  round, with the budget of that round.
+- **Prefix cache measured, not argued.** The handshake line is a constant at a fixed position; `<|mem …|>` sits
+  exactly where the hidden text was; the state block (index, facts, budget) is one message at the end of the
+  stable prefix, and the budget line is quantized so it does not change every turn. Measured on the end-to-end
+  run: adding a turn invalidates 0 tokens with the protocol off and 242 with it on, against a state block of
+  236 tokens — the extra cost is the block itself, and the frozen part of the prompt is never touched. The new
+  journal line `twin_state` reports the block's tokens and a hash of its text on every request.
+- **Tokens measured on a real archive.** New tool `tools/twin_measure.py` rebuilds both forms of the placeholder
+  for every masked block of a real `archive.sqlite` (opened on a copy, never written) and counts them with a real
+  tokenizer. On 515 masked tool outputs of a 1.17 M-token session, with a Qwen BPE tokenizer: the prose
+  placeholder costs 114.5 tokens on average, the `<|mem …|>` marker 61.2 — 27,490 tokens back, 46.6 % less. One
+  index line costs 40.1 on average. Without the `key` field the marker costs 46.4 (59.5 % less); with 5 terms,
+  64.6.
+
 ## 0.3.38 — 2026-12-07
 
 - **Unknown config fields are reported at startup.** A top-level `--config` key that is not a known option

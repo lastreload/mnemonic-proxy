@@ -467,7 +467,7 @@ class ProfileProxy:
                                % (model, "; ".join(e for e, _ in problems)), "invalid_profile_window")
 
     @managed_chat
-    def chat(self, req: dict, hint: str | None = None, emit=None):
+    def chat(self, req: dict, hint: str | None = None, emit=None, twin: str | None = None):
         try:
             model, spec, used_default = self.resolve(req.get("model"))
         except ProfileError as e:
@@ -490,7 +490,7 @@ class ProfileProxy:
                                      profile=spec.name)
                 self.journal.log("model_profile", model=model, profile=spec.name, default=used_default,
                                  window=child.cfg.window)
-                return child.chat(routed, hint, emit)
+                return child.chat(routed, hint, emit, twin)
             except ProfileError as e:
                 self.journal.log("model_profile_refused", model=model, status=e.status, error=e.message[:300])
                 return _error(e)
@@ -562,6 +562,22 @@ class ProfileProxy:
     def mark_action(self, data: dict):
         child = self._child_for(conv=data.get("conv"))
         return (child or self.base_proxy).mark_action(data)
+
+    def twin_precheck(self, req: dict, hint=None, twin=None) -> None:
+        """Twin boundary validation on the profile that will serve the request (see Manager.twin_precheck).
+
+        A ProfileProxy routes by model and ``twin_protocol`` can be set per profile, so the check is made by
+        the child that already exists for that model. It never loads a model to answer a refusal: on the
+        very first request of a profile the base proxy answers, and the refusal of :meth:`chat` still maps
+        to 400 on the non-streaming path.
+        """
+        try:
+            model, _spec, _used = self.resolve(req.get("model"))
+        except ProfileError:
+            return                     # an unknown model is the router's own 4xx, not a twin refusal
+        child = self.contexts.get(model) or self.base_proxy
+        if child is not None:
+            child.twin_precheck({**req, "model": model}, hint, twin)
 
     def workers(self):
         """Registered running workers; immutable after lifecycle stop."""

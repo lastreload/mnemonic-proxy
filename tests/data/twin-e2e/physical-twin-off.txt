@@ -1,0 +1,82 @@
+system: you are a coding agent
+user: inspect the services
+assistant: 
+tool: ⟪ctx-archive id=r5ab8ad125d41 · output of read svc/00.yaml · this agent · hidden to save space (669 tokens)⟫ Receipt: read: whole file, 40 lines returned, sha256 c0c5a7c9e81a of the text read. Exact text: recall id=r5ab8ad125d41. For the CURRENT state re-read the file or re-run the command.
+assistant: read 0
+user: go on 0
+assistant: 
+tool: ⟪ctx-archive id=r29a8cdce18d7 · output of read svc/01.yaml · this agent · hidden to save space (669 tokens)⟫ Receipt: read: whole file, 40 lines returned, sha256 a014e674fd67 of the text read. Exact text: recall id=r29a8cdce18d7. For the CURRENT state re-read the file or re-run the command.
+assistant: read 1
+user: go on 1
+assistant: 
+tool: ⟪ctx-archive id=r4a99671b387d · output of read svc/02.yaml · this agent · hidden to save space (669 tokens)⟫ Receipt: read: whole file, 40 lines returned, sha256 4970ac9fcb30 of the text read. Exact text: recall id=r4a99671b387d. For the CURRENT state re-read the file or re-run the command.
+assistant: read 2
+user: go on 2
+assistant: 
+tool: ⟪ctx-archive id=rfbcbf42290fb · output of read svc/03.yaml · this agent · hidden to save space (669 tokens)⟫ Receipt: read: whole file, 40 lines returned, sha256 6e3d3bc349f0 of the text read. Exact text: recall id=rfbcbf42290fb. For the CURRENT state re-read the file or re-run the command.
+assistant: read 3
+user: go on 3
+assistant: 
+tool: ⟪ctx-archive id=r069ef2d4b34b · output of read svc/04.yaml · this agent · hidden to save space (669 tokens)⟫ Receipt: read: whole file, 40 lines returned, sha256 9a4b17984335 of the text read. Exact text: recall id=r069ef2d4b34b. For the CURRENT state re-read the file or re-run the command.
+assistant: read 4
+user: go on 4
+assistant: 
+tool: ⟪ctx-archive id=rcb647f88a923 · output of read svc/05.yaml · this agent · hidden to save space (669 tokens)⟫ Receipt: read: whole file, 40 lines returned, sha256 374e455c4987 of the text read. Exact text: recall id=rcb647f88a923. For the CURRENT state re-read the file or re-run the command.
+assistant: read 5
+user: go on 5
+assistant: 
+tool: ⟪ctx-archive id=rd1d1bc2d912c · output of read svc/06.yaml · this agent · hidden to save space (669 tokens)⟫ Receipt: read: whole file, 40 lines returned, sha256 30a9b754a068 of the text read. Exact text: recall id=rd1d1bc2d912c. For the CURRENT state re-read the file or re-run the command.
+assistant: read 6
+user: go on 6
+assistant: 
+tool: ⟪ctx-archive id=r89435d891b94 · output of read svc/07.yaml · this agent · hidden to save space (669 tokens)⟫ Receipt: read: whole file, 40 lines returned, sha256 d709103cede1 of the text read. Exact text: recall id=r89435d891b94. For the CURRENT state re-read the file or re-run the command.
+assistant: read 7
+user: go on 7
+assistant: 
+tool: ⟪ctx-archive id=r4b814a23482d · output of read svc/08.yaml · this agent · hidden to save space (669 tokens)⟫ Receipt: read: whole file, 40 lines returned, sha256 d938d6b6e97d of the text read. Exact text: recall id=r4b814a23482d. For the CURRENT state re-read the file or re-run the command.
+assistant: read 8
+user: go on 8
+assistant: 
+tool: service=payments replica=db-pay-09 port=47009 journal=wal
+service=payments replica=db-pay-09 port=47009 journal=wal
+service=payments replica=db-pay-09 port=47009 journal=wal
+service=payments replica=db-pay-09 port=47009 journal=wal
+service=payments replica=db-pay-09 port=47009 journal=wal
+service=payments replica=db-pay-09 port=47009 journal=wal
+service=payments replica=db-pay-09 port=47009 journal=wal
+service=payments replica=db-pay-09 port=47009 journal=wal
+service=payments replica=db-pay-09 port=47009 journal=wal
+service=payments replica=db-pay-09 port=47009 journal=wal
+service=payments replica=db-pay-09 port=47009 journal=wal
+service=payments replica=db-pay-09 port=47009 journal=wal
+service=payments replica=db-pay-09 port=47009 journal=wal
+service=payments replica=db-pay-09 port=47009 journal=wal
+service=payments replica=db-pay-09 port=47009 journal=wal
+service=payments replica=db-pay-09 port=47009 journal=wal
+service=payments replica=db-pay-09 port=47009 journal=wal
+service=payments replica=db-pay-09 port=47009 journal=wal
+service=payments replica=db-pay-09 port=47009 journal=wal
+service=payments replica=db-pay-09 port=47009 journal=wal
+service=payments replica=db-pay-09 port=47009 journal=wal
+service=payments replica=db-pay-09 port=47009 journal=wal
+service=payments replica=db-pay-09 port=47009 journal=wal
+service=payments replica=db-pay-09 port=47009 journal=wal
+service=payments replica=db-pay-09 port=47009 journal=wal
+service=payments replica=db-pay-09 port=47009 journal=wal
+service=payments replica=db-pay-09 port=47009 journal=wal
+service=payments replica=db-pay-09 port=47009 journal=wal
+service=payments replica=db-pay-09 port=47009 journal=wal
+service=payments replica=db-pay-09 port=47009 journal=wal
+service=payments replica=db-pay-09 port=47009 journal=wal
+service=payments replica=db-pay-09 port=47009 journal=wal
+service=payments replica=db-pay-09 port=47009 journal=wal
+service=payments replica=db-pay-09 port=47009 journal=wal
+service=payments replica=db-pay-09 port=47009 journal=wal
+service=payments replica=db-pay-09 port=47009 journal=wal
+service=payments replica=db-pay-09 port=47009 journal=wal
+service=payments replica=db-pay-09 port=47009 journal=wal
+service=payments replica=db-pay-09 port=47009 journal=wal
+service=payments replica=db-pay-09 port=47009 journal=wal
+
+assistant: read 9
+user: go on 9

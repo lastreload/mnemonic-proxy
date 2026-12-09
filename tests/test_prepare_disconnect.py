@@ -53,7 +53,7 @@ class TestPrepareDisconnect(unittest.TestCase):
         original = copy.deepcopy([req_a, req_b])
 
         class Manager:
-            def prepare(self, req, upstream=None, hint=None):
+            def prepare(self, req, upstream=None, hint=None, twin=None):
                 nonlocal active, peak
                 with state_lock:
                     active += 1
@@ -172,8 +172,8 @@ class TestPrepareDisconnect(unittest.TestCase):
         # Gate success/failed-writer cases until a real keepalive is emitted.
         gated = stream and manager_error is None
 
-        def prepare(body, upstream=None, hint=None):
-            calls.append((body is req, upstream is proxy.up, hint, threading.current_thread()))
+        def prepare(body, upstream=None, hint=None, twin=None):
+            calls.append((body is req, upstream is proxy.up, hint, threading.current_thread(), twin))
             try:
                 if gated and not release.wait(WAIT):
                     raise AssertionError('manager gate was not released')
@@ -222,6 +222,8 @@ class TestPrepareDisconnect(unittest.TestCase):
         self.assertEqual(calls[0][:3], (True, True, 'stable-hint'))
         self.assertEqual(len(workers), int(stream))
         self.assertIs(calls[0][3], workers[0] if stream else threading.current_thread())
+        # 0.3.39: the twin-protocol handshake value is forwarded unchanged (None when the client sent no header)
+        self.assertIsNone(calls[0][4])
         self.assertTrue(settled_at_return, 'prepare returned before its manager worker settled')
         self.assertEqual(len(keepalives), int(gated))
         expected_error = writer_error if writer_error is not None else manager_error

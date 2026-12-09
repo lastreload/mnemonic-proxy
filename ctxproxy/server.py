@@ -26,13 +26,14 @@ import uuid
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 from . import answerfix, compat
-from .core import (LEGACY_RECALL_NAME, RECALL_NAME, Config, Journal, Manager, Store, TokenCounter, content_text,
-                   is_human_user)
+from .core import (LEGACY_RECALL_NAME, RECALL_NAME, TWIN_RENDERED, Config, Journal, Manager, Store, TokenCounter,
+                   TwinRefused, content_text, is_human_user)
 from .nativetools import GRAMMAR_KEY
 from .lifecycle import Lifecycle, STOP_BODY, StoppingError, managed, managed_chat
 from .paging import guard_msg, is_guarded, receipt_contaminated
-from .render import count_images, redact_images, redact_text, template_kwargs
+from .render import TWIN_STATE, count_images, drop_thinking, redact_images, redact_text, template_kwargs
 from .savedstate import select_model
+from . import twin as twinp
 from .upstream import Upstream, UpstreamError
 from .window import (ALL_BANDS, CALL_ALLOWANCE, FINAL_NOTE_EN, FINAL_NOTE_IT, LIMIT_NOTE_EN, LIMIT_NOTE_IT,
                      NO_ROOM_EN, NO_ROOM_IT, NOTICE_MIN, RESULT_MIN, RESULT_R, SEARCH_BANDS, SearchState,
@@ -76,6 +77,68 @@ class Comment(str):
         return super().__new__(cls, " ".join(str(text).split()))
 
 
+class _TwinDeltaOrder:
+    """Keep source delta order while the text filter is deciding a possible mark.
+
+    Only an unresolved text suffix delays other fields. Once resolved, original mark spans map the
+    filter's output back to its source deltas; seam-escaping backslashes belong to the preceding text.
+    The filter alone decides the public text: this queue never reparses a manufactured marker.
+    """
+
+    def __init__(self):
+        self.filter = twinp.MarkFilter()
+        self.pending = []
+        self.public = []
+
+    def feed(self, delta):
+        self.pending.append(delta)
+        self.public.append(self.filter.feed(delta.get("content") or ""))
+        return [] if self.filter.pending_len else self._drain()
+
+    def flush(self):
+        self.public.append(self.filter.flush())
+        return self._drain()
+
+    def _drain(self):
+        raw = "".join(d.get("content") or "" for d in self.pending)
+        public = "".join(self.public)
+        spans = iter(m["span"] for m in twinp.parse_marks(raw))
+        span = next(spans, None)
+        # Remember each surviving character's original delta, not just the concatenated text.
+        owners, chars, pos = [], [], 0
+        for index, delta in enumerate(self.pending):
+            for char in delta.get("content") or "":
+                while span is not None and pos >= span[1]:
+                    span = next(spans, None)
+                if span is None or pos < span[0]:
+                    owners.append(index)
+                    chars.append(char)
+                pos += 1
+        mapped = [[] for _ in self.pending]
+        j, previous = 0, 0
+        for char, owner in zip(chars, owners):
+            # MarkFilter may add an escape at a deletion seam, but never changes other characters.
+            while j < len(public) and public[j] != char:
+                if public[j] != "\\":
+                    raise ValueError("twin text filter lost its source mapping")
+                mapped[previous].append(public[j])
+                j += 1
+            if j >= len(public):
+                raise ValueError("twin text filter truncated source text")
+            mapped[owner].append(public[j])
+            previous, j = owner, j + 1
+        if j != len(public):
+            raise ValueError("twin text filter added unmapped text")
+        out = []
+        for delta, text in zip(self.pending, mapped):
+            rendered = {k: ("".join(text) if k == "content" else v) for k, v in delta.items()}
+            rendered = {k: v for k, v in rendered.items() if v}
+            if rendered:
+                out.append(rendered)
+        self.pending, self.public = [], []
+        return out
+
+
 class Proxy:
     def __init__(self, cfg: Config, upstream: Upstream, store: Store, journal: Journal, counter: TokenCounter,
                  mode: str = "tools"):
@@ -87,6 +150,7 @@ class Proxy:
         self.autosaver = None
         self.engine = None          # engines.Engine | None (impostato da main; None = Strata)
         self._split_skip_said = False   # issue #90: avviso «il cliente manda già il suo catalogo», una volta
+        self._twin_tail = None          # twin protocol v1: the state block of the round being planned
         # 0.3.3: window guard on the innermost Upstream (wrappers - Tracker, ArchivingUpstream - delegate to it)
         self.wguard = WindowGuard(cfg, self.mgr, journal)
         base = upstream
@@ -101,6 +165,10 @@ class Proxy:
     def saved_states(self) -> list:
         base = getattr(self, "base_upstream", None)
         return [base.saved_state] if base is not None else []
+
+    def twin_precheck(self, req: dict, hint=None, twin=None) -> None:
+        """Twin boundary validation, before any response header is committed (see Manager.twin_precheck)."""
+        self.mgr.twin_precheck(req, hint, twin)
 
     @managed
     def saved_state_view(self) -> dict:
@@ -134,9 +202,19 @@ class Proxy:
 
     # ------------------------------------------------------------------
     @managed_chat
-    def chat(self, req: dict, hint: str | None = None, emit=None) -> tuple[int, dict, dict]:
+    def chat(self, req: dict, hint: str | None = None, emit=None, twin: str | None = None) -> tuple[int, dict, dict]:
         """-> (status, corpo risposta non-stream, header extra). Con `emit` (callable(chunk_dict|None)) la risposta
-        viene anche trasmessa in streaming chunk per chunk; None = keep-alive."""
+        viene anche trasmessa in streaming chunk per chunk; None = keep-alive.
+
+        twin: value of the X-Mnemonic-Twin request header (twin protocol v1 handshake), honoured only with
+        Config.twin_accept_header on; see ctxproxy/twin.py.
+        """
+        try:
+            return self._chat(req, hint, emit, twin)
+        finally:
+            self._twin_tail = None       # never let one request's state block count in the next
+
+    def _chat(self, req: dict, hint: str | None = None, emit=None, twin: str | None = None):
         router = getattr(self.engine or getattr(self.up, "engine", None), "router_state", None)
         if router is not None:
             # 0.3.7 router mode: model, n_ctx and window are settled before anything is built or sent
@@ -146,7 +224,8 @@ class Proxy:
                 err = self._router_select(router, req, emit)
                 if err is not None:
                     return err
-                return self._chat_off(req, emit) if self.mode == "off" else self._chat_managed(req, hint, emit)
+                return self._chat_off(req, emit) if self.mode == "off" \
+                    else self._chat_managed(req, hint, emit, twin)
         gw = getattr(self.engine, "ctx_state", None) if self.engine is not None else None
         if gw is not None and self.mode != "off":
             # 0.3.8 Ollama / LM Studio: the real context of the model is read before the prompt is built
@@ -156,7 +235,7 @@ class Proxy:
                 err = self._router_select(gw, req, emit, event="engine_refused")
                 if err is not None:
                     return err
-                return self._chat_managed(req, hint, emit)
+                return self._chat_managed(req, hint, emit, twin)
         if self.mode == "off":
             self.lifecycle.check()
             select_model(self.up, req.get("model"))
@@ -164,7 +243,7 @@ class Proxy:
         with self.lock:
             self.lifecycle.check()
             select_model(self.up, req.get("model"))
-            return self._chat_managed(req, hint, emit)
+            return self._chat_managed(req, hint, emit, twin)
 
     def _router_select(self, router, req: dict, emit=None, event: str = "router_refused"):
         from .enginectx import EngineCtxError
@@ -243,15 +322,15 @@ class Proxy:
                   "choices": [{"index": 0, "delta": {}, "finish_reason": r["choices"][0].get("finish_reason")}]})
         return 200, r, {}
 
-    def _prepare(self, req, hint, emit):
+    def _prepare(self, req, hint, emit, twin=None):
         """prepare() può durare (pacchetto mask + ancora, switch con note): in streaming tiene viva la connessione."""
         if emit is None:
-            return self.mgr.prepare(req, upstream=self.up, hint=hint)
+            return self.mgr.prepare(req, upstream=self.up, hint=hint, twin=twin)
         box = {}
 
         def run():
             try:
-                box["p"] = self.mgr.prepare(req, upstream=self.up, hint=hint)
+                box["p"] = self.mgr.prepare(req, upstream=self.up, hint=hint, twin=twin)
             except BaseException as e:  # noqa: BLE001
                 box["e"] = e
         t = threading.Thread(target=run, daemon=True)
@@ -269,11 +348,11 @@ class Proxy:
             raise box["e"]
         return box["p"]
 
-    def _chat_managed(self, req, hint, emit=None):
+    def _chat_managed(self, req, hint, emit=None, twin=None):
         t0 = time.time()
         rid_req = "q" + uuid.uuid4().hex[:10]
         try:
-            p = self._prepare(req, hint, emit)
+            p = self._prepare(req, hint, emit, twin)
         except WindowExceeded as e:
             return e.status, _err_body(e), {}
         if hasattr(self.up, "ctx"):
@@ -283,9 +362,14 @@ class Proxy:
         recalls, recall_logs = [], []
         strip_c, strip_r = [], []
         body = {k: v for k, v in req.items() if k not in ("messages", "tools", "stream", "stream_options")}
+        if p.twin and p.kw_tools is not None:
+            # The client overrode the rendered catalog: send the one the schema policy passed, not the raw one.
+            ctk = body.get("chat_template_kwargs")
+            body = {**body, "chat_template_kwargs": {**(ctk if isinstance(ctk, dict) else {}),
+                                                     "tools": p.kw_tools}}
         if p.response_limit is not None:
             body = set_mt(body, p.response_limit)
-        resp = None
+        resp = marks_response = None
         msgs_c = req.get("messages") or []
         last_user = max((i for i, m in enumerate(msgs_c) if is_human_user(m)), default=None)
         lu_text = content_text(msgs_c[last_user].get("content"))[:300] if last_user is not None else ""
@@ -294,26 +378,69 @@ class Proxy:
             # selettore a sotto-blocco foglia: guida = ultima domanda dell'utente (intera), dichiarata nell'estratto
             self.mgr.question = content_text(msgs_c[last_user].get("content")) if last_user is not None else ""
         stream_state = {"sent_role": False, "client_calls": 0} if emit else None
+        if stream_state is not None and p.twin and self.cfg.twin_strip_marks:
+            # twin_strip_marks: the model's marks must not reach the client, not even split across two SSE
+            # chunks (twin.MarkFilter holds back any possible beginning of a marker).
+            stream_state["twin_strip"] = True
         guard_on = bool(getattr(self.cfg, "window_guard", True))
+        # Twin protocol v1, third review: trust at the physical boundary belongs to a tag on the messages the
+        # proxy ITSELF rendered (recall results, loaded definitions, constant notices), never to role "tool".
+        # The window's receipts quote the model's own call arguments and must be encoded like any raw text.
+        rendered = (lambda m: {**m, TWIN_RENDERED: True}) if p.twin else (lambda m: m)
+        twin_state = None
         phys0 = list(phys)          # P0: prompt prepared before the loop (masking, segments)
+        if p.twin:
+            # The protocol's own tail is rebuilt at every round, so it is NOT part of the fixed prefix.
+            # It is tagged, so the post-recall behaviors keep reading the logical end of the conversation
+            # (answerfix.logical) and window.clean() removes the tag before the body is sent.
+            twin_state = {**p.messages[-1], TWIN_STATE: True}
+            phys0 = [m for m in phys0 if m is not p.messages[-1]]
         loop: list[dict] = []       # what the loop adds (calls, reasoning, results): removable, see window.py
         floor = self._answer_floor(body)
         final = False
         tries = made = 0            # 0.3.5/0.3.6: new final attempts tried / made (at most FINAL_ATTEMPTS)
         no_think = False            # 0.3.6: the last attempt goes with the reasoning off (T not applied)
         st = SearchState()
+        self._twin_tail = twin_state     # counted by _wcount for every decision of this request
         if guard_on:
             self._check_floor(p, phys0, body, floor, st)
         for rnd in range(self.cfg.max_recall_rounds + 3):
             tools_r = p.tools
+            if twin_state is not None:
+                # Size the outbound tail BEFORE planning: masking, recall trimming and the output clamp
+                # must all decide on the prompt that is really sent, tail included (functional HIGH 4).
+                twin_state = self._twin_tail = self._twin_tail_for(p, phys0, loop, guard_on, internal,
+                                                                   msgs_c, twin_state)
             if guard_on:
                 final, tools_r = self._plan_round(p, phys0, loop, body, rnd, floor, lu_full, st)
                 phys = phys0 + clean(loop)
+            if twin_state is not None:
+                # Keep internal events raw for persistence; encode them once at the physical boundary.
+                phys = list(phys0)
+                phys.extend(clean([self.mgr._twin_safe_internal(x)
+                                   for x in (loop if guard_on else internal)]))
             # issue #90: schemi dei soli strumenti già caricati nel prompt fisico di QUESTO giro
             tools_r = self.mgr.promote_tools(tools_r, p.catalog, phys,
                                              split=getattr(p, "grammar_tools", None) is not None)
+            if twin_state is not None:
+                # State follows every physical recall round and counts THIS round without itself.
+                start = self.mgr._segment_for(p.conv, p.hs)[1]
+                self._twin_tail = None
+                estimate = self.mgr.estimate(phys, tools_r)[0]
+                twin_state = {"role": "user", TWIN_STATE: True, "content": self.mgr.twin_state(
+                    p.conv, msgs_c, p.hs, start, estimate)}
+                self._twin_tail = twin_state
+                phys.append(twin_state)
             # modo separazione: `tools_r` resta la lista RESA (prompt, conteggi), la grammatica va a parte
             body_r = self._send_body(p, body, self._round_grammar(p, phys, final))
+            if twin_state is not None and template_kwargs(body_r).get("preserve_thinking") is False:
+                # The proxy's own tail would be read by the engine's template as the last user turn, and the
+                # reasoning of the tool turn in progress would be thrown away. The proxy removes exactly what
+                # the client asked to remove and tells the engine to preserve the rest (functional HIGH 5).
+                phys = drop_thinking(phys)
+                ctk = body_r.get("chat_template_kwargs")
+                body_r = {**body_r, "chat_template_kwargs": {**(ctk if isinstance(ctk, dict) else {}),
+                                                             "preserve_thinking": True}}
             self._live(p, phys, rnd, body)
             if stream_state is not None:
                 stream_state["internal"] = self._internal_names(p, phys)
@@ -322,7 +449,8 @@ class Proxy:
             try:
                 if emit:
                     resp = self._round({**answerfix.stream_body(self, p, body_r, phys, rnd, tools_r, no_think),
-                                        "messages": phys, "tools": tools_r}, emit, stream_state)
+                                        "messages": answerfix.outbound(phys), "tools": tools_r},
+                                       emit, stream_state)
                 else:
                     resp = answerfix.chat(self, p, body_r, phys, rnd, tools_r, no_think)
             except UpstreamError as e:
@@ -345,6 +473,18 @@ class Proxy:
             if not mine:
                 break
             others = [c for c in calls if c not in mine]
+            if p.twin:
+                # A mixed reply is returned to the client: its marks must have the same identity as the
+                # subsequent history scan. Only responses consumed entirely by the proxy are internal.
+                events = self.mgr.twin_response_marks(
+                    p.conv, msgs_c, p.hs, content_text(msg.get("content")), ordinal=0 if others else rnd + 1)
+                p.events.extend(events)
+                if any(e.get("event") == "twin_mark" for e in events):
+                    # An intermediate drop/failed changes what must be hidden: the FIXED prefix has to be
+                    # rebuilt, or the next prompt keeps the whole result while its tail declares it hidden
+                    # and the index contradicts the inline marker (third review, functional HIGH 3).
+                    phys0 = self._twin_rebuild_prefix(p, phys0)
+                marks_response = resp
             deliver = None            # #90: turno misto servito senza rilanciare il modello (vedi sotto)
             if guard_on and final and not others and tries < FINAL_ATTEMPTS \
                     and not (msg.get("content") or "").strip():
@@ -475,7 +615,7 @@ class Proxy:
                             self.journal.log("receipt_guard", conv=p.conv, round=rnd, name=cname,
                                              args=str(a)[:500], delivered=False, reason="no_room")
                             continue
-                    new.append({"role": "tool", "tool_call_id": c.get("id"), "content": out})
+                    new.append(rendered({"role": "tool", "tool_call_id": c.get("id"), "content": out}))
                     done.append(c)
                     self.journal.log("receipt_guard", conv=p.conv, round=rnd, name=cname, args=str(a)[:500],
                                      delivered=True)
@@ -492,7 +632,7 @@ class Proxy:
                         out = self._fit_other(p, phys0, loop, new, body, rnd, floor, lu_full, out, st)
                         if out is None:
                             continue
-                    new.append({"role": "tool", "tool_call_id": c.get("id"), "content": out})
+                    new.append(rendered({"role": "tool", "tool_call_id": c.get("id"), "content": out}))
                     done.append(c)
                     if emit:
                         info = ("\n[%s: definizioni caricate]\n" if p.lang == "it" else
@@ -545,7 +685,7 @@ class Proxy:
                     if need > max(room, 0):
                         out = self.mgr.fit_tokens(out, max(room, 0), exact=self.cfg.recall_leaf_select)
                         self.journal.log("recall_trimmed", conv=p.conv, room=room, round=rnd)
-                tmsg = {"role": "tool", "tool_call_id": c.get("id"), "content": out}
+                tmsg = rendered({"role": "tool", "tool_call_id": c.get("id"), "content": out})
                 if guard_on:
                     tmsg["_src"] = src or []
                     if note:
@@ -610,6 +750,15 @@ class Proxy:
                 self._emit_delta(emit, stream_state, resp, {"content": notice})
         if internal and p.hs:
             self.mgr.remember_internal(p.conv, p.hs[-1], internal, "".join(strip_c), "".join(strip_r))
+        # Twin protocol v1: the marks of the answer just produced are applied NOW, at the index the message
+        # will occupy in the client's history, so they work even when twin_strip_marks removes them from the
+        # copy the client gets back. Idempotent: the next request's history scan finds them already applied.
+        if p.twin:
+            answer = content_text(msg.get("content"))
+            if resp is not marks_response:
+                p.events.extend(self.mgr.twin_response_marks(p.conv, msgs_c, p.hs, answer))
+            if self.cfg.twin_strip_marks and answer:
+                msg["content"] = twinp.strip_marks(answer)
         if recall_logs:
             self._recall_use(p.conv, rid_req, recall_logs, resp["choices"][0]["message"])
         st = self.store.stats(p.conv)
@@ -669,7 +818,56 @@ class Proxy:
         out = self.mgr.promote_tools(out, p.catalog, phys)
         return out or None
 
+    def _twin_rebuild_prefix(self, p, phys0):
+        """Rebuild the fixed prefix with the marks accepted so far in THIS request.
+
+        The loop keeps its initial prefix and regenerates only the tail, so a ``drop`` accepted in an
+        internal reply left all the tokens of the result in the next prompt while the tail declared it
+        hidden, and a ``failed`` gave one provenance inline and another in the index of the same prompt
+        (third review, functional HIGH 3).
+        """
+        args = getattr(p, "build_args", None)
+        if not args:
+            return phys0
+        msgs, hs, start, notes_msg, pins_msg = args
+        try:
+            phys, _origin = self.mgr.build(msgs, hs, start, notes_msg, pins_msg, twin_state="")
+        except Exception as e:  # noqa: BLE001  the current prefix is a valid prompt
+            self.journal.log("twin_prefix_rebuild", conv=p.conv, used=False, error=repr(e)[:200])
+            return phys0
+        self.journal.log("twin_prefix_rebuild", conv=p.conv, used=True, messages=len(phys))
+        return phys
+
+    def _twin_tail_for(self, p, phys0, loop, guard_on, internal, msgs_c, previous):
+        """The state block as it will be sent at THIS round, sized before any planning decision.
+
+        The occupancy figure still counts the prompt without the block itself (its own size would not be
+        stable), but the block's SIZE is now known to the planner (third review, functional HIGH 4).
+        """
+        phys = list(phys0)
+        phys.extend(clean([self.mgr._twin_safe_internal(x) for x in (loop if guard_on else internal)]))
+        tools = self.mgr.promote_tools(p.tools, p.catalog, phys,
+                                       split=getattr(p, "grammar_tools", None) is not None)
+        saved, self._twin_tail = getattr(self, "_twin_tail", None), None
+        try:
+            estimate = self.mgr.estimate(phys, tools)[0]
+            start = self.mgr._segment_for(p.conv, p.hs)[1]
+            text = self.mgr.twin_state(p.conv, msgs_c, p.hs, start, estimate)
+        except Exception:  # noqa: BLE001  the previous block is a valid prompt; a guard failure is not fatal
+            self._twin_tail = saved
+            return previous
+        return {"role": "user", TWIN_STATE: True, "content": text}
+
     def _wcount(self, phys, tools, body) -> int:
+        """Token count of a physical prompt. The twin protocol's own tail counts too.
+
+        Planning, masking, recall trimming and the output clamp all go through here: without the tail they
+        decided on a prompt that was never sent, refused a 2,621-token window while 2,620 succeeded, and
+        declared a request fitting that the final guard then rejected (third review, functional HIGH 4).
+        """
+        tail = getattr(self, "_twin_tail", None)
+        if tail is not None and not any(m is tail for m in phys):
+            phys = list(phys) + [tail]
         return self.wguard.count(phys, tools, template_kwargs(body))
 
     def _round_grammar(self, p, phys, final: bool):
@@ -857,7 +1055,8 @@ class Proxy:
             amsg["reasoning_content"] = conclusion(r)
             amsg["_reasoning_cut"] = True
         loop += [amsg] + [{"role": "tool", "tool_call_id": c.get("id"), "content": text, "_keep": True,
-                           "_final_note": text} for c in mine]
+                           "_final_note": text,
+                           **({TWIN_RENDERED: True} if getattr(p, "twin", "") else {})} for c in mine]
         removed: list = []
 
         def fits():
@@ -1069,6 +1268,7 @@ class Proxy:
         # Once ordinary prose is known it streams normally; quoted examples are not calls.
         held_content = ""
         holding_content = bool(state.get("final"))
+        mf = _TwinDeltaOrder() if state.get("twin_strip") else None
         sent_c, sent_r = [], []
         calls: dict[int, dict] = {}      # indice upstream -> {id, name, args, mine, cidx}
         holding = False                  # dalla prima trattenuta: le chiamate nuove del client si bufferizzano
@@ -1103,7 +1303,6 @@ class Proxy:
                             public, held_content, holding_content = held_content, "", False
                     if public:
                         out["content"] = public
-                        sent_c.append(public)
                 fwd_calls = []
                 for tc in d.get("tool_calls") or []:
                     i = tc.get("index", 0)
@@ -1131,8 +1330,12 @@ class Proxy:
                         fwd_calls.append(x)
                 if fwd_calls:
                     out["tool_calls"] = fwd_calls
-                if out:
-                    self._emit_delta(emit, state, meta, out)
+                ready = mf.feed(out) if mf is not None and out else [out] if out else []
+                if ready:
+                    for delta in ready:
+                        self._emit_delta(emit, state, meta, delta)
+                        if delta.get("content"):
+                            sent_c.append(delta["content"])
                     last_ka = time.monotonic()
                 elif time.monotonic() - last_ka > 2.0:
                     emit(None)   # keep-alive (e verifica che il client ci sia ancora)
@@ -1150,8 +1353,17 @@ class Proxy:
         client_calls = any(not c["mine"] for c in calls.values())
         if held_content and (client_calls or not internal_call_text(
                 held_content, state.get("internal", (RECALL_NAME, LEGACY_RECALL_NAME)))):
-            self._emit_delta(emit, state, meta, {"content": held_content})
-            sent_c.append(held_content)
+            ready = mf.feed({"content": held_content}) if mf is not None else [{"content": held_content}]
+            for delta in ready:
+                self._emit_delta(emit, state, meta, delta)
+                if delta.get("content"):
+                    sent_c.append(delta["content"])
+        if mf is not None:
+            # Flush unresolved literal text in its original place, before later reasoning/tool deltas.
+            for delta in mf.flush():
+                self._emit_delta(emit, state, meta, delta)
+                if delta.get("content"):
+                    sent_c.append(delta["content"])
         # Chiamate trattenute dalla guardia (solo se pulite) e chiamate del client bufferizzate perché
         # arrivate dopo una trattenuta: inoltrate intere, in ordine di indice del motore (i buchi di indice
         # non contano, l'ordine sì), così il client le riceve nell'ordine in cui il modello le ha emesse.
@@ -1250,7 +1462,7 @@ class Proxy:
         if act in ("unpin", "update_pin"):
             pid = int(d["id"])
             ok = self.store.update_pin(pid, text=d.get("text") if act == "update_pin" else None,
-                                       active=False if act == "unpin" else None)
+                                       active=False if act == "unpin" else None, conv=conv)
             self.journal.log(act, conv=conv, id=pid, source="dashboard")
             return (200 if ok else 404), {"ok": ok, **self.marks(conv)}
         if act in ("drop", "undrop"):
@@ -1570,16 +1782,24 @@ def make_handler(proxy: Proxy, client_key: str = ""):
             except ValueError:
                 return self._send(400, {"error": {"message": "invalid JSON"}})
             hint = self.headers.get("X-Strata-Conversation") or req.get("prompt_cache_key")
+            twin = self.headers.get(twinp.HEADER)
+            try:
+                # Twin protocol v1: the documented refusal is 400, decided before any header is committed.
+                proxy.twin_precheck(req, hint, twin)
+            except TwinRefused as e:
+                return self._send(400, {"error": {"message": str(e), "code": 400}})
             if not req.get("stream"):
                 try:
-                    st, resp, hdr = proxy.chat(req, hint)
+                    st, resp, hdr = proxy.chat(req, hint, twin=twin)
+                except TwinRefused as e:
+                    return self._send(400, {"error": {"message": str(e), "code": 400}})
                 except Exception as e:  # noqa: BLE001
                     proxy.journal.log("proxy_error", error=repr(e)[:500])
                     return self._send(500, {"error": {"message": "proxy: %r" % e}})
                 return self._send(st, resp, hdr)
-            return self._stream(req, hint)
+            return self._stream(req, hint, twin)
 
-        def _stream(self, req, hint):
+        def _stream(self, req, hint, twin=None):
             """Header SSE subito, poi i chunk man mano che arrivano da Strata. Gli errori dopo l'header viaggiano
             come evento SSE {"error": ...} (l'SDK OpenAI li solleva come APIError)."""
             self.send_response(200)
@@ -1604,7 +1824,7 @@ def make_handler(proxy: Proxy, client_key: str = ""):
                     raise ClientGone()
 
             try:
-                st, resp, _ = proxy.chat(req, hint, emit=emit)
+                st, resp, _ = proxy.chat(req, hint, emit=emit, twin=twin)
                 if st != 200:
                     emit({"error": {"message": json.dumps(resp, ensure_ascii=False)[:2000], "code": st}})
                 emit_done = b"data: [DONE]\n\n"

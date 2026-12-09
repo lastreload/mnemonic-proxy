@@ -26,6 +26,7 @@ import time
 import uuid
 
 from .api_anthropic import IMAGE_NOTE, BadRequest, _err_message
+from .twin import HEADER as TWIN_HEADER, Refused as TwinRefused
 
 CUSTOM_PARAMS = {"type": "object", "properties": {"input": {"type": "string",
                                                             "description": "testo libero passato allo strumento"}},
@@ -394,10 +395,18 @@ def handle(h, proxy, path: str, raw: bytes):
     except (ValueError, TypeError, KeyError, AttributeError) as e:
         return h._send(400, error_body(400, str(e)))
     hint = h.headers.get("X-Strata-Conversation") or r.get("prompt_cache_key")
+    twin = h.headers.get(TWIN_HEADER)
     model = r.get("model")
+    try:
+        # Twin protocol v1: the documented refusal is 400, decided before any header is committed.
+        proxy.twin_precheck(req, hint, twin)
+    except TwinRefused as e:
+        return h._send(400, error_body(400, str(e)))
     if not req.get("stream"):
         try:
-            st, resp, hdr = proxy.chat(req, hint)
+            st, resp, hdr = proxy.chat(req, hint, twin=twin)
+        except TwinRefused as e:
+            return h._send(400, error_body(400, str(e)))
         except Exception as e:  # noqa: BLE001
             proxy.journal.log("proxy_error", api="responses", error=repr(e)[:500])
             return h._send(500, error_body(500, "proxy: %r" % e))
@@ -424,7 +433,7 @@ def handle(h, proxy, path: str, raw: bytes):
     w = StreamWriter(write, model, custom)
     try:
         w.start()
-        st, resp, _ = proxy.chat(req, hint, emit=w.feed)
+        st, resp, _ = proxy.chat(req, hint, emit=w.feed, twin=twin)
         if st != 200:
             w.error(_err_message(resp))
         elif not w.done:

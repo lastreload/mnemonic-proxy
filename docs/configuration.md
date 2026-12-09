@@ -608,6 +608,36 @@ profile, an unknown field fails startup instead.
 
 </details>
 
+## Twin protocol v1 (opt-in)
+
+For a model trained to speak the proxy's own marker dialect, these seven fields replace the prose placeholders
+with compact structured markers and let the model send structured instructions back. All off by default: with
+`twin_protocol` empty the physical prompt is byte-identical to a build without the protocol.
+[Twin protocol v1](twin-protocol.md) is the full specification.
+
+| field | default | meaning |
+|---|---|---|
+| `twin_protocol` | `""` | `"v1"` turns the protocol on for **new** conversations. Any other value: off, plus a `twin_unknown_version` journal line |
+| `twin_accept_header` | false | accept `X-Mnemonic-Twin: v1` as a per-request handshake |
+| `twin_index_max_tokens` | 1200 | token ceiling of the hidden-block index |
+| `twin_facts_max_tokens` | 800 | token ceiling of the facts register |
+| `twin_keywords` | 4 | rare terms per placeholder, 0 to 5 (0 = no `key` field) |
+| `twin_budget_bucket` | 5 | quantization of the `used` percentage in the budget line, in points |
+| `twin_strip_marks` | false | remove the model's own marks from the text sent to the client (they are applied either way) |
+
+The choice is remembered per conversation, like `prompt_language` and `rich_receipts`: a conversation already in the
+archive never changes prefix under it.
+
+<!-- readme-test: illustrative; config: partial -->
+```json
+{
+  "twin_protocol": "v1",
+  "twin_accept_header": true,
+  "twin_index_max_tokens": 1200,
+  "twin_strip_marks": false
+}
+```
+
 ## Tool names and older conversations
 
 The proxy's own tools are called `recall` and `tools` (0.1 called them `strata_recall` and `strata_tools`). The tool

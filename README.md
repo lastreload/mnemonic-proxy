@@ -134,6 +134,7 @@ service Internet-ready: keep it local or separately protect the network/transpor
 - [Engines](docs/engines.md): Strata, llama-server, ds4-server, Ollama, LM Studio, Unsloth, Halogen (generic OpenAI), saved state
 - [Configuration](docs/configuration.md): every option, and what the automatic configuration picks
 - [How it works](docs/how-it-works.md): the long version, step by step
+- [Twin protocol v1](docs/twin-protocol.md): the compact marker dialect for models trained to work with the proxy (opt-in)
 - [Benchmarks](docs/benchmarks.md): the long session, AgentLongBench, recall, saved state
 - [What we have not proven](docs/limits.md)
 - [Troubleshooting](docs/troubleshooting.md)

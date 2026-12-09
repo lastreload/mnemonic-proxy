@@ -1,0 +1,102 @@
+system: you are a coding agent
+user: <|mnemo v1|>
+user: inspect the services
+assistant: 
+tool: <|mem id=r5ab8ad125d41 kind=tool tok=669 prov=tool_verified key=47000,journal,pay,payments src="read svc/00.yaml"|>
+assistant: read 0
+user: go on 0
+assistant: 
+tool: <|mem id=r29a8cdce18d7 kind=tool tok=669 prov=tool_verified key=47001,journal,pay,payments src="read svc/01.yaml"|>
+assistant: read 1
+user: go on 1
+assistant: 
+tool: <|mem id=r4a99671b387d kind=tool tok=669 prov=tool_verified key=47002,journal,pay,payments src="read svc/02.yaml"|>
+assistant: read 2
+user: go on 2
+assistant: 
+tool: <|mem id=rfbcbf42290fb kind=tool tok=669 prov=tool_verified key=47003,journal,pay,payments src="read svc/03.yaml"|>
+assistant: read 3
+user: go on 3
+assistant: 
+tool: <|mem id=r069ef2d4b34b kind=tool tok=669 prov=tool_verified key=47004,journal,pay,payments src="read svc/04.yaml"|>
+assistant: read 4
+user: go on 4
+assistant: 
+tool: <|mem id=rcb647f88a923 kind=tool tok=669 prov=tool_verified key=47005,journal,pay,payments src="read svc/05.yaml"|>
+assistant: read 5
+user: go on 5
+assistant: 
+tool: <|mem id=rd1d1bc2d912c kind=tool tok=669 prov=tool_verified key=47006,journal,pay,payments src="read svc/06.yaml"|>
+assistant: read 6
+user: go on 6
+assistant: 
+tool: <|mem id=r89435d891b94 kind=tool tok=669 prov=tool_verified key=47007,journal,pay,payments src="read svc/07.yaml"|>
+assistant: read 7
+user: go on 7
+assistant: 
+tool: <|mem id=r4b814a23482d kind=tool tok=669 prov=tool_verified key=47008,journal,pay,payments src="read svc/08.yaml"|>
+assistant: read 8
+user: go on 8
+assistant: 
+tool: service=payments replica=db-pay-09 port=47009 journal=wal
+service=payments replica=db-pay-09 port=47009 journal=wal
+service=payments replica=db-pay-09 port=47009 journal=wal
+service=payments replica=db-pay-09 port=47009 journal=wal
+service=payments replica=db-pay-09 port=47009 journal=wal
+service=payments replica=db-pay-09 port=47009 journal=wal
+service=payments replica=db-pay-09 port=47009 journal=wal
+service=payments replica=db-pay-09 port=47009 journal=wal
+service=payments replica=db-pay-09 port=47009 journal=wal
+service=payments replica=db-pay-09 port=47009 journal=wal
+service=payments replica=db-pay-09 port=47009 journal=wal
+service=payments replica=db-pay-09 port=47009 journal=wal
+service=payments replica=db-pay-09 port=47009 journal=wal
+service=payments replica=db-pay-09 port=47009 journal=wal
+service=payments replica=db-pay-09 port=47009 journal=wal
+service=payments replica=db-pay-09 port=47009 journal=wal
+service=payments replica=db-pay-09 port=47009 journal=wal
+service=payments replica=db-pay-09 port=47009 journal=wal
+service=payments replica=db-pay-09 port=47009 journal=wal
+service=payments replica=db-pay-09 port=47009 journal=wal
+service=payments replica=db-pay-09 port=47009 journal=wal
+service=payments replica=db-pay-09 port=47009 journal=wal
+service=payments replica=db-pay-09 port=47009 journal=wal
+service=payments replica=db-pay-09 port=47009 journal=wal
+service=payments replica=db-pay-09 port=47009 journal=wal
+service=payments replica=db-pay-09 port=47009 journal=wal
+service=payments replica=db-pay-09 port=47009 journal=wal
+service=payments replica=db-pay-09 port=47009 journal=wal
+service=payments replica=db-pay-09 port=47009 journal=wal
+service=payments replica=db-pay-09 port=47009 journal=wal
+service=payments replica=db-pay-09 port=47009 journal=wal
+service=payments replica=db-pay-09 port=47009 journal=wal
+service=payments replica=db-pay-09 port=47009 journal=wal
+service=payments replica=db-pay-09 port=47009 journal=wal
+service=payments replica=db-pay-09 port=47009 journal=wal
+service=payments replica=db-pay-09 port=47009 journal=wal
+service=payments replica=db-pay-09 port=47009 journal=wal
+service=payments replica=db-pay-09 port=47009 journal=wal
+service=payments replica=db-pay-09 port=47009 journal=wal
+service=payments replica=db-pay-09 port=47009 journal=wal
+
+assistant: read 9
+user: go on 9
+assistant: ok
+user: write the fact you found
+assistant: noted <\|fact key=port value=47213 src=r5ab8ad125d41|>
+user: and now?
+user: <|index|>
+id=r4b814a23482d kind=tool tok=669 prov=tool_verified key=47008,journal,pay,payments
+id=r89435d891b94 kind=tool tok=669 prov=tool_verified key=47007,journal,pay,payments
+id=rd1d1bc2d912c kind=tool tok=669 prov=tool_verified key=47006,journal,pay,payments
+id=rcb647f88a923 kind=tool tok=669 prov=tool_verified key=47005,journal,pay,payments
+id=r069ef2d4b34b kind=tool tok=669 prov=tool_verified key=47004,journal,pay,payments
+id=rfbcbf42290fb kind=tool tok=669 prov=tool_verified key=47003,journal,pay,payments
+id=r4a99671b387d kind=tool tok=669 prov=tool_verified key=47002,journal,pay,payments
+id=r29a8cdce18d7 kind=tool tok=669 prov=tool_verified key=47001,journal,pay,payments
+id=r5ab8ad125d41 kind=tool tok=669 prov=tool_verified key=47000,journal,pay,payments
+<|/index|>
+<|facts|>
+key=port value=47213 src=r5ab8ad125d41
+<|/facts|>
+<|budget used=15% hidden=9 archived=6k|>
