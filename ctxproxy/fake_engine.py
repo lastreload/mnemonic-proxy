@@ -529,10 +529,12 @@ class FakeEngine:
                     # llama.cpp's own request validation, mirrored (tools/server/server-common.cpp):
                     #   * `logprobs` TRUE with stream and a non-empty tools array -> refused;
                     #   * `logprobs: false` with the same shape -> accepted (nothing is asked for);
-                    #   * `top_logprobs` without `logprobs` -> refused, whatever the shape.
+                    #   * `top_logprobs` NON-NULL without a true `logprobs` -> refused, whatever the shape;
+                    #     an explicit `top_logprobs: null` is accepted, like the upstream predicate, which
+                    #     tests the value and not the key (fourth review, R6).
                     # The previous predicate ("logprobs is not null") got both of the edge cases wrong and
                     # hid wire-level regressions (third review, test strength).
-                    if "top_logprobs" in body and not body.get("logprobs"):
+                    if body.get("top_logprobs") is not None and not body.get("logprobs"):
                         return self._send(400, {"error": {
                             "message": "top_logprobs requires logprobs", "type": "invalid_request_error"}})
                     if body.get("logprobs") and body.get("stream") and (body.get("tools") or []):

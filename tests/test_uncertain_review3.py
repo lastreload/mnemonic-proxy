@@ -481,6 +481,7 @@ class TestTheAdmissionCountSeesTheRenderedCatalog(unittest.TestCase):
             tail = {"role": "user", TWIN_STATE: True, "content": "state"}
             srv._twin_tail = tail
             srv._wcount = lambda phys, tools, body: (seen.append(list(phys)), 0)[1]
+            srv._uncertain_count = lambda p, msgs, tools, body, synth=(): (seen.append(list(msgs)), 0)[1]
             inj = {"role": "user", "content": "evidence"}
             phys = [{"role": "user", "content": "h"}, tail]
             srv._uncertain_fits(srv_p(srv), phys, {}, inj, None, 0, 0)
@@ -823,13 +824,19 @@ class TestTheAlarmDoesNotArmOnMultipleChoices(unittest.TestCase):
             run.close()
 
     def test_the_gate_reads_the_parameter_defensively(self):
-        from ctxproxy.server import Proxy
-        self.assertEqual(Proxy._uncertain_choices({}), 1)
-        self.assertEqual(Proxy._uncertain_choices({"n": None}), 1)
-        self.assertEqual(Proxy._uncertain_choices({"n": 0}), 1)
-        self.assertEqual(Proxy._uncertain_choices({"n": "3"}), 3)
-        self.assertEqual(Proxy._uncertain_choices({"n": "x"}), 1)
-        self.assertEqual(Proxy._uncertain_choices({"n": 2}), 2)
+        # the gate resolves the engine's own spelling of the count (fourth review, P5), so it reads the
+        # proxy instance; the defensive parsing of `n` it was written for is unchanged.
+        run = Run(two_stage(BAD, GOOD, low=(INVENTED,)), {"twin_uncertain": "act"})
+        try:
+            srv = run.proxy
+            self.assertEqual(srv._uncertain_choices({}), 1)
+            self.assertEqual(srv._uncertain_choices({"n": None}), 1)
+            self.assertEqual(srv._uncertain_choices({"n": 0}), 1)
+            self.assertEqual(srv._uncertain_choices({"n": "3"}), 3)
+            self.assertEqual(srv._uncertain_choices({"n": "x"}), 1)
+            self.assertEqual(srv._uncertain_choices({"n": 2}), 2)
+        finally:
+            run.close()
 
     def test_with_the_protocol_off_the_gate_writes_nothing(self):
         """Fourth review, protocol-off BLOCKER introduced by the previous repair.

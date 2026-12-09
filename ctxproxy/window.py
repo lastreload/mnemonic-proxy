@@ -67,7 +67,8 @@ def idents(text: str) -> set:
 
 
 POLICIES = ("value", "reasoning", "age")
-PRIVATE = ("_receipt", "_reasoning_cut", "_final_note", "_keep", "_src", "_twin_state")
+PRIVATE = ("_receipt", "_reasoning_cut", "_final_note", "_keep", "_src", "_twin_state", "_twin_synth",
+           "_twin_carried")
 CALL_ALLOWANCE = 256   # INV-3: tokens assumed for the call (+ receipt) of one more search round
 RESULT_MIN = 512       # 0.3.3/0.3.4 INV-3 (kept for reference; 0.3.5 reserves RESULT_R per round)
 RESULT_R = 1024        # INV-3 (0.3.5): result room reserved per search round (taken in sequence by its calls)

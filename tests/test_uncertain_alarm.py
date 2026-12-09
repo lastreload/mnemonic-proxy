@@ -217,7 +217,8 @@ class TestCapability(unittest.TestCase):
         try:
             self.assertEqual(run.ask()[0], 200)
             self.assertNotIn("logprobs", run.eng.requests[0])
-            self.assertEqual(run.events("twin_uncertain_off")[0]["reason"], "engine_logprobs_undocumented")
+            # fourth review, C9: the operator's own `off` is not a statement about the engine
+            self.assertEqual(run.events("twin_uncertain_off")[0]["reason"], "configured_off")
         finally:
             run.close()
 

@@ -543,6 +543,20 @@ fields and nothing else.
 
 Use it to pick thresholds on your own traffic before letting the proxy act.
 
+**The alarm's journal events, named.** `twin_uncertain_spans` (observe and act: the low-confidence spans of a
+round), `twin_uncertain_skipped` (one refusal, with its reason), `twin_uncertain_recall` (an intervention that
+fired, with the blocks it injected), `twin_uncertain_redo` (an incomplete round generated again, or refused
+when the single allowance is already spent), `twin_uncertain_upstream_cut` (the engine's stream ended with a
+connection failure), `twin_uncertain_held_dropped` (the text the native-wrapper detector was holding on an
+incomplete round, discarded rather than published), `twin_uncertain_unaligned`, `twin_uncertain_shape_skip`,
+`twin_uncertain_replay_skipped`, `twin_uncertain_replay_refused`, `twin_uncertain_retry_failed` and
+`twin_uncertain_off`. Two of them distinguish facts that used to share one name: `twin_uncertain_off`
+separates the operator's own `twin_uncertain_logprobs: "off"` (`reason: configured_off`) from a statement
+about the engine (`engine_logprobs_undocumented`, `engine_unknown`, `engine_refused`, `engine_no_probs`), and
+`twin_uncertain_retry_failed` records the failure that really happened — `retry_same_error` when the fieldless
+retry reproduces the same status, `retry_other_error` when it fails differently, `retry_error` for a transport
+failure while opening it, `retry_incomplete` for an answer that did not complete — with both statuses.
+
 ### `act` — recall and regenerate
 
 An intervention needs all of the following, and every refusal is journaled
@@ -550,16 +564,37 @@ An intervention needs all of the following, and every refusal is journaled
 
 1. a span that is low-confidence **and factual** (next section);
 2. the engine's token list **lines up** with the published answer (see [Alignment](#alignment));
-3. an answer with **no tool call**: a call the client has already received cannot be taken back;
+3. an answer with **no tool call**: a call the client has already received cannot be taken back. Any shape
+   counts — `message.tool_calls`, the legacy `message.function_call`, and a `finish_reason` of `tool_calls`
+   or `function_call` — because the alarm replaces the whole message;
 4. not a round that was already final for lack of window space;
 5. the per-turn budget: at most `twin_uncertain_max_recalls` interventions (default **1**; every intervention is
    a whole regeneration, and with 1 no loop is even possible);
 6. a bm25 search over the **hidden** blocks of **this** conversation that passes its thresholds;
-7. a **single-choice** request. A request that asks for more than one completion (`n > 1`) is left exactly
-   as it is: the probability fields are not added, nothing is stripped from the response, no hold is armed
-   and no answer is replaced. The alarm examines and can only replace choice zero, and replacing a
-   multi-choice response would throw away the alternatives the client asked for. One
-   `twin_uncertain_shape_skip` event with `reason: multiple_choices` says so, once per proxy.
+7. a **single-choice** request, and a returned envelope that really carries one choice. A request that asks for
+   more than one completion is left exactly as it is: the probability fields are not added, nothing is stripped
+   from the response, no hold is armed and no answer is replaced. The count is read in the spelling the ENGINE
+   honours — `n`, and llama.cpp's own `n_cmpl`, which that engine gives precedence — and a response that comes
+   back with several choices vetoes the replacement whatever the request said. The alarm examines and can only
+   replace choice zero, and replacing a multi-choice response would throw away the alternatives the client
+   asked for. One `twin_uncertain_shape_skip` event with `reason: multiple_choices` says so, once per proxy;
+   a response that arrives with several choices is reported per round as `reason: multiple_choices_returned`;
+8. at least one actionable span that survives in the **published** text. A value that exists only inside a
+   protocol mark the model wrote — a `<|pin text="…"|>` the proxy applies rather than publishes — is not an
+   uncertain value of the answer, and the search terms and context are taken from the surviving public text
+   (`reason: only_protocol_syntax`);
+9. an output allowance the proxy can **certify**. The reserve the next physical request needs is the limit the
+   engine will really honour, which on llama.cpp is its own `n_predict` and not `max_tokens`; a native limit
+   on an engine whose precedence is not documented here, or an unbounded one, declines the intervention
+   (`reason: output_limit_uncertain`);
+10. a **certified** count of the prompt the next physical request will build — with the messages
+    `preserve_thinking: false` really leaves and the kwargs that request really sends. A count the window
+    guard answered with a numeric fallback is not a count: it declines the intervention
+    (`reason: count_failed`), because the intervention is optional and the answer is not.
+
+The probability fields are also left alone when the **client** owns them: the two OpenAI spellings, and on
+llama.cpp its own native `n_probs`, an explicit zero included. The proxy neither adds its own, nor strips the
+response, nor draws any conclusion about the engine from such a request.
 
 The excerpt the alarm injects must carry the terms that **qualified** its block — the distinct, non-common
 query terms that paid for `twin_uncertain_min_terms` — in the archive text that survives the
@@ -645,7 +680,11 @@ candidates are found in one pass, without materializing or sorting the list. Ove
 returns **nothing**, which is exactly what an engine that reports no probabilities already does: the alarm is off
 for that round and the answer is delivered unchanged. The `top_logprobs` value the proxy puts in its own request
 is a courtesy to the engine, not a bound on what comes back. Word boundaries are computed once per answer rather
-than re-expanded per token, so an answer that is one very long word costs one pass, not one pass per token.
+than re-expanded per token, and the offsets of the factual **value** inside a word are computed once per
+word next to its classification, so an answer that is one very long word costs one pass, not one pass per
+token. That matters on ordinary input and not only on constructed input: an inline `data:` URI in a Markdown
+answer is a single word of some 52,000 characters with thousands of probability records, and the per-token
+version copied hundreds of millions of characters for a result that never changes.
 
 ### Streaming: nothing the client reads is ever contradicted
 
@@ -662,7 +701,20 @@ In `act` with `stream: true` the proxy uses **deferred publication**:
   an ordinary live stream;
 - a **client tool call** inside a held round releases the hold at once, in order, and gives up the intervention
   for that round: a call the client has received is already committed;
-- a round that was already final for lack of space is never held.
+- a round that was already final for lack of space is never held;
+- a round on which an intervention is **impossible** — `twin_uncertain_k` at zero injects no block, so no
+  answer can be replaced — is neither held nor watched: the hold would cost latency for nothing and the watch
+  could discard a complete answer;
+- the early cut of `twin_uncertain_abort` fires only on **attributable public content**: a probability record
+  that arrives on a reasoning delta (in any supported alias) or with no public text of its own is not the
+  answer's text, and text inside an unclosed protocol marker is syntax the proxy will consume, not prose;
+- the cut also stops once the output allowance the engine will really honour is spent (`n_predict` on
+  llama.cpp, `max_tokens` otherwise). At that point the engine has finished generating and the terminal chunk
+  is on its way — separately, on stock llama.cpp, which sends a partial update before it checks the limit —
+  so the terminal event is drained instead of the answer being discarded;
+- what counts as **delivered to the client** is what a delta really emitted, never what the mark queue is
+  still holding. An index allocated for a client tool call the queue never delivered is given back, so a round
+  nothing was published from can still be generated again.
 
 **The latency cost, stated plainly.** In the common case — no intervention — the client sees nothing until the
 generation of that round has finished: the time to first token becomes the time of the whole answer. That is the
@@ -711,22 +763,66 @@ it is written down here as the obvious next step if the latency ever matters mor
 - **Branch identity, not just conversation.** The hidden blocks the alarm may search are intersected with the ids
   recomputable from the **exact** messages of this request, and a persisted alarm insert is replayed only into the
   branch that produced it. Branch identity is the whole 256-bit digest of the exact prefix, chained message by
-  message over the canonical form **and every reasoning alias the proxy sends to the engine**
-  (`reasoning_content` and `reasoning`); each source id the insert replays is additionally pinned to the whole
-  digest of the message that produced it, because the 12-hex archive ids are display labels and do not authorize
-  on their own. The scope is the persisted **row**: the alarm's insert, the `recall` call its own message asks
-  the model to make and the result rendered from the originating branch are admitted or refused together, so a
-  descendant cannot outlive the removal of its provenance (`twin_uncertain_replay_refused`, one event per build,
-  naming the rows). The per-request index of prefix digests and source identities is built once, incrementally,
-  so validating N remembered inserts against an N-message history stays linear. The history hash is computed
-  on the public history, so two branches that differ only in their reasoning share it: the conversation namespace
-  alone is not a branch boundary.
+  message over the canonical form, **every reasoning alias the proxy sends to the engine**
+  (`reasoning_content`, `reasoning` and `thinking`) and the tool calls in **both** shapes the renderer accepts
+  (nested and flattened), over a **seed term**: the digest of the catalog the engine really renders
+  (`chat_template_kwargs.tools` when the client sends it, the empty override included, otherwise the rendered
+  top-level array). Two requests with the same exact prefix and different catalogs send the engine different
+  prompts, so they are different branches; the seed enters this authorizing fingerprint only — the window counts
+  and the 12-hex archive labels are unchanged. Each source id the insert replays is additionally pinned to the
+  whole digest of the message that produced it, because those labels are for display and do not authorize on
+  their own. The per-request index of prefix digests and source identities is built once, incrementally, so
+  validating N remembered inserts against an N-message history stays linear, and it is keyed by the identity of
+  the message list itself and by the seed, never by an address a freed list can hand on. The history hash is
+  computed on the public history, so two branches that differ only in their reasoning share it: the conversation
+  namespace alone is not a branch boundary.
 - **An incomplete round is an incomplete round.** A retry after an interrupted generation runs under the **same**
   logical round number and with the same tool catalog, paid for by the separate redo allowance: advancing the
   round would declare the retry final and take `recall` away from a round that never finished generating. A
   failure of the connection **to the engine** mid-generation is treated as that kind of incomplete round, not as
   a client that went away — with the alarm off, an upstream reset keeps the behaviour of the release this is
   built on, byte for byte.
+
+### Replay authorization: the row envelope
+
+Normative. The unit of authorization is the persisted **row** of internal events, and a row carries an
+**authorization envelope**:
+
+- A row that contains an alarm insert carries that insert's own envelope: the exact-prefix fingerprint that
+  produced it, the archive ids it replays and the whole digest of each message those ids came from.
+- A row persisted by a request whose physical prompt **replayed** an admitted alarm insert **inherits** that
+  insert's envelope. The inherited envelope names the row it was decided at, by that row's public-history
+  hash. Inheritance is transitive: a row that inherits an envelope passes it on in turn.
+- A row influenced by several interventions carries the **union** of their envelopes, and every one of them
+  must hold.
+- At read time a row is admitted **whole** or refused **whole**. An envelope holds when its fingerprint equals
+  the exact-prefix digest of the history up to the row it was decided at — located by finding that row's hash
+  in the public chain of the request being served — and when every source id it names is still present with
+  the same whole-message digest. A named row whose hash is no longer in the public chain is a refusal: the
+  history no longer contains the point where the authorization was given. Refusals are reported by
+  `twin_uncertain_replay_refused`, one event per build, naming the rows.
+
+This is what keeps provenance attached to a **descendant persisted in a later row**. The alarm's own message
+instructs the model to recall the block in full; that call and its rendered result are generated on a replay
+turn and persisted under the new last client message, in a row that contains no tagged message of its own —
+and, when the request repeats the same last client message, in a row that **replaces** the tagged one. Without
+the inherited envelope that descendant, which carries the originating branch's hidden text verbatim, lost its
+provenance and could be replayed into a sibling branch that never asked for it.
+
+The envelope is a private key on the stored row. It is consumed at the physical boundary with the other
+private tags and never reaches the engine's request body. With the protocol off nothing is written and nothing
+is read: off-mode insert keys, rows and bytes are the release's.
+
+One consequence of the seed term, stated plainly: a conversation whose **rendered catalog changes between
+turns** does not replay an insert authorized under the previous catalog. The row is refused, not shed —
+`twin_uncertain_replay_refused` says so — because the engine would build a different prompt and the proxy
+cannot claim the authorization still holds. The cost is one lost optional replay on the turn the client
+changes its tool catalog; the alternative is replaying hidden text into a prompt nobody authorized.
+
+The proxy's authorship of a replayed insert survives the same boundary for one other reason: the insert has
+the ordinary `user` role once rendered, and the reasoning-removal the client's `preserve_thinking: false`
+asks for must not read it as the client's last question. That is the same rule as for an insert made inside
+the current round.
 
 ## Protocol off
 

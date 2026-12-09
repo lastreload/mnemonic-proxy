@@ -462,7 +462,13 @@ def _word_table(text: str):
 
 
 def _value_bounds(text: str, ws: int, we: int):
-    """Offsets of the factual VALUE inside the word ``text[ws:we]`` (the word without its prose wrapping)."""
+    """Offsets of the factual VALUE inside the word ``text[ws:we]`` (the word without its prose wrapping).
+
+    Slicing the word is proportional to the word's LENGTH, so :func:`spans` must call this once per word
+    and not once per low token: an inline ``data:`` URI in an ordinary Markdown answer is a single
+    52,000-character word with thousands of low records, which copied over 680 million characters for a
+    result that never changes (fourth review, C8). The caller caches it alongside the classification.
+    """
     word = text[ws:we]
     val = strip_wrap(word)
     if not val:
@@ -486,6 +492,7 @@ def spans(toks, text: str, p_thr: float, margin_thr: float) -> list:
     offs, _ = align(toks, text)
     words, widx = _word_table(text)
     kinds: dict = {}
+    bounds: dict = {}        # word index -> value offsets, computed ONCE per word (fourth review, C8)
     out: list = []
     cur = -1                 # index of the word the open span belongs to
     for i, t in enumerate(toks):
@@ -507,7 +514,7 @@ def spans(toks, text: str, p_thr: float, margin_thr: float) -> list:
                 continue
             wi = widx[i0]
             ws, we = words[wi]
-            vs, ve = _value_bounds(text, ws, we)
+            vs, ve = bounds[wi] if wi in bounds else bounds.setdefault(wi, _value_bounds(text, ws, we))
             if not (i0 < ve and j0 > vs):     # only the prose wrapping, not the value itself
                 continue
             if wi in kinds:
