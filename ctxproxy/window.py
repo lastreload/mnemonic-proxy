@@ -67,8 +67,8 @@ def idents(text: str) -> set:
 
 
 POLICIES = ("value", "reasoning", "age")
-PRIVATE = ("_receipt", "_reasoning_cut", "_final_note", "_keep", "_src", "_twin_state", "_twin_synth",
-           "_twin_carried")
+PRIVATE = ("_receipt", "_reasoning_cut", "_final_note", "_keep", "_src", "_twin_state")
+TWIN_PRIVATE = ("_twin_synth", "_twin_carried")
 CALL_ALLOWANCE = 256   # INV-3: tokens assumed for the call (+ receipt) of one more search round
 RESULT_MIN = 512       # 0.3.3/0.3.4 INV-3 (kept for reference; 0.3.5 reserves RESULT_R per round)
 RESULT_R = 1024        # INV-3 (0.3.5): result room reserved per search round (taken in sequence by its calls)
@@ -678,11 +678,12 @@ def notes_source(guard, phys: list, tools, instruction: dict, kw: dict, min_toke
     return msgs
 
 
-def clean(msgs: list) -> list:
-    """Messages without the guard's private markers (what is sent to the engine and remembered)."""
+def clean(msgs: list, twin: bool = False) -> list:
+    """Remove guard metadata; twin-only keys remain client extensions in off-mode (review C1)."""
+    private = PRIVATE + TWIN_PRIVATE if twin else PRIVATE
     out = []
     for m in msgs:
-        if any(k in m for k in PRIVATE):
-            m = {k: v for k, v in m.items() if k not in PRIVATE}
+        if any(k in m for k in private):
+            m = {k: v for k, v in m.items() if k not in private}
         out.append(m)
     return out

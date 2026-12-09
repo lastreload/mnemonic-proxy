@@ -44,10 +44,10 @@ def _text(c) -> str:
     return "\n".join(out)
 
 
-def outbound(msgs: list) -> list:
+def outbound(msgs: list, twin: bool = False) -> list:
     """The messages as the engine must receive them: the proxy's private keys never leave the proxy."""
     from .window import clean
-    return clean(msgs)
+    return clean(msgs, twin=twin)
 
 
 def logical(msgs: list) -> list:
@@ -175,7 +175,7 @@ def engine_call(body: dict, phys: list) -> tuple[dict, list]:
         body = {**body, "chat_template_kwargs": {**(body.get("chat_template_kwargs") or {}),
                                                 "preserve_thinking": True}}
         phys = drop_thinking(phys)
-    return body, outbound(phys)
+    return body, outbound(phys, twin=True)
 
 
 def chat(proxy, p, body: dict, phys: list, rnd: int, tools="_p", no_think: bool = False) -> dict:
@@ -183,7 +183,7 @@ def chat(proxy, p, body: dict, phys: list, rnd: int, tools="_p", no_think: bool 
     tools: quelli del giro (0.3.3: la chiamata finale per spazio non offre gli strumenti del proxy)."""
     tools = p.tools if tools == "_p" else tools
     send = thinking_body(proxy, p, body, phys, rnd, tools, no_think)
-    resp = proxy.up.chat({**send, "messages": outbound(phys), "tools": tools})
+    resp = proxy.up.chat({**send, "messages": outbound(phys, twin=bool(getattr(p, "twin", ""))), "tools": tools})
     if send is not body and isinstance(resp, dict):
         resp["_af_thinking"] = True
         msg = (resp.get("choices") or [{}])[0].get("message") or {}

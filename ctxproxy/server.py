@@ -455,7 +455,7 @@ class Proxy:
                 # Keep internal events raw for persistence; encode them once at the physical boundary.
                 phys = list(phys0)
                 raw_loop = list(loop if guard_on else internal)
-                cooked = clean([self.mgr._twin_safe_internal(x) for x in raw_loop])
+                cooked = clean([self.mgr._twin_safe_internal(x) for x in raw_loop], twin=True)
                 # which of these the PROXY authored: `drop_thinking` must not read the alarm's own
                 # evidence insert as the client's last question (functional HIGH 10)
                 synth = {id(c) for c, x in zip(cooked, raw_loop) if x.get(TWIN_ALARM)}
@@ -940,7 +940,7 @@ class Proxy:
         stable), but the block's SIZE is now known to the planner (third review, functional HIGH 4).
         """
         phys = list(phys0)
-        phys.extend(clean([self.mgr._twin_safe_internal(x) for x in (loop if guard_on else internal)]))
+        phys.extend(clean([self.mgr._twin_safe_internal(x) for x in (loop if guard_on else internal)], twin=True))
         tools = self.mgr.promote_tools(p.tools, p.catalog, phys,
                                        split=getattr(p, "grammar_tools", None) is not None)
         saved, self._twin_tail = getattr(self, "_twin_tail", None), None
@@ -2177,7 +2177,7 @@ class Proxy:
         """One round to the engine, streaming or not (lifted out so the uncertainty fallback can repeat it)."""
         if emit:
             return self._round({**answerfix.stream_body(self, p, body_r, phys, rnd, tools_r, no_think),
-                                "messages": answerfix.outbound(phys), "tools": tools_r}, emit, stream_state)
+                                "messages": answerfix.outbound(phys, twin=bool(p.twin)), "tools": tools_r}, emit, stream_state)
         return answerfix.chat(self, p, body_r, phys, rnd, tools_r, no_think)
 
     def _round(self, body, emit, state):

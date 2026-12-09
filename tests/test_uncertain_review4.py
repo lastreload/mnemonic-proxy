@@ -584,7 +584,7 @@ class TestTheReplayedInsertIsNotTheClientsLastQuestion(unittest.TestCase):
             self.assertNotIn(TWIN_ALARM, out, "the authorizing tag reached the engine's body")
             self.assertTrue(out.get(TWIN_SYNTH), "proxy authorship was lost at the boundary")
             from ctxproxy.window import clean
-            self.assertNotIn(TWIN_SYNTH, clean([out])[0], "the private flag is not removed on the way out")
+            self.assertNotIn(TWIN_SYNTH, clean([out], twin=True)[0], "the private flag is not removed on the way out")
         finally:
             run.close()
 
