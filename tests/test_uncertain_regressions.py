@@ -80,11 +80,26 @@ class TestOffPathIsUntouched(unittest.TestCase):
                 self.assertNotIn("logprobs", started)
                 self.assertNotIn("logprobs", engines.Engine(kind).summary())
 
-    def test_the_summary_says_so_only_once_the_alarm_is_on(self):
-        _, started = self.engine("llama.cpp", twin_protocol="v1", twin_uncertain="observe")
-        self.assertEqual(started.get("logprobs"), "oai")
-        _, refused = self.engine("strata", twin_protocol="v1", twin_uncertain="observe")
-        self.assertEqual(refused.get("logprobs"), "none")
+    def test_a_configured_alarm_changes_nothing_at_startup(self):
+        """Third review, security BLOCKER: the capability is decided at the first twin request, not here.
+
+        `{"twin_protocol": "", "twin_uncertain": "act"}` is ordinary configuration with the protocol off:
+        the startup summary, `/v1/strata/engine` and `cfg.twin_uncertain` must all look exactly like the
+        release the branch is built on. A static gate on `twin_protocol` would not do, because a
+        conversation activated earlier stays twin-enabled with an empty `twin_protocol`.
+        """
+        for kind, mode in (("llama.cpp", "act"), ("openai", "observe"), ("strata", "act")):
+            for protocol in ("", "v1"):
+                with self.subTest(kind=kind, mode=mode, protocol=protocol):
+                    cfg, started = self.engine(kind, twin_protocol=protocol, twin_uncertain=mode,
+                                               twin_uncertain_logprobs="on" if kind == "strata" else "auto")
+                    self.assertNotIn("logprobs", started)
+                    self.assertEqual(cfg.twin_uncertain, mode)   # never mutated behind the owner's back
+                    journal = Journal(None)
+                    eng = engines.Engine(kind, n_ctx=32768, status_kind=None)
+                    engines.apply(cfg, eng, journal, log=None)
+                    self.assertEqual(eng.logprobs, "")
+                    self.assertEqual([e for e in journal.mem if e["event"] == "twin_uncertain_off"], [])
 
     def test_a_vendor_extension_of_the_response_is_forwarded_as_before(self):
         extension = {"_twin_probs": {"vendor": "x"}, "_twin_aborted": False, "_twin_held": [1],

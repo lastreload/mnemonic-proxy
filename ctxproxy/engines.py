@@ -417,22 +417,15 @@ def apply(cfg, engine: Engine, journal=None, explicit: set | None = None, log=pr
     # defines logprobs/top_logprobs on /v1/chat/completions (OpenAI, llama.cpp #10783). On any other engine
     # the field could be refused, and a working turn must not be risked on a guess: the function stays off
     # and says why. `twin_uncertain_logprobs: "on"` asks anyway, `"off"` never asks.
-    # The capability is decided ONLY when the alarm is on: with the feature off the proxy must describe
-    # itself exactly as the release it is built on does, startup journal and `/v1/strata/engine` included.
-    from . import uncertain
-    mode = uncertain.normalize_mode(getattr(cfg, "twin_uncertain", ""))
-    if mode:
-        engine.logprobs = "oai" if uncertain.can_ask(
-            engine.kind, getattr(cfg, "twin_uncertain_logprobs", "auto")) else "none"
-    if mode and engine.logprobs != "oai":
-        cfg.twin_uncertain = ""
-        warn.append("engine %s does not document token probabilities on /v1/chat/completions: disabled "
-                    "twin_uncertain (%s); set twin_uncertain_logprobs=\"on\" to ask it anyway"
-                    % (engine.kind, mode))
-        if journal is not None:
-            journal.log("twin_uncertain_off", reason="engine_logprobs_undocumented", engine=engine.kind,
-                        mode=mode, known=list(uncertain.ASK_KINDS),
-                        note="the uncertainty alarm needs logprobs/top_logprobs on /v1/chat/completions")
+    #
+    # Third review, security BLOCKER: that question is NOT asked here. Deciding it from the configuration
+    # alone made `{"twin_protocol": "", "twin_uncertain": "act"}` — ordinary configuration, no twin
+    # conversation anywhere — change the startup journal, `/v1/strata/engine` and `cfg.twin_uncertain`,
+    # while the protocol is off and the proxy must describe itself exactly as the release it is built on
+    # does. Gating on `twin_protocol` alone would not be enough either, because a conversation activated
+    # earlier stays twin-enabled with an empty `twin_protocol`. The capability is therefore decided
+    # LAZILY, by `Proxy._uncertain_asking()`, on the first request that really speaks the protocol:
+    # `engine.logprobs` stays "" until then and `Engine.summary()` keeps its released shape.
     for w in warn:
         if log:
             log("[mnemonic-proxy] warning: " + w)

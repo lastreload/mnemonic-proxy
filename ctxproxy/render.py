@@ -148,7 +148,7 @@ def text_runs(c) -> list[list[int]]:
     return runs
 
 
-def drop_thinking(messages: list) -> list:
+def drop_thinking(messages: list, synthetic=()) -> list:
     """Remove exactly the reasoning the template removes with ``preserve_thinking=false``.
 
     The template keeps the reasoning only of the turns AFTER the last real user question. When the proxy
@@ -156,12 +156,18 @@ def drop_thinking(messages: list) -> list:
     user question and throws away the reasoning of the tool turn in progress. The proxy therefore does the
     removal itself, on the turns the client's own setting would have removed, and then asks the engine to
     preserve what is left: the prompt is the one the client asked for (third review, functional HIGH 5).
+
+    ``synthetic`` carries the identity (``id()``) of the messages the PROXY authored inside the round —
+    the uncertainty alarm's evidence insert among them. They have the ordinary ``user`` role by the time
+    they reach here, and without this the alarm's own insert became "the client's last question" and
+    deleted the reasoning of the tool turn in progress (third review, functional HIGH 10).
     """
     msgs = _normalized(messages)
+    synthetic = set(synthetic or ())
     last_q = len(msgs) - 1
     for k in range(len(msgs) - 1, -1, -1):
         _i, role, m = msgs[k]
-        if m.get(TWIN_STATE):
+        if m.get(TWIN_STATE) or id(m) in synthetic:
             continue                       # the proxy's own block is not the client's last question
         if role == "user":
             c = _content(m.get("content"), [0]).strip()

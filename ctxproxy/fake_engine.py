@@ -113,6 +113,7 @@ class FakeEngine:
         self.files: dict[str, str] = {}
         self.cancelled = 0
         self.resets = 0                  # streams the fake broke with a connection reset (`_reset_after`)
+        self.probs_requests: list = []   # every chat request that carried logprobs/top_logprobs, as sent
         self.cpt = cpt
         self.live = ""
         self.srv = None
@@ -317,6 +318,10 @@ class FakeEngine:
         self.id_task += 3
         msg = self.policy(body)
         probs = msg.pop("_probs", None) if isinstance(msg, dict) else None
+        # TEST INSTRUMENT (declared, third review): a policy may return `_alt` = [message, ...] to make the
+        # engine answer with MORE THAN ONE choice, which is what an `n > 1` request asks of a real engine.
+        # Nothing in the product reads this key; it exists so the n>1 bypass can be exercised end to end.
+        alt = msg.pop("_alt", None) if isinstance(msg, dict) else None
         if self.flavor == "ds4":
             msg = self.ds4_after(body, msg)
         self.live = p
@@ -341,6 +346,9 @@ class FakeEngine:
                 r["choices"][0]["logprobs"] = {"content": entries, "refusal": None}
             else:                                  # llama.cpp /completion shape, both naming variants
                 r["completion_probabilities"] = entries
+        for k, extra in enumerate(alt or ()):      # declared test instrument, see `_alt` above
+            r["choices"].append({"index": k + 1, "message": extra,
+                                 "finish_reason": "tool_calls" if extra.get("tool_calls") else "stop"})
         return r
 
     def start(self, port: int = 0):
@@ -503,20 +511,34 @@ class FakeEngine:
                                             "n_saved": int(len(eng.live) / eng.cpt),
                                             "n_restored": int(len(eng.live) / eng.cpt),
                                             "n_written": len(eng.live) * 10, "timings": {"save_ms": 1.0}})
+                if self.path.startswith("/v1/chat") and (body.get("logprobs") is not None
+                                                         or "top_logprobs" in body):
+                    # Recorded BEFORE any validation: a count of ACCEPTED requests cannot prove that no
+                    # forbidden request was sent (third review, test strength). Both fields count, because
+                    # llama.cpp rejects a standalone `top_logprobs` too.
+                    if body.get("stream"):
+                        eng.probs_asked_stream += 1
+                    eng.probs_requests.append({k: body.get(k) for k in
+                                               ("logprobs", "top_logprobs", "stream")} |
+                                              {"tools": len(body.get("tools") or [])})
                 if eng.reject_logprobs and self.path.startswith("/v1/chat") and body.get("logprobs") is not None:
                     # an engine that does not know the field: the proxy must fall back, not lose the turn
                     return self._send(400, {"error": {"message": "unknown field 'logprobs'",
                                                       "type": "invalid_request_error"}})
-                if (eng.reject_logprobs_stream_tools and self.path.startswith("/v1/chat")
-                        and body.get("logprobs") is not None and body.get("stream")
-                        and (body.get("tools") or [])):
-                    # llama.cpp's own request validation: logprobs is refused with stream AND tools, and
-                    # accepted by the same engine without one of the two
-                    return self._send(400, {"error": {
-                        "message": "logprobs is not supported with stream and tools",
-                        "type": "invalid_request_error"}})
-                if self.path.startswith("/v1/chat") and body.get("logprobs") is not None and body.get("stream"):
-                    eng.probs_asked_stream += 1
+                if eng.reject_logprobs_stream_tools and self.path.startswith("/v1/chat"):
+                    # llama.cpp's own request validation, mirrored (tools/server/server-common.cpp):
+                    #   * `logprobs` TRUE with stream and a non-empty tools array -> refused;
+                    #   * `logprobs: false` with the same shape -> accepted (nothing is asked for);
+                    #   * `top_logprobs` without `logprobs` -> refused, whatever the shape.
+                    # The previous predicate ("logprobs is not null") got both of the edge cases wrong and
+                    # hid wire-level regressions (third review, test strength).
+                    if "top_logprobs" in body and not body.get("logprobs"):
+                        return self._send(400, {"error": {
+                            "message": "top_logprobs requires logprobs", "type": "invalid_request_error"}})
+                    if body.get("logprobs") and body.get("stream") and (body.get("tools") or []):
+                        return self._send(400, {"error": {
+                            "message": "logprobs is not supported with stream and tools",
+                            "type": "invalid_request_error"}})
                 if eng.strict_window and self.path.startswith("/v1/chat"):
                     err = eng.window_check(body)
                     if err:
@@ -596,15 +618,17 @@ class FakeEngine:
                 self.send_header("Connection", "close")
                 self.end_headers()
                 try:
-                    for p in parts:
+                    for pi, p in enumerate(parts):
                         self.wfile.write(b"data: " + json.dumps(p).encode() + b"\n\n")
                         self.wfile.flush()
                         if slow:
                             time.sleep(slow)
-                        if reset and reset_after is not None and parts.index(p) >= reset_after:
+                        if reset and reset_after is not None and pi >= reset_after:
                             # a connection RESET in the middle of the generation, not an orderly EOF: the
                             # reader gets ECONNRESET, which is a failure of the ENGINE and not a client
-                            # that went away (second review, functional HIGH)
+                            # that went away (second review, functional HIGH). Positional: `parts.index(p)`
+                            # returned the FIRST equal chunk, so two identical deltas moved the reset past
+                            # `stop` and the test proved nothing (third review, test strength).
                             eng.resets += 1
                             try:
                                 self.connection.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER,

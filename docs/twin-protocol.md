@@ -488,12 +488,16 @@ supported, so the proxy **does not guess**. The capability has two gates, and bo
 |---|---|
 | may the proxy *ask*? | only an engine whose documentation defines the fields: `llama.cpp` and `openai` (a generic OpenAI-compatible engine). On `strata` and `ds4` the function stays off with `twin_uncertain_off`, `reason: engine_logprobs_undocumented`. `twin_uncertain_logprobs: "on"` asks any engine, `"off"` asks none |
 | may it ask on **this request**? | llama.cpp's own request validation refuses `logprobs` when `stream` is true **and** the tools array is not empty, and the proxy adds its own `recall` tool to nearly every managed request. On that engine the probability fields are therefore **not** added to a streaming request that carries tools: the round streams exactly as it would with the alarm off, nothing is held back, and the alarm does not act on it. Said once per proxy as `twin_uncertain_shape_skip`. The decision belongs to the request, not to the engine: the **non-streaming** requests of the same proxy keep asking, and so do streaming requests with an empty tool list. `twin_uncertain_logprobs: "on"` does not override this one — it is a documented, unconditional refusal, not an unknown |
-| did the engine *answer*? | an answer that has text but carries no probability turns the alarm off for the process (`reason: engine_no_probs`). An engine that **refuses** the request (400, 422, 501…) does not cost the user the turn: the same round is sent again without the two fields, once. The alarm stays off only if that fieldless retry actually answers (`reason: engine_refused`); if the retry fails the same way the error was not about the fields, the alarm stays available and the attempt is journaled as `twin_uncertain_retry_failed` |
+| did the engine *answer*? | an answer that has text but carries no probability turns the alarm off for the process (`reason: engine_no_probs`). The decision to collect is derived **after** each physical round is planned, from the body really sent: a round the proxy deliberately sent without the fields — or a round whose shape changed during planning — says nothing about the engine. An engine that **refuses** the request (400, 422, 501…) does not cost the user the turn: the same round is sent again without the two fields, once. The pending decision is local to that attempt: the alarm stays off only if the fieldless retry answers **completely** (`reason: engine_refused`); a retry that fails, is cut, is cancelled or ends without a terminal choice leaves the alarm available and is journaled as `twin_uncertain_retry_failed` with its reason |
 
-Both gates are decided only once the alarm is on. A proxy whose owner never set `twin_uncertain`
-describes itself exactly as the release it is built on does: no `logprobs` field in the startup
-`engine` journal event or in `GET /v1/strata/engine`, and the `_twin_*` names the alarm uses for its
-own round metadata are not removed from an engine's response, where they may be a vendor extension.
+Neither gate is decided at startup. The capability question is asked **lazily**, on the first request
+that really speaks the protocol, and never from the configuration alone: a proxy configured with
+`twin_uncertain` but with no twin conversation describes itself exactly as the release it is built on
+does — no `logprobs` field in the startup `engine` journal event or in `GET /v1/strata/engine`, no
+`twin_uncertain_off` event, and `twin_uncertain` is never rewritten in the running configuration. The
+`_twin_*` names the alarm uses for its own round metadata are likewise not removed from an engine's
+response, where they may be a vendor extension. Gating on `twin_protocol` alone would not be enough,
+because a conversation activated earlier stays twin-enabled with an empty `twin_protocol`.
 
 Client-owned fields are not an alarm probe. If the client supplies either `logprobs` or `top_logprobs`, the
 proxy neither adds/removes those fields nor observes, holds, cancels or replaces that request on their basis.
@@ -550,7 +554,18 @@ An intervention needs all of the following, and every refusal is journaled
 4. not a round that was already final for lack of window space;
 5. the per-turn budget: at most `twin_uncertain_max_recalls` interventions (default **1**; every intervention is
    a whole regeneration, and with 1 no loop is even possible);
-6. a bm25 search over the **hidden** blocks of **this** conversation that passes its thresholds.
+6. a bm25 search over the **hidden** blocks of **this** conversation that passes its thresholds;
+7. a **single-choice** request. A request that asks for more than one completion (`n > 1`) is left exactly
+   as it is: the probability fields are not added, nothing is stripped from the response, no hold is armed
+   and no answer is replaced. The alarm examines and can only replace choice zero, and replacing a
+   multi-choice response would throw away the alternatives the client asked for. One
+   `twin_uncertain_shape_skip` event with `reason: multiple_choices` says so, once per proxy.
+
+The excerpt the alarm injects must carry the terms that **qualified** its block — the distinct, non-common
+query terms that paid for `twin_uncertain_min_terms` — in the archive text that survives the
+`twin_uncertain_piece_tokens` cut; the proxy's own truncation notice does not count as archive text. A
+ceiling of `0` means no excerpt can carry evidence, so no block is injected (it is not read as "use the
+default"). An intervention whose excerpt would not carry its own evidence is refused, not weakened.
 
 The search is the one the automatic recall already uses, with its own thresholds
 (`twin_uncertain_min_score`, `twin_uncertain_min_terms`): terms are taken from the span and from
@@ -695,8 +710,15 @@ it is written down here as the obvious next step if the latency ever matters mor
   model "you are probably wrong" without handing it the text that says so.
 - **Branch identity, not just conversation.** The hidden blocks the alarm may search are intersected with the ids
   recomputable from the **exact** messages of this request, and a persisted alarm insert is replayed only into the
-  branch that produced it (an exact-prefix fingerprint that includes the reasoning, plus the source ids,
-  revalidated before replay; `twin_uncertain_replay_refused` when it does not match). The history hash is computed
+  branch that produced it. Branch identity is the whole 256-bit digest of the exact prefix, chained message by
+  message over the canonical form **and every reasoning alias the proxy sends to the engine**
+  (`reasoning_content` and `reasoning`); each source id the insert replays is additionally pinned to the whole
+  digest of the message that produced it, because the 12-hex archive ids are display labels and do not authorize
+  on their own. The scope is the persisted **row**: the alarm's insert, the `recall` call its own message asks
+  the model to make and the result rendered from the originating branch are admitted or refused together, so a
+  descendant cannot outlive the removal of its provenance (`twin_uncertain_replay_refused`, one event per build,
+  naming the rows). The per-request index of prefix digests and source identities is built once, incrementally,
+  so validating N remembered inserts against an N-message history stays linear. The history hash is computed
   on the public history, so two branches that differ only in their reasoning share it: the conversation namespace
   alone is not a branch boundary.
 - **An incomplete round is an incomplete round.** A retry after an interrupted generation runs under the **same**
