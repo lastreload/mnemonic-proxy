@@ -57,6 +57,10 @@ against a mock engine and with short real client runs, not yet on long real sess
 - **Halogen 0.21.0** — functional compatibility verified through `--engine openai`, not a dedicated adapter or
   integration of Halogen's proprietary state APIs. Chat, text SSE, non-stream tool calls, masking + explicit
   `recall`, and a segment switch tested at 16K; [setup, evidence and limits](#halogen-via-generic-openai).
+- **Colibri 2.4.0** — functional compatibility verified through `--engine openai`, not a dedicated adapter. Chat,
+  text SSE, tool calls both non-stream **and** in SSE, masking + explicit `recall`, a real segment switch and an
+  engine restart mid-conversation, plus a short agent session; [setup, evidence and
+  limits](#colibri-via-generic-openai).
 - **Unsloth** (`unsloth run`, Unsloth Studio) — recognised as llama-server through Unsloth's API (`/props`,
   `/slots`), window read from it, API key passed with `--api-key`. No saved state: the API does not pass on slot
   save/restore. Setup in [Install](install.md#install), results in [Unsloth, measured](#unsloth-measured).
@@ -164,6 +168,100 @@ masking, not spontaneous recall or reliable retrieval on every task. The test us
 establish its entire cause. The checkpoint template and window guard were not changed to hide it. Do not assume
 universally exact token counts, including near the context limit. The tiny outputs do not support sustained
 speed claims.
+
+### Colibri via generic OpenAI
+
+**Tested 2026-12-16:** Colibri **2.4.0**, commit `3f367b9bd0b426db1856948c0df94219e1b1a0b7`, CUDA build for sm_89,
+running `Qwen3.8-Flash-Next` from a published **GSQ-RCO IQ3_XXS** GGUF (architecture `qwen4exp`, 2 shards, 75.8 GB,
+routed experts IQ2_XS/IQ2_XS/IQ4_NL) imported with `coli import --mode link`, so nothing was copied or requantized;
+mnemonic-proxy **0.3.38**, commit `3d34ec6a374286640ce79455859a7569d8fa1938`. Hardware: one RTX 4070 Ti (12 GB),
+24 CPU threads, 62 GB of RAM. A small synthetic HTTP client sent sequential Chat Completions requests, directly and
+through the proxy, and one short session was driven by a real agent CLI. The engine was started with an explicit
+`--ctx 32768` and reported `context_length: 32768`, `max_model_len: 32768` on `GET /v1/models` and
+`context_tokens: 32768`, `kv_slots: 1` on `GET /health`. This is a short functional qualification, not full Colibri
+integration, not a quality benchmark and not a long-running stability test.
+
+#### Minimal proxy setup
+
+Start with Colibri **already running** at `http://127.0.0.1:18740`, with an explicit context and **Colibri's own
+context compaction left off**: do not set `COLI_COMPACT`, and never send the `context_compaction` extension field —
+with the variable unset the server's default for a request that omits the field is `off`. Install the proxy's
+[exact-count dependencies](configuration.md#configuration) (`mnemonic-proxy[exact]`). Save this minimal
+configuration as `colibri-proxy.json`:
+
+<!-- readme-test: illustrative; config: proxy -->
+```json
+{
+  "window": 32768,
+  "template_tools_format": "openai",
+  "engine_tokenize": false,
+  "slot_save": false,
+  "autosave": false,
+  "autorestore": false,
+  "kv_archive": false
+}
+```
+
+For the tokenizer, use the model directory `coli import` writes next to the GGUF: it already contains the GGUF's
+`tokenizer.json`. The proxy's exact counting also wants a `chat_template.jinja` beside it, which the importer writes
+inside `tokenizer_config.json` instead — copy the `chat_template` string out into `chat_template.jinja` in a directory
+of your own, together with `tokenizer.json`, and point `--tokenizer` at that directory.
+
+<!-- readme-test: real-engine -->
+```sh
+mnemonic-proxy --engine openai --upstream http://127.0.0.1:18740 \
+  --host 127.0.0.1 --port 8096 --data ./colibri-data --config colibri-proxy.json \
+  --tokenizer /path/to/tokenizer-dir
+```
+
+Point the client at `http://127.0.0.1:8096/v1` and turn off its own compaction ([Agents](agents.md)). This example
+keeps the verified window/template/state settings, not the test harness's deliberately low masking thresholds. There
+is no `--engine colibri` option. The generic path does **not** discover Colibri's runtime context automatically:
+**write the window by hand** and keep it equal to (never above) the `context_length` the engine reports. In this test
+`mnemonic-proxy check` with the same engine/config/tokenizer returned `ready=true`, **exit 2 with warnings** about
+unverified loaded state and runtime context, not a clean automatic qualification; `/v1/models`, `/health` and the real
+requests supplied that separate evidence.
+
+#### Verified functions and boundaries
+
+| Function | Result on this combination |
+|---|---|
+| Chat and text SSE | PASS directly and through the proxy; real text and SSE `[DONE]` observed |
+| Tool calling, non-stream | PASS directly and through the proxy, including a named `tool_choice`: valid tool name and JSON arguments |
+| Tool calling in SSE | PASS directly and through the proxy: `tool_calls` deltas with name and complete JSON arguments, then `[DONE]` |
+| Verbatim archive, masking and explicit `recall` | PASS: 11,900 tokens masked and 11,777 actually saved (13,299 → 1,522 estimated), the archived tool output byte-for-byte identical to the original (equal SHA256), the synthetic code absent from the first upstream prompt and present only in the next round's recall result, then answered exactly |
+| Segment switch | PASS: real model-generated handoff notes (450 tokens out of a 25,942-token prompt), switch to segment 1, correct continuation |
+| Engine restart mid-conversation | PASS: the engine process was replaced (new PID, ready again after ~2 minutes) and the proxy kept answering correctly, because the client resends the history and the text archive outlives the engine. Nothing is restored: there is no saved state on this path, so the first request after a restart pays a full prefill again |
+| Short agent session | PASS: 12 requests from an agent CLI with file-reading tools over a synthetic folder, all exit 0, 22 upstream rounds, prompts 1,799–5,692 tokens, every answer factually right |
+| Automatic context discovery | Not integrated on this generic path; the configured window was checked separately against `GET /v1/models` |
+| Proxy saved state / fast restore | Not supported on the generic adapter; `slot_save` and `autosave` disabled (also `autorestore`, `kv_archive` and masking anchors) |
+| Colibri's own context compaction, isolated KV contexts (`cache_slot`), `POST /v1/systemone`, Colibri's MCP server | Not integrated or qualified by the proxy; compaction was deliberately kept off for the whole test |
+| Concurrency, long-running stability, general model quality, contexts above 32K | Not tested |
+
+The recall request **explicitly asked the model to use `recall`**. This demonstrates retrieval after actual masking,
+not spontaneous recall or reliable retrieval on every task. The test used `auto_recall=false`.
+
+**Segment switches and small windows.** A switch is not reachable at 16K with a 32,768-token window: the room a turn
+must leave is `max(response_floor, min(requested_output, default_response))` capped at a quarter of the window, i.e. at
+most 8,192 tokens, so the switch falls near 24K of prompt. The switch above was therefore exercised where it actually
+happens on this window, at about 26K.
+
+**Known counting limit:** on 33 recorded requests the proxy's local count was **always equal to or higher** than the
+engine's `usage.prompt_tokens`, never lower: from **+11** tokens on a two-message request to **+225** on a
+38-message agent turn with five tools (about 4%), the gap growing with the number of messages. On an almost-full
+single-message prompt the two agreed exactly (**29,489 = 29,489**). That is the safe direction — the window guard
+overestimates and does not overflow — but do not assume universally exact token counts on this engine.
+
+**Dependency note:** `mnemonic-proxy[exact]` asks for `tokenizers>=0.15`, and **`tokenizers` 1.0.0 removed
+`Tokenizer.encode`**: with it installed, every managed request fails with
+`proxy: AttributeError("'tokenizers.Tokenizer' object has no attribute 'encode'")`. Pin `tokenizers<1.0` until the
+constraint is tightened.
+
+**Speed, for scale only.** Cold prefill measured directly on the engine: 300 tokens in 6.2 s (48 tok/s), 6,140 in
+49.4 s (124 tok/s), 24,620 in 184.4 s (134 tok/s); decode 40.9 tok/s directly and 37.5 tok/s through the proxy on a
+371-token generation. Peak GPU memory 10,903 MiB of 12,282; the engine's resident set was 44.6 GB, of which 40 GiB is
+the page-locked expert pool. The very high prefill rates that short follow-up rounds appear to show are Colibri
+reusing the KV prefix, not prefill. These are single measurements on one host, not a benchmark.
 
 ### ds4-server
 
