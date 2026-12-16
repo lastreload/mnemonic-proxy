@@ -115,6 +115,27 @@ def loaded_contexts(up, flavor: str) -> dict[str, int] | None:
     return None
 
 
+def catalogue_contexts(up) -> dict[str, int]:
+    """Contexts a GENERIC OpenAI gateway publishes in `GET /v1/models` (`context_length`, or `max_model_len`).
+
+    This is the catalogue, not the runtime: a gateway may report a model's maximum, a preset, or a stale value, and
+    it says nothing about which model is loaded. So it is never adopted as the window on its own -- `check` reports
+    it, and refuses a configured window larger than the smallest value published. Models without a usable number
+    are left out; `{}` means the gateway publishes none.
+    """
+    ms = _get(up, "/v1/models")
+    out: dict[str, int] = {}
+    if not isinstance(ms, dict):
+        return out
+    for m in ms.get("data") or []:
+        if not isinstance(m, dict) or not isinstance(m.get("id"), str) or not m["id"]:
+            continue
+        n = _int(m.get("context_length") or m.get("max_model_len"))
+        if n > 0:
+            out[m["id"]] = n
+    return out
+
+
 def _norm(name: str) -> str:
     return name[:-7] if name.endswith(":latest") else name
 

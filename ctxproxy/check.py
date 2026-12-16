@@ -27,7 +27,7 @@ import urllib.request
 from . import engines
 from . import initconfig
 from .core import Config
-from .enginectx import NAME, loaded_contexts
+from .enginectx import NAME, catalogue_contexts, loaded_contexts
 from .savedstate import state_available
 from .upstream import Upstream
 
@@ -333,11 +333,26 @@ def run_checks(a, raw_cfg: dict, cfg: Config, live: bool = False, config_error=N
                 % (NAME[flavor], cfg.window),
                 "check the loaded model's runtime context and run check again")
     elif eng.kind == "openai":
+        # A generic gateway may publish `context_length` / `max_model_len` in its catalogue (Colibri does, with the
+        # value of its own --ctx). It is NOT proof of the runtime context of a loaded model -- a catalogue
+        # can report a model's maximum, a preset or a stale value -- so it never becomes the window by itself. It is
+        # worth reporting, and a configured window ABOVE the smallest published value is reported as a failure:
+        # whatever the number means, the gateway says no routed model is that large.
+        published = catalogue_contexts(up)
+        detail = ""
+        if published:
+            detail = "; catalogue: " + ", ".join("%s context_length=%d" % kv for kv in sorted(published.items()))
         rep.add(WARN, "context window",
-                "generic engine: runtime context unverified; proxy window=%d (%s, not a measured engine window)"
-                % (cfg.window, "configured" if "window" in explicit else "default"),
+                "generic engine: runtime context unverified; proxy window=%d (%s, not a measured engine window)%s"
+                % (cfg.window, "configured" if "window" in explicit else "default", detail),
                 "verify the runtime context of every routed model and set \"window\" no higher than the smallest; "
                 "the proxy cannot discover per-model contexts from this gateway")
+        if published and cfg.window > min(published.values()):
+            smallest = min(published.items(), key=lambda kv: kv[1])
+            rep.add(FAIL, "context window",
+                    "config window=%d > the smallest context the catalogue publishes (%s: %d): prompts would "
+                    "overflow if the catalogue is right" % (cfg.window, smallest[0], smallest[1]),
+                    "set \"window\" to %d or lower, or start the engine with a larger context" % smallest[1])
     # Report the actual startup adaptations, including explicit small-window budgets.
     probe = Config.from_dict(raw_cfg)
     for warning in engines.apply(probe, eng, None, explicit, log=None):
