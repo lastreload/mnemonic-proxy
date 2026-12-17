@@ -257,6 +257,28 @@ overestimates and does not overflow — but do not assume universally exact toke
 `proxy: AttributeError("'tokenizers.Tokenizer' object has no attribute 'encode'")`. Pin `tokenizers<1.0` until the
 constraint is tightened.
 
+**Resuming after an engine restart (engine side, not the proxy's).** The proxy keeps no state on this path, so after
+a restart the resent history is normally read in full: on this host the next turn of a 23,215-token agent conversation
+cost **202 s** before its first token. Colibri itself can shorten that. Its prefix store keeps checkpoints of a prompt
+in RAM, and with `Q38_PREFIX_DISK=1` (off by default; `Q38_PREFIX_DIR`, `Q38_PREFIX_DISK_MB`) it also writes to disk
+the ones where conversations part from a prompt — where the system prompt ends, where a message starts — keyed by the
+model's and the build's identity and checked against a SHA-256 trailer before any row is used. Measured on the same
+conversation, the same build and `--ctx 32768` with compaction off, three times each:
+
+| Next turn after | Tokens the engine read | Time to first token |
+|---|---|---|
+| a restart, default | 23,215 of 23,215 | 202 s |
+| a restart, `Q38_PREFIX_DISK=1` | 76 of 23,215 (23,139 taken from disk) | 5.2 s |
+| no restart (reference) | 37 of 23,215 (23,178 from the live state) | 0.6 s |
+
+Two boundaries. The resume point is where the conversation's last message started when the file was written, so that
+message and the answer are read again, and the point only moves on when a later prompt crosses a message start at
+least one block (256 tokens) past it: on turns carrying a 1,000-token tool result the same restart read **2,246**
+tokens (24 s), not 76. And the files are large — every position's rows plus the recurrent state, about 54 KiB per
+token: ~0.7 GB for a 10,500-token system prompt, ~1.4 GB for a 23,000-token conversation — so the default 4,096 MB
+cap holds only a few, and a directory shared by two builds is trimmed by age across both (give each build its own
+`Q38_PREFIX_DIR`). Nothing changes in the proxy: it still sends the whole conversation.
+
 **Speed, for scale only.** Cold prefill measured directly on the engine: 300 tokens in 6.2 s (48 tok/s), 6,140 in
 49.4 s (124 tok/s), 24,620 in 184.4 s (134 tok/s); decode 40.9 tok/s directly and 37.5 tok/s through the proxy on a
 371-token generation. Peak GPU memory 10,903 MiB of 12,282; the engine's resident set was 44.6 GB, of which 40 GiB is
