@@ -22,7 +22,7 @@ prompt, so the window does not fill up. They are not summarized and not thrown a
 word for word, and the model can read it back with a `recall` tool when it needs it.
 
 It is for you if you run a local model server (Strata, llama-server, Ollama, LM Studio, Unsloth, ds4-server,
-[Halogen](docs/engines.md#halogen-via-generic-openai) or
+[Halogen](docs/engines.md#halogen-via-generic-openai), [Colibri](docs/engines.md#colibri-via-generic-openai) or
 any OpenAI-compatible server) and a coding agent (Claude Code, Codex, opencode, pi, Hermes, DeepSeek Harness, Continue), and you are tired
 of auto-compaction.
 
@@ -131,7 +131,7 @@ service Internet-ready: keep it local or separately protect the network/transpor
 - [Shutdown contract](docs/shutdown.md): first Ctrl+C, active requests and SQLite safety
 - [Install and platforms](docs/install.md): Linux, macOS, Windows, WSL, a one-click launcher
 - [Agents](docs/agents.md): full setup for each agent, tested versions
-- [Engines](docs/engines.md): Strata, llama-server, ds4-server, Ollama, LM Studio, Unsloth, Halogen (generic OpenAI), saved state
+- [Engines](docs/engines.md): Strata, llama-server, ds4-server, Ollama, LM Studio, Unsloth, Halogen and Colibri (generic OpenAI), saved state
 - [Configuration](docs/configuration.md): every option, and what the automatic configuration picks
 - [How it works](docs/how-it-works.md): the long version, step by step
 - [Twin protocol v1](docs/twin-protocol.md): the compact marker dialect for models trained to work with the proxy (opt-in)
