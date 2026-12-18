@@ -359,14 +359,26 @@ class TestGenericCatalogueContext(unittest.TestCase):
         # the catalogue is reported, never adopted: detection leaves the generic engine without an n_ctx
         self.assertIsNone(engines.detect(Upstream(url), "openai").n_ctx)
 
-    def test_a_window_above_the_smallest_published_context_fails(self):
-        _, url = self.engine({"m-a": 32768, "m-b": 16384})
+    def test_a_window_above_a_single_published_context_fails(self):
+        # one model in the catalogue (a single-model server such as Colibri or vLLM): its number is the engine's
+        _, url = self.engine({"m-a": 16384})
         code, items = self.run_check(url, {"window": 32768})
         bad = [i for i in items if i["check"] == "context window" and i["status"] == "fail"]
         self.assertTrue(bad, items)
-        self.assertIn("m-b", bad[0]["evidence"])
+        self.assertIn("m-a", bad[0]["evidence"])
         self.assertIn("16384", bad[0]["fix"])
         self.assertEqual(1, code)
+
+    def test_a_multi_model_catalogue_only_warns(self):
+        # a gateway listing many models (online routers list hundreds, some with small contexts) says nothing about
+        # the model this setup will use: report the smallest, never fail on it
+        models = {"m-%03d" % i: 4096 * (1 + i % 8) for i in range(40)}
+        _, url = self.engine(models)
+        code, items = self.run_check(url, {"window": 32768})
+        window = [i for i in items if i["check"] == "context window"]
+        self.assertEqual([], [i for i in window if i["status"] == "fail"], window)
+        self.assertTrue(any("4096" in i["evidence"] and i["status"] == "warn" for i in window), window)
+        self.assertTrue(all(len(i["evidence"]) < 600 for i in window), window)   # 40 models are not all listed
 
 
 if __name__ == "__main__":
