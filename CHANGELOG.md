@@ -1,5 +1,20 @@
 # Changelog
 
+## 0.3.40 — 2026-12-18
+
+- **Colibri, via generic OpenAI.** Colibri 2.4.0 qualified through `--engine openai` with a short functional run on
+  Qwen3.8-Flash-Next: chat, text SSE, tool calls non-stream and in SSE, masking plus explicit `recall` (byte-for-byte
+  archive check), a real segment switch, an engine restart mid-conversation and a 12-request agent session. No proxy
+  saved state on this path; write `window` by hand, equal to the `context_length` Colibri reports, and keep
+  Colibri's own context compaction off. With `Q38_PREFIX_DISK=1` Colibri itself resumes a conversation after a
+  restart from its on-disk prefix checkpoints (measured: 5.2 s instead of 202 s for the next turn of a
+  23,215-token conversation). Setup, evidence and limits in `docs/engines.md`; listed in the README, the site and
+  the install table.
+- **`check` reports the context a generic gateway publishes.** When an OpenAI-compatible server lists
+  `context_length` / `max_model_len` in `/v1/models`, `check` names it (up to eight models). With a single model
+  listed, a configured window above its number fails; with several (online routers list hundreds), the smallest
+  is only a warning. The number is never adopted as the window.
+
 ## 0.3.39 — 2026-12-18
 
 - **Fix: `tokenizers` 1.0 broke every managed request.** `tokenizers` 1.0.0 (released 2026-12-15) no longer has

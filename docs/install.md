@@ -148,6 +148,7 @@ shortest Strata path is [above](#strata-in-two-commands)).
 | ds4-server | `ds4-server -m MODEL.gguf --ctx 65536 --kv-disk-dir ./kv --port 8110` | none (`--full` = `config.ds4.json`) | kept by ds4 itself |
 | Ollama, LM Studio | engine context set to 32768 (see below); `--tokenizer` recommended | none: the window is read from the engine | no (base mode) |
 | Unsloth (`unsloth run`) | `unsloth run --model MODEL --context-length 32768 --api-only -p 8888 --disable-tools` (see below); it prints an `sk-unsloth-…` API key | none: the window is read from the engine; `--upstream http://127.0.0.1:8888 --api-key sk-unsloth-…` | no (base mode) |
+| Colibri (`coli serve`) | `coli serve --model MODEL_DIR --ctx 32768`; leave Colibri's own compaction off (no `COLI_COMPACT`) | `--engine openai` plus a config with `"window"` equal to the `context_length` Colibri reports on `/v1/models` ([details](engines.md#colibri-via-generic-openai)) | no (base mode) |
 | any OpenAI-compatible (vLLM, online APIs) | — | `--engine openai-32k` at 32K (just `{"window": 32768}`); at 131072 none is needed | no (base mode) |
 
 The proxy reads the window from Strata, llama-server (`n_ctx`, per model in router mode), ds4-server (`--ctx`),

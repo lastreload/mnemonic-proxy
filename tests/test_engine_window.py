@@ -19,7 +19,7 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 from ctxproxy import check, engines  # noqa: E402
 from ctxproxy.core import Config, Journal, Store, TokenCounter  # noqa: E402
-from ctxproxy.enginectx import GENERIC_SLACK, TruncWatch, pick  # noqa: E402
+from ctxproxy.enginectx import GENERIC_SLACK, TruncWatch, catalogue_contexts, pick  # noqa: E402
 from ctxproxy.server import Proxy  # noqa: E402
 from ctxproxy.upstream import Upstream  # noqa: E402
 from tests.fake_engine import FakeEngine  # noqa: E402
@@ -311,6 +311,74 @@ class TestLMStudioCheck(Base):
         code, st, items = self.check(cfg={"window": 32768})
         self.assertIn(("context window", "fail"), st)
         self.assertTrue(any("lms load" in i.get("fix", "") for i in items if i["status"] == "fail"))
+
+
+class TestGenericCatalogueContext(unittest.TestCase):
+    """A generic gateway that publishes `context_length` in /v1/models (Colibri does): `check` reports it and
+    refuses a window above it, but the catalogue never becomes the window by itself."""
+
+    flavor = "openai_cut"        # a generic engine: no /api, no /props, no /v1/status
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory(ignore_cleanup_errors=True)
+        self.addCleanup(self.tmp.cleanup)
+
+    def engine(self, models):
+        eng = FakeEngine(flavor=self.flavor, n_ctx=32768, models=models)
+        url = eng.start()
+        self.addCleanup(eng.stop)
+        return eng, url
+
+    def run_check(self, url, cfg):
+        path = os.path.join(self.tmp.name, "cfg.json")
+        with open(path, "w") as f:
+            json.dump(cfg, f)
+        argv = ["--upstream", url, "--port", str(free_port()), "--data", os.path.join(self.tmp.name, "data"),
+                "--json", "--engine", "openai", "--config", path]
+        out = io.StringIO()
+        with redirect_stdout(out), self.assertRaises(SystemExit) as cm:
+            check.main(argv)
+        res = json.loads(out.getvalue())
+        self.assertEqual(res["exit_code"], cm.exception.code)
+        return res["exit_code"], res["checks"]
+
+    def test_catalogue_contexts_are_read(self):
+        _, url = self.engine({"m-a": 32768, "m-b": 16384})
+        self.assertEqual({"m-a": 32768, "m-b": 16384}, catalogue_contexts(Upstream(url)))
+
+    def test_a_catalogue_without_contexts_is_empty_not_an_error(self):
+        _, url = self.engine({})
+        self.assertEqual({}, catalogue_contexts(Upstream(url)))
+
+    def test_the_published_context_is_reported_and_the_window_is_not_taken_from_it(self):
+        _, url = self.engine({"m-a": 32768})
+        code, items = self.run_check(url, {"window": 32768})
+        window = [i for i in items if i["check"] == "context window"]
+        self.assertTrue(any("m-a context_length=32768" in i["evidence"] for i in window), window)
+        self.assertEqual([], [i for i in window if i["status"] == "fail"], window)
+        # the catalogue is reported, never adopted: detection leaves the generic engine without an n_ctx
+        self.assertIsNone(engines.detect(Upstream(url), "openai").n_ctx)
+
+    def test_a_window_above_a_single_published_context_fails(self):
+        # one model in the catalogue (a single-model server such as Colibri or vLLM): its number is the engine's
+        _, url = self.engine({"m-a": 16384})
+        code, items = self.run_check(url, {"window": 32768})
+        bad = [i for i in items if i["check"] == "context window" and i["status"] == "fail"]
+        self.assertTrue(bad, items)
+        self.assertIn("m-a", bad[0]["evidence"])
+        self.assertIn("16384", bad[0]["fix"])
+        self.assertEqual(1, code)
+
+    def test_a_multi_model_catalogue_only_warns(self):
+        # a gateway listing many models (online routers list hundreds, some with small contexts) says nothing about
+        # the model this setup will use: report the smallest, never fail on it
+        models = {"m-%03d" % i: 4096 * (1 + i % 8) for i in range(40)}
+        _, url = self.engine(models)
+        code, items = self.run_check(url, {"window": 32768})
+        window = [i for i in items if i["check"] == "context window"]
+        self.assertEqual([], [i for i in window if i["status"] == "fail"], window)
+        self.assertTrue(any("4096" in i["evidence"] and i["status"] == "warn" for i in window), window)
+        self.assertTrue(all(len(i["evidence"]) < 600 for i in window), window)   # 40 models are not all listed
 
 
 if __name__ == "__main__":
