@@ -233,7 +233,7 @@ requests supplied that separate evidence.
 | Segment switch | PASS: real model-generated handoff notes (450 tokens out of a 25,942-token prompt), switch to segment 1, correct continuation |
 | Engine restart mid-conversation | PASS: the engine process was replaced (new PID, ready again after ~2 minutes) and the proxy kept answering correctly, because the client resends the history and the text archive outlives the engine. Nothing is restored: there is no saved state on this path, so the first request after a restart pays a full prefill again |
 | Short agent session | PASS: 12 requests from an agent CLI with file-reading tools over a synthetic folder, all exit 0, 22 upstream rounds, prompts 1,799–5,692 tokens, every answer factually right |
-| Automatic context discovery | Not integrated on this generic path; the configured window was checked separately against `GET /v1/models` |
+| Automatic context discovery | Not adopted on this generic path: write `window` by hand. Since 0.3.40 `check` reads the `context_length` Colibri publishes on `GET /v1/models` and fails a configured window above it |
 | Proxy saved state / fast restore | Not supported on the generic adapter; `slot_save` and `autosave` disabled (also `autorestore`, `kv_archive` and masking anchors) |
 | Colibri's own context compaction, isolated KV contexts (`cache_slot`), `POST /v1/systemone`, Colibri's MCP server | Not integrated or qualified by the proxy; compaction was deliberately kept off for the whole test |
 | Concurrency, long-running stability, general model quality, contexts above 32K | Not tested |
@@ -252,10 +252,10 @@ engine's `usage.prompt_tokens`, never lower: from **+11** tokens on a two-messag
 single-message prompt the two agreed exactly (**29,489 = 29,489**). That is the safe direction — the window guard
 overestimates and does not overflow — but do not assume universally exact token counts on this engine.
 
-**Dependency note:** `mnemonic-proxy[exact]` asks for `tokenizers>=0.15`, and **`tokenizers` 1.0.0 removed
-`Tokenizer.encode`**: with it installed, every managed request fails with
-`proxy: AttributeError("'tokenizers.Tokenizer' object has no attribute 'encode'")`. Pin `tokenizers<1.0` until the
-constraint is tightened.
+**Dependency note:** **`tokenizers` 1.0.0 removed `Tokenizer.encode`**: with it installed, every managed request
+fails with `proxy: AttributeError("'tokenizers.Tokenizer' object has no attribute 'encode'")`. Since 0.3.39 the
+`[exact]` extra asks for `tokenizers>=0.15,<1.0`; an environment that already has 1.0 needs
+`pip install "tokenizers<1.0"`.
 
 **Resuming after an engine restart (engine side, not the proxy's).** The proxy keeps no state on this path, so after
 a restart the resent history is normally read in full: on this host the next turn of a 23,215-token agent conversation
