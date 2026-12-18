@@ -1,7 +1,13 @@
 # Changelog
 
-## Unreleased
+## 0.3.39 — 2026-12-18
 
+- **Fix: `tokenizers` 1.0 broke every managed request.** `tokenizers` 1.0.0 (released 2026-12-15) no longer has
+  `Tokenizer.encode`, and the `[exact]` extra asked only for `tokenizers>=0.15`, so a fresh
+  `pip install "mnemonic-proxy[exact]"` answered every managed request with HTTP 500
+  (`AttributeError: 'tokenizers.Tokenizer' object has no attribute 'encode'`; an empty SSE stream on streaming
+  requests). The extra now asks for `tokenizers>=0.15,<1.0`. An environment that already has 1.0 installed:
+  `pip install "tokenizers<1.0"`. Installs without the `[exact]` extra were not affected.
 - **Twin protocol v1 (opt-in, `twin_protocol: "v1"`).** A compact marker dialect for *twin* models — models
   trained, or fine-tuned, to work with this proxy. In place of the prose placeholder the proxy writes a
   structured line, `<|mem id=… kind=tool tok=3200 prov=tool_verified key=…,… src="read src/app.py"|>`, with
