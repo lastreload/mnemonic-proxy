@@ -26,6 +26,18 @@ It is for you if you run a local model server (Strata, llama-server, Ollama, LM 
 any OpenAI-compatible server) and a coding agent (Claude Code, Codex, opencode, pi, Hermes, DeepSeek Harness, Continue), and you are tired
 of auto-compaction.
 
+> [!TIP]
+> **What you don't need**
+> - **No database server, no vector store, no embedding model.** The archive is a SQLite file in a local data folder.
+> - **No dependencies.** Python 3.10+ and its standard library. The optional `[exact]` extra adds `tokenizers` and
+>   `jinja2` for exact token counts.
+> - **No Docker, no GPU, no cloud account, no API key** for the proxy itself. It talks only to the model server you
+>   point it at.
+> - **No patches and no retraining.** Point your agent at the proxy and turn off its own auto-compaction; give your
+>   engine a window of at least 16K.
+> - **No model to try it:** `uvx mnemonic-proxy demo` (or `pip install mnemonic-proxy`, then `mnemonic-proxy demo`)
+>   shows archive, masking and recall in about a second, without a model or a GPU.
+
 <p align="center">
   <img src="https://raw.githubusercontent.com/lastreload/mnemonic-proxy/main/docs/assets/replay.gif" alt="Replay: a question answered from three hours earlier with one recall call" width="100%">
 </p>
