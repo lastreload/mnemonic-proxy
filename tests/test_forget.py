@@ -18,7 +18,7 @@ import unittest
 from unittest.mock import patch
 import urllib.request
 
-from ctxproxy.core import Config, Journal, Store, TokenCounter
+from ctxproxy.core import Config, Journal, Manager, Store, TokenCounter, aid_for
 from ctxproxy.datalock import DataLock
 from ctxproxy.fake_engine import FakeEngine
 from ctxproxy.forget import main, schema
@@ -144,6 +144,29 @@ class TestForget(unittest.TestCase):
         self.assertEqual(st, 0, err)
         self.assertIn("re-archives the history", out)
         self.assertIn("Close/reset", out)
+
+    def test_forget_shared_row_does_not_leak_a_reused_id_into_a_pin(self):
+        # A and B share a deduplicated row. Forgetting A deletes it but must not leave B's twin membership
+        # key behind: if C later reuses the id with different raw text, B must not resolve C's text through
+        # the stale membership key and copy it into a pin.
+        def msg(raw):
+            return {"role": "assistant", "content": "", "tool_calls": [
+                {"id": "c", "type": "function", "function": {"name": "f", "arguments": raw}}]}
+        rid = aid_for(2, msg('{"x":0}'))
+        self.assertEqual(rid, aid_for(2, msg('{"x":"C-only-secret","x":0}')))
+        store = Store(str(self.data / "archive.sqlite"))
+        store.archive_many([(rid, "cA", 2, "assistant-tool-args", None, '{"x":0}', 10, 1.0),
+                            (rid, "cB", 2, "assistant-tool-args", None, '{"x":0}', 10, 1.0)], twin=True)
+        st, out, err = command(self.data, "--conv", "cA")
+        self.assertEqual(st, 0, err)
+        store.archive_many([(rid, "cC", 2, "assistant-tool-args", None,
+                            '{"x":"C-only-secret","x":0}', 10, 2.0)])
+        m = Manager(Config(), store, TokenCounter(3.5), Journal(None))
+        m.twin = "v1"
+        m._twin_pin("cB", 5, {"id": rid})
+        pins = store.pins("cB")
+        text = pins[0][2] if pins else ""
+        self.assertNotIn("C-only-secret", text)
 
     def test_unknown_id_no_changes(self):
         before = hashes(self.root)

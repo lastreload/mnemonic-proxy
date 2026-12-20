@@ -126,6 +126,16 @@ def plan(db, data, conv, slot, arc, live_roots):
     rows = {t: db.execute("SELECT count(*) FROM %s WHERE conv=?" % ident(t), (conv,)).fetchone()[0]
             for t, cols in tables.items() if "conv" in cols}
     keys = kv_keys(db, tables, conv)
+    # Membership keys are per conversation and are not part of the forgotten conv's own kv entries, but a
+    # row deleted with the conversation can still be referenced by another conversation's membership key
+    # (shared/deduplicated archive rows). Drop those stale keys too: otherwise a later conversation that
+    # reuses the id can be resolved through the stale membership and leak its text into a pin.
+    member_keys = []
+    if "kv" in tables and "archive" in tables:
+        for (rid,) in db.execute("SELECT rid FROM archive WHERE conv=?", (conv,)):
+            member_keys.extend(k for (k,) in db.execute(
+                "SELECT k FROM kv WHERE k LIKE 'twin-member:%:' || ?", (rid,)))
+        member_keys = sorted(set(member_keys))
     dropped = {t: db.execute("SELECT count(*) FROM %s" % ident(t)).fetchone()[0] for t in INDEX if t in tables}
     files = []
     if slot and Path(slot).exists():
@@ -179,8 +189,9 @@ def plan(db, data, conv, slot, arc, live_roots):
                 rewrites[owners] = json.dumps(kept, ensure_ascii=False, indent=0).encode("utf-8")
     if not (sum(rows.values()) or keys or any(p not in garbage for p in files) or jrows or rewrites):
         raise ValueError("conversation not found: %s" % conv)
-    return dict(rows=rows, keys=keys, dropped=dropped, files=files, manifests=manifests, garbage=garbage,
-                journal=journal, journal_rows=jrows, journal_bytes=jbytes, rewrites=rewrites)
+    return dict(rows=rows, keys=keys, member_keys=member_keys, dropped=dropped, files=files,
+                manifests=manifests, garbage=garbage, journal=journal, journal_rows=jrows,
+                journal_bytes=jbytes, rewrites=rewrites)
 
 
 @contextmanager
@@ -204,6 +215,9 @@ def report(p, conv, dry_run):
     for t, n in sorted(p["rows"].items()):
         print("  table %s: %d rows%s" % (t, n, " (conversation match; full index dropped below)" if t in INDEX else ""))
     print("  kv: %d entries (%s)" % (len(p["keys"]), ", ".join(p["keys"]) or "none"))
+    if p.get("member_keys"):
+        print("  stale twin membership keys for the deleted rows: %d (%s)" %
+              (len(p["member_keys"]), ", ".join(p["member_keys"])))
     print("  structured recall index: drop %s (rebuilt lazily for surviving conversations)" %
           (", ".join("%s=%d rows" % x for x in p["dropped"].items()) or "none"))
     for path in p["files"]:
@@ -225,7 +239,8 @@ def apply(dbpath, p, conv, arc):
         with db:
             for table in p["rows"]:
                 db.execute("DELETE FROM %s WHERE conv=?" % ident(table), (conv,))
-            db.executemany("DELETE FROM kv WHERE k=?", [(k,) for k in p["keys"]])
+            db.executemany("DELETE FROM kv WHERE k=?",
+                           [(k,) for k in p["keys"] + p.get("member_keys", [])])
             for table in p["dropped"]:
                 db.execute("DROP TABLE %s" % ident(table))
             if "archive_fts" in schema(db):
