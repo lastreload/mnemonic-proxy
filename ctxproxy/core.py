@@ -3160,9 +3160,24 @@ class Manager:
         # limiti divergevano e l'indizio automatico poteva citare un id che il recall chiamato subito dopo
         # dal modello rifiutava. Un solo ambito, un solo limite.
         auto_idx = max((k for k, m in enumerate(msgs) if is_human_user(m)), default=None)
-        cands = self.auto_candidates(conv, terms, hidden, already, auto_idx)
+        cands = self.auto_candidates(conv, terms, hidden, already, auto_idx) if cfg.auto_recall else []
         room = cfg.window - cfg.reserve - resp - est - 64
         budget = min(cfg.auto_recall_max_tokens, max(0, room))
+        # Exact identifier named by the user, present only in the hidden archive. Tried FIRST because it
+        # answers a literal request; it falls through to the bm25 path below when it finds nothing. With the
+        # "utente" trigger the last message is the human one, so `i` is the same limit as `auto_idx`.
+        if cfg.auto_recall_exact and trig == "utente":
+            xbudget = min(cfg.auto_recall_exact_max_tokens, max(0, room))
+            text, xchosen, idents = self._auto_exact(conv, msgs, i, hidden, already, xbudget)
+            if xchosen or not cfg.auto_recall:
+                used = self.tc.count(text) if xchosen else 0
+                self.store.add_insert(key, conv, [{"role": "user", "content": text}] if xchosen else [],
+                                      rh=raw_fp(msgs[:i + 1]), scoped=bool(self.twin))
+                return self.journal.log("auto_recall", conv=conv, trigger=trig, index=i, mode="exact",
+                                        idents=idents[:8], injected=len(xchosen), hidden=len(hidden),
+                                        tokens=used, pieces=xchosen, budget=xbudget,
+                                        ms=round((time.time() - t0) * 1000, 1), max_idx=auto_idx,
+                                        last_user=user[:300])
         if cfg.auto_recall_hint:
             text, chosen = self.auto_hint(cands, terms)
             used = self.tc.count(text) if chosen else 0

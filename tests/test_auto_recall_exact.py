@@ -63,6 +63,18 @@ class TestOffByDefault(unittest.TestCase):
         self.assertNotEqual((ev or {}).get("mode"), "exact")
 
 
+    def test_with_the_option_on_the_request_path_uses_the_exact_preload(self):
+        """End to end through `_auto_recall`, not only `_auto_exact`: a lost call site must fail here."""
+        rows = [("r000000000001", 2, "tool", "read", "LOG_RETENTION_DAYS=317\n" + "pad\n" * 40)]
+        m = _mgr(_store(rows), auto_recall_exact=True, auto_recall=False)
+        msgs = _msgs("What was LOG_RETENTION_DAYS in that file?")
+        hs = ["h%d" % i for i in range(len(msgs))]
+        m._hidden_rids = lambda *a: {"r000000000001"}
+        ev = m._auto_recall("c1", msgs, hs, 0, [], 10, 512)
+        self.assertEqual((ev or {}).get("mode"), "exact", ev)
+        self.assertEqual(ev.get("injected"), 1, ev)
+
+
 class TestTrigger(unittest.TestCase):
     """What makes the preload fire, and what must leave it inert."""
 
