@@ -22,12 +22,13 @@ import json
 import os
 import sys
 import tempfile
+import time
 import unittest
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 from ctxproxy.core import (Config, Journal, Manager, Store, TokenCounter, aid_for, raw_fp,  # noqa: E402
-                           content_text, is_human_user, rid_for)
+                           args_text, content_text, is_human_user, rid_for)
 
 SYSTEM_A = {"role": "system", "content": "You are agent ALPHA. " * 20}
 SYSTEM_B = {"role": "system", "content": "You are agent BETA. " * 20}
@@ -661,25 +662,35 @@ class TestHeadersStayInScope(Base):
         self.assertIn("LIVE-REASONING", out, out[:300])
 
 
-if __name__ == "__main__":
-    unittest.main()
-
 class TestArgumentsIdRawText(unittest.TestCase):
-    """L'id degli argomenti deve derivare dal testo originale, non dal JSON canonico.
+    """L'id canonico è condiviso dal testo canonico; se il testo originale differisce (chiavi duplicate),
+    la conversazione non deve riusare la riga del proprietario canonico: usa una riga propria."""
 
-    Due chiamate con lo stesso JSON canonico ma testo diverso (chiavi duplicate) producono lo stesso
-    id con la forma vecchia: la riga della prima conversazione verrebbe riusata per l'altra.
-    """
-
-    def test_arguments_id_uses_exact_raw_text(self):
+    def test_mismatched_raw_does_not_reuse_the_canonical_row(self):
+        st = Store(":memory:")
+        mgr = Manager(Config.from_dict({"window": 131072, "mask_trigger": 12000, "mask_target": 6000,
+                                       "keep_recent_tokens": 3000, "min_mask_tokens": 200,
+                                       "prompt_language": "en"}),
+                      st, TokenCounter(3.5), Journal(None))
+        i = 2
         def msg(args):
             return {"role": "assistant", "content": "", "tool_calls": [
                 {"id": "c1", "type": "function",
                  "function": {"name": "f", "arguments": args}}]}
+        a = msg('{"path":"/tmp/x.py","secret": "A-ONLY-ARG-SECRET","secret":""}')
+        b = msg('{"path":"/tmp/x.py","secret":""}')
+        canon = aid_for(i, a)
+        self.assertEqual(mgr.args_id("cA", i, a), canon, "il proprietario mantiene l'id canonico")
+        st.archive_many([(canon, "cA", i, "assistant-tool-args", None, args_text(a),
+                         mgr.tc.count(args_text(a)), time.time())])
+        self.assertIn("A-ONLY-ARG-SECRET", content_text(st.get(canon, "cA")[5]))
+        bid = mgr.args_id("cB", i, b)
+        self.assertNotEqual(bid, canon, "il testo originale diverso non deve riusare la riga canonica")
+        st.archive_many([(bid, "cB", i, "assistant-tool-args", None, args_text(b),
+                         mgr.tc.count(args_text(b)), time.time())])
+        self.assertNotIn("A-ONLY-ARG-SECRET", content_text(st.get(bid, "cB")[5]))
+        self.assertIn("secret", content_text(st.get(bid, "cB")[5]))
+        st.db.close()
 
-        a = msg('{"private":"A-ONLY-SECRET","private":""}')
-        b = msg('{"private":""}')
-        self.assertNotEqual(aid_for(2, a), aid_for(2, b),
-                            "lo stesso JSON canonico con testo diverso deve avere id diversi")
-        self.assertEqual(aid_for(2, a), aid_for(2, json.loads(json.dumps(a))),
-                         "lo stesso testo originale deve avere lo stesso id")
+if __name__ == "__main__":
+    unittest.main()

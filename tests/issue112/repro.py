@@ -15,7 +15,7 @@ os.environ.setdefault('TMPDIR', str(OUT / 'scratch'))
 Path(os.environ['TMPDIR']).mkdir(parents=True, exist_ok=True)
 tempfile.tempdir = os.environ['TMPDIR']
 sys.path.insert(0, str(REPO))
-from ctxproxy.core import Config, Journal, Store, TokenCounter, NOTES_MARK_EN, AUTO_SUFFIX, chain, rid_for
+from ctxproxy.core import Config, Journal, Store, TokenCounter, NOTES_MARK_EN, AUTO_SUFFIX, chain, rid_for, raw_fp
 from ctxproxy.server import Proxy
 from ctxproxy.upstream import Upstream
 from ctxproxy.fake_engine import FakeEngine, render
@@ -202,7 +202,8 @@ class Notes(unittest.TestCase):
         conv, _ = self.proxy.store.find_conv(hs)
         self.assertTrue(conv)
         self.proxy.store.add_insert(hs[-1]+AUTO_SUFFIX,conv,
-            [{'role':'user','content':'[context manager: automatic recall] '+TIMER}])
+            [{'role':'user','content':'[context manager: automatic recall] '+TIMER}],
+            rh=raw_fp(h))
         with_insert = self.send(h)
         self.assertEqual(text_count(with_insert,TIMER),2)
         # un inserto di un'ALTRA conversazione con lo stesso hash non viene reinserito

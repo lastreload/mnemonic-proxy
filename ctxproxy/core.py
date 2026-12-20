@@ -525,13 +525,8 @@ AUTO_SUFFIX = ":auto"
 
 
 def aid_for(idx: int, m: dict) -> str:
-    """id d'archivio degli argomenti delle tool call di un messaggio assistant.
-
-    L'id deriva dal testo originale degli argomenti (`args_text`), non dalla sua forma canonica:
-    due chiamate con lo stesso JSON canonico ma testo diverso (chiavi duplicate, spazi) restano
-    record distinti, altrimenti la riga della prima conversazione sarebbe riusata per l'altra.
-    """
-    return "a" + H("args", str(idx), args_text(m))[:12]
+    """id d'archivio degli argomenti delle tool call di un messaggio assistant."""
+    return "a" + H("args", str(idx), canon(m))[:12]
 
 
 def raw_fp(msgs: list) -> str:
@@ -2074,7 +2069,7 @@ class Manager:
             if m.get("role") == "assistant":
                 calls.update(call_info(msgs[i]))
                 if m.get("tool_calls"):
-                    a_id = aid_for(i, msgs[i])
+                    a_id = self.args_id(conv, i, msgs[i])
                     call_aid.update({c.get("id"): a_id for c in m["tool_calls"]})
             dk = masks.get(hs[i] + DROP_SUFFIX)
             if dk and is_human_user(m):
@@ -2433,7 +2428,7 @@ class Manager:
         rows += [(tid_for(i, m), conv, i, "assistant-reasoning", None, m["reasoning_content"],
                   self.tc.count(m["reasoning_content"]), now)
                  for i, m in enumerate(msgs) if m.get("role") == "assistant" and m.get("reasoning_content")]
-        rows += [(aid_for(i, m), conv, i, "assistant-tool-args", None, args_text(m), self.tc.count(args_text(m)), now)
+        rows += [(self.args_id(conv, i, m), conv, i, "assistant-tool-args", None, args_text(m), self.tc.count(args_text(m)), now)
                  for i, m in enumerate(msgs) if m.get("role") == "assistant" and m.get("tool_calls")]
         self.store.archive_many(rows, twin=bool(self.twin))
         # 0.3.24: la catena della richiesta IN CORSO (vedi chain_ok). Esclusa la domanda corrente, che il modello
@@ -4272,6 +4267,28 @@ class Manager:
                 meta.append({"rid": rid2, "idx": idx, "rank": rank, "tokens": tokens, "chars": len(s),
                              "offset": a0, "exact": is_exact, **({"cut": True} if was_cut else {})})
         return "\n".join(out)
+
+    def args_id(self, conv: str, i: int, m: dict) -> str:
+        """Id della riga degli argomenti del messaggio i di conv.
+
+        L'id canonico è condiviso da messaggi che canonicalizzano uguale ma hanno testo diverso
+        (chiavi duplicate): la riga della prima conversazione non va riusata per l'altra. Se la riga
+        canonica esiste con un altro testo (o in un'altra conversazione), questa conversazione usa
+        un id derivato dal testo originale, così il suo prompt contiene i suoi argomenti e non quelli
+        del proprietario canonico. Il proprietario (primo inserimento) mantiene l'id canonico.
+        Il chiamante inserisce la riga con questo id (il batch insert lo fa).
+        """
+        canon = aid_for(i, m)
+        raw = args_text(m)
+        row = self.store.get(canon)
+        if row is not None:
+            # Same raw text (even in another conversation): the canonical row carries the same
+            # content, so reusing it is safe and keeps the released behaviour for genuine ties.
+            # Different raw text: the canonical row is another message's arguments, never reuse it.
+            if content_text(row[5]) == raw:
+                return canon
+            return "a" + H("argsraw", str(i), raw)[:12]
+        return canon
 
     def remember_internal(self, conv: str, h_last: str, msgs: list, strip_content: str = "",
                           strip_reasoning: str = "", raw: list | None = None) -> None:
