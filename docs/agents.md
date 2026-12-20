@@ -57,6 +57,67 @@ compaction:
 Then `omp --model mnemonic/qwen3.8-flash-next-iq3_xxs`. If you use extensions that also shorten tool output (for
 example SoL-Pi's ObservationPack), we have not tested them together with the proxy.
 
+## OpenClaw (OpenAI Compatibles)
+
+Point OpenClaw's custom provider at `http://127.0.0.1:8096/v1` with `api: "openai-completions"` (the
+default for a custom provider that has a `baseUrl`). Example (JSON5):
+
+```json5
+{
+  models: {
+    mode: "merge",
+    providers: {
+      local: {
+        baseUrl: "http://127.0.0.1:8096/v1",
+        apiKey: "sk-local",
+        api: "openai-completions",
+        timeoutSeconds: 600,
+        models: [
+          {
+            id: "<model-id>",
+            name: "Local via mnemonic-proxy",
+            reasoning: true,
+            input: ["text"],
+            contextWindow: <engine window>,
+            maxTokens: 8192
+          }
+        ]
+      }
+    }
+  },
+  agents: {
+    defaults: {
+      model: { primary: "local/<model-id>" }
+    }
+  }
+}
+```
+
+Turn off OpenClaw's own context management so only the proxy manages the window:
+
+```json5
+{
+  agents: {
+    defaults: {
+      compaction: { enabled: false, idle: false },
+      contextPruning: { mode: "off" }
+    }
+  }
+}
+```
+
+`compaction.enabled: false` stops the embedded auto-compaction before an oversized request (manual
+`/compact` and overflow recovery stay available); `compaction.idle: false` disables idle compaction;
+`contextPruning.mode: "off"` disables cache-TTL pruning. With these set, the proxy journal shows no
+compaction events: one context manager only.
+
+Tested with OpenClaw 2026.12.16 and mnemonic-proxy 0.3.40: the two-tool smoke test from the docs
+(`catalog.json` -> `rec-41.json` -> value) returns the expected value with two `read` calls and no
+failures, and a long session shows masking, segment switches and `recall`. The proxy injects the
+`recall` tool; no client-side tool registration is needed. Saved engine state is optional: with
+llama.cpp it requires `--slot-save-path` plus a `slot_dir` in the proxy config; without it the proxy
+still masks and serves recall from the archive.
+
 ## opencode (Chat Completions)
 
 Tested with opencode **1.19.5** on Strata: one 1 h 32 min session, 554 requests, 51 masks, 44 `recall` calls of
