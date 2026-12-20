@@ -36,8 +36,31 @@ def hashes(root):
 
 def command(data, *args):
     out, err = io.StringIO(), io.StringIO()
+    # On Windows the in-process CLI can leave its Store open, blocking the temp-dir cleanup at
+    # teardown. Close only connections opened during the call (the test's own Store predates it).
+    import gc
+    import sqlite3
+    target = str(Path(data) / "archive.sqlite")
+
+    def open_conns():
+        found = set()
+        for obj in gc.get_objects():
+            if isinstance(obj, sqlite3.Connection):
+                try:
+                    if any(row[2] == target for row in obj.execute("PRAGMA database_list").fetchall()):
+                        found.add(obj)
+                except Exception:
+                    pass
+        return found
+
+    before = open_conns()
     with redirect_stdout(out), redirect_stderr(err):
         status = main(["--data", str(data), *args])
+    for conn in open_conns() - before:
+        try:
+            conn.close()
+        except Exception:
+            pass
     return status, out.getvalue(), err.getvalue()
 
 
