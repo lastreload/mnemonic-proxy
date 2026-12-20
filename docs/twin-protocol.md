@@ -468,21 +468,18 @@ conversation choice, not a per-request toggle. See the proof qualifications belo
 
 ### What the protocol deliberately does not change
 
-Off means the released behavior, not a better behavior. Three pre-existing defects of 0.3.38 therefore stay
-exactly as they are, because changing them would be a change of the released product under the guise of
-adding an optional protocol:
+Off means the released behavior for what this protocol does not touch. One pre-existing defect of 0.3.38
+remains here and is not changed by this protocol: an ordinary mask is keyed by the fingerprint of the
+block, so it applies wherever that block appears.
 
-- recall by id falls back to the whole archive when the id is not a block of the current conversation;
-- a persisted insert is keyed by the fingerprint of its text, so two conversations whose first request is
-  identical share it;
-- an ordinary mask is keyed by the fingerprint of the block, so it applies wherever that block appears.
-
-With the protocol ON all three are scoped to the conversation: recall by id refuses a foreign id, and
-both persisted inserts and ordinary masks use per-conversation keys. The protocol's own marks also stay
-within their conversation. The
-equality with the release is pinned down by tests, so repairing the released behavior stays a deliberate
-decision instead of arriving as drift. The archive's extension tables are created at activation, never by
-opening a store, so with the protocol off the SQLite schema is the released one.
+The other two defects that used to be listed as unchanged are fixed for every mode by PR #122 (the single
+recall scope and the per-conversation insert key), not by this protocol: recall by id no longer falls
+back to the whole archive, and a persisted insert is no longer shared between conversations with the same
+prefix. With the protocol ON all three were already scoped to the conversation; now OFF scopes the first
+two as well. The equality with the release is pinned down by tests for the prompt of the conversation that
+owns the block; the cross-conversation reads are a deliberate repair (PR #122), not drift. The archive's
+extension tables are created at activation, never by opening a store, so with the protocol off the SQLite
+schema is the released one.
 
 ## Options
 

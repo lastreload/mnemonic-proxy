@@ -27,7 +27,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 from . import answerfix, compat
 from .core import (LEGACY_RECALL_NAME, RECALL_NAME, TWIN_RENDERED, Config, Journal, Manager, Store, TokenCounter,
-                   TwinRefused, content_text, is_human_user)
+                   TwinRefused, content_text, is_human_user, mark_outcome)
 from .nativetools import GRAMMAR_KEY
 from .lifecycle import Lifecycle, STOP_BODY, StoppingError, managed, managed_chat
 from .paging import guard_msg, is_guarded, receipt_contaminated
@@ -642,10 +642,12 @@ class Proxy:
                     continue
                 src = None
                 note = None
+                rinfo: dict = {"max_idx": last_user}
                 if rnd >= self.cfg.max_recall_rounds:
                     # ultimo giro: niente nuova ricerca, il modello deve rispondere con ciò che ha (G3). With the guard
                     # on this round is already final (0.3.5): only the guard-off path gets here.
                     out = (LIMIT_MSG if p.lang == "it" else LIMIT_MSG_EN).replace("{rn}", p.recall_name)
+                    rinfo["outcome"] = "empty"
                 elif guard_on:
                     limit = None
                     if batch_left and c in batch_calls:
@@ -653,14 +655,15 @@ class Proxy:
                                                        st, batch_left)
                         batch_left -= 1
                     out = self.mgr.recall(p.conv, a, max_idx=last_user, meta=meta,
-                                          max_tokens=self.cfg.recall_max_tokens if limit is None else limit)
+                                          max_tokens=self.cfg.recall_max_tokens if limit is None else limit,
+                                          info=rinfo)
                     got = self._fit_result(p, phys0, loop, new, body, rnd, floor, lu_full, a, out, meta,
-                                           last_user, st, result_limit=limit)
+                                           last_user, st, result_limit=limit, info=rinfo)
                     if got is None:
                         continue                  # not even the "no room" notice fits: the call leaves the group
                     out, src, note = got
                 else:
-                    out = self.mgr.recall(p.conv, a, max_idx=last_user, meta=meta)
+                    out = self.mgr.recall(p.conv, a, max_idx=last_user, meta=meta, info=rinfo)
                     # ricontrollo del budget: il risultato non deve far uscire il prompt dalla finestra
                     resp_budget = int(body.get("max_tokens") or self.cfg.default_response)
                     room = self.cfg.window - self.cfg.reserve - resp_budget \
@@ -680,7 +683,8 @@ class Proxy:
                         # selettore foglia: si rifà la scelta dentro lo spazio rimasto (cornice e coda comprese),
                         # togliendo i blocchi meno pertinenti invece di tagliare il testo a metà
                         meta.clear()
-                        out = self.mgr.recall(p.conv, a, max_idx=last_user, meta=meta, max_tokens=max(room, 0))
+                        out = self.mgr.recall(p.conv, a, max_idx=last_user, meta=meta, max_tokens=max(room, 0),
+                                              info=rinfo)
                         need = self.tc.count(out)
                     if need > max(room, 0):
                         out = self.mgr.fit_tokens(out, max(room, 0), exact=self.cfg.recall_leaf_select)
@@ -694,6 +698,7 @@ class Proxy:
                 done.append(c)
                 rec = self.journal.log("recall", conv=p.conv, req=rid_req, round=rnd, last_user=lu_text,
                                        args=a, results=meta, chars=len(out), tokens=self.tc.count(out),
+                                       outcome=rinfo.get("outcome"), max_idx=rinfo.get("max_idx"),
                                        ms=round((time.time() - ts) * 1000, 2))
                 recalls.append({k: rec[k] for k in ("args", "tokens")})
                 recall_logs.append((rec, out))
@@ -749,7 +754,7 @@ class Proxy:
             if emit:
                 self._emit_delta(emit, stream_state, resp, {"content": notice})
         if internal and p.hs:
-            self.mgr.remember_internal(p.conv, p.hs[-1], internal, "".join(strip_c), "".join(strip_r))
+            self.mgr.remember_internal(p.conv, p.hs[-1], internal, "".join(strip_c), "".join(strip_r), raw=msgs_c)
         # Twin protocol v1: the marks of the answer just produced are applied NOW, at the index the message
         # will occupy in the client's history, so they work even when twin_strip_marks removes them from the
         # copy the client gets back. Idempotent: the next request's history scan finds them already applied.
@@ -1191,7 +1196,7 @@ class Proxy:
         return cap
 
     def _fit_result(self, p, phys0, loop, new, body, rnd, floor, question, a, out, meta, last_user, state=None,
-                    result_limit=None):
+                    result_limit=None, info=None):
         """A recall result never takes the room the answer floor (and the closing note) needs (0.3.5):
         cap = W - margin - F - note - P(with an empty result). If the result does not fit, only verified copies and
         finished reasoning (this round's too) are removed, up to what the result needs; then the leaf selector
@@ -1209,7 +1214,7 @@ class Proxy:
         # Retry id paging (and the optional leaf selector) in the actual remaining window budget.
         if cap >= NOTICE_MIN:
             meta.clear()
-            out = self.mgr.recall(p.conv, a, max_idx=last_user, meta=meta, max_tokens=cap)
+            out = self.mgr.recall(p.conv, a, max_idx=last_user, meta=meta, max_tokens=cap, info=info)
             need = self.tc.count(out)
             if need <= cap:
                 return out, sources_from_meta(meta), None
@@ -1222,6 +1227,8 @@ class Proxy:
         meta.clear()
         st.close("no_room_for_result")
         notice = (NO_ROOM_IT if p.lang == "it" else NO_ROOM_EN).format(rn=p.recall_name, n=need)
+        # il modello non riceve nessun testo d'archivio: per il giornale questo recall non ha dato risultati
+        mark_outcome(info, "empty")
         self.journal.log("recall_no_room", conv=p.conv, round=rnd, cap=cap, need=need,
                          notice=self.tc.count(notice) <= cap)
         if self.tc.count(notice) > cap:

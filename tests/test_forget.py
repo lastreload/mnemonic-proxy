@@ -18,7 +18,7 @@ import unittest
 from unittest.mock import patch
 import urllib.request
 
-from ctxproxy.core import Config, Journal, Store, TokenCounter
+from ctxproxy.core import Config, Journal, Manager, Store, TokenCounter, aid_for
 from ctxproxy.datalock import DataLock
 from ctxproxy.fake_engine import FakeEngine
 from ctxproxy.forget import main, schema
@@ -36,8 +36,31 @@ def hashes(root):
 
 def command(data, *args):
     out, err = io.StringIO(), io.StringIO()
+    # On Windows the in-process CLI can leave its Store open, blocking the temp-dir cleanup at
+    # teardown. Close only connections opened during the call (the test's own Store predates it).
+    import gc
+    import sqlite3
+    target = str(Path(data) / "archive.sqlite")
+
+    def open_conns():
+        found = set()
+        for obj in gc.get_objects():
+            if isinstance(obj, sqlite3.Connection):
+                try:
+                    if any(row[2] == target for row in obj.execute("PRAGMA database_list").fetchall()):
+                        found.add(obj)
+                except Exception:
+                    pass
+        return found
+
+    before = open_conns()
     with redirect_stdout(out), redirect_stderr(err):
         status = main(["--data", str(data), *args])
+    for conn in open_conns() - before:
+        try:
+            conn.close()
+        except Exception:
+            pass
     return status, out.getvalue(), err.getvalue()
 
 
@@ -57,6 +80,7 @@ class TestForget(unittest.TestCase):
         self.config = self.root / "config.json"
         self.config.write_text(json.dumps({"slot_dir": str(self.slot), "kv_archive_dir": str(self.archive)}))
         store = Store(str(self.data / "archive.sqlite"))
+        self.addCleanup(store.db.close)
         db = store.db
         for c in ("c1", "c10"):
             store.archive_many([("rid" + c, c, 0, "tool", "bash", "secretword" + c, 7, 10.0)])
@@ -136,6 +160,146 @@ class TestForget(unittest.TestCase):
         self.assertEqual(json.loads((self.data / "router-slot-models.json").read_bytes()), {"c10-seg0-A.bin": {"model": "b"}})
         self.assertEqual((self.data / "journal.jsonl").read_bytes(), b'{"conv": "c10", "event": "request"}\n')
         self.assertNotIn(b"secretwordc1\x00", (self.data / "archive.sqlite").read_bytes())
+
+    def test_warning_about_a_continuing_agent_session(self):
+        # The deletion is real, but the client's own copy is outside the archive: a session that keeps
+        # running with the same conversation id re-sends the history and the proxy archives it again.
+        st, out, err = self.run_forget("--conv", "c1")
+        self.assertEqual(st, 0, err)
+        self.assertIn("re-archives the history", out)
+        self.assertIn("Close/reset", out)
+
+    def test_forget_shared_row_does_not_leak_a_reused_id_into_a_pin(self):
+        # A and B share a deduplicated row. Forgetting A deletes it but must not leave B's twin membership
+        # key behind: if C later reuses the id with different raw text, B must not resolve C's text through
+        # the stale membership key and copy it into a pin.
+        def msg(raw):
+            return {"role": "assistant", "content": "", "tool_calls": [
+                {"id": "c", "type": "function", "function": {"name": "f", "arguments": raw}}]}
+        rid = aid_for(2, msg('{"x":0}'))
+        self.assertEqual(rid, aid_for(2, msg('{"x":"C-only-secret","x":0}')))
+        store = Store(str(self.data / "archive.sqlite"))
+        self.addCleanup(store.db.close)
+        store.archive_many([(rid, "cA", 2, "assistant-tool-args", None, '{"x":0}', 10, 1.0),
+                            (rid, "cB", 2, "assistant-tool-args", None, '{"x":0}', 10, 1.0)], twin=True)
+        st, out, err = command(self.data, "--conv", "cA")
+        self.assertEqual(st, 0, err)
+        store.archive_many([(rid, "cC", 2, "assistant-tool-args", None,
+                            '{"x":"C-only-secret","x":0}', 10, 2.0)])
+        m = Manager(Config(), store, TokenCounter(3.5), Journal(None))
+        m.twin = "v1"
+        m._twin_pin("cB", 5, {"id": rid})
+        pins = store.pins("cB")
+        text = pins[0][2] if pins else ""
+        self.assertNotIn("C-only-secret", text)
+
+    def test_forget_second_owner_does_not_leave_a_stale_membership_key(self):
+        # A owns a row shared with B; B is forgotten. The row (owned by A) survives, but B's membership
+        # key must go too: a later request reusing B's conversation id must not resolve A's copy through it.
+        def msg(raw):
+            return {"role": "assistant", "content": "", "tool_calls": [
+                {"id": "c", "type": "function", "function": {"name": "f", "arguments": raw}}]}
+        rid = aid_for(2, msg('{"x":0}'))
+        store = Store(str(self.data / "archive.sqlite"))
+        self.addCleanup(store.db.close)
+        store.archive_many([(rid, "cA", 2, "assistant-tool-args", None, "B-shared-text", 10, 1.0),
+                            (rid, "cB", 2, "assistant-tool-args", None, "B-shared-text", 10, 1.0)], twin=True)
+        store.add_chain("cB", ["hB"])
+        st, out, err = command(self.data, "--conv", "cB")
+        self.assertEqual(st, 0, err)
+        # A's copy survives (it is not the forgotten conversation)
+        self.assertIsNotNone(store.get(rid, "cA"))
+        m = Manager(Config(), store, TokenCounter(3.5), Journal(None))
+        m.twin = "v1"
+        m._twin_pin("cB", 5, {"id": rid})
+        pins = store.pins("cB")
+        text = pins[0][2] if pins else ""
+        self.assertNotIn("B-shared-text", text)
+
+    def test_forget_clears_an_orphan_second_owner_membership_key(self):
+        # B exists only as a second owner's twin membership key (no rows/chains); a retry must find
+        # it through the key and clean it instead of raising "conversation not found".
+        st = Store(str(self.data / "archive.sqlite"))
+        try:
+            rid = aid_for(2, {"x": 0})
+            st.archive_many([(rid, "cA", 2, "user", None, "A-ONLY-SECRET", 10, 1.0)], twin=False)
+            st.db.execute("INSERT INTO kv(k,v) VALUES(?,?)", ("twin-member:cB:" + rid, "1"))
+        finally:
+            st.db.close()
+        st, out, err = command(self.data, "--conv", "cB")
+        self.assertEqual(st, 0, err)
+        st = Store(str(self.data / "archive.sqlite"))
+        try:
+            n = st.db.execute("SELECT count(*) FROM kv WHERE k=?", ("twin-member:cB:" + rid,)).fetchone()[0]
+            self.assertEqual(n, 0)
+        finally:
+            st.db.close()
+
+    def test_forget_retry_prunes_a_partial_first_owner_membership_key(self):
+        # An older release deleted the first owner's row but left the second owner's key; a retry
+        # must find the conversation through the stale key and prune it.
+        st = Store(str(self.data / "archive.sqlite"))
+        try:
+            rid = aid_for(2, {"x": 0})
+            st.archive_many([(rid, "cA", 2, "user", None, "A-ONLY-SECRET", 10, 1.0),
+                             (rid, "cB", 2, "user", None, "A-ONLY-SECRET", 10, 1.0)], twin=True)
+            st.db.execute("DELETE FROM archive WHERE rid=?", (rid,))
+        finally:
+            st.db.close()
+        st, out, err = command(self.data, "--conv", "cA")
+        self.assertEqual(st, 0, err)
+        st = Store(str(self.data / "archive.sqlite"))
+        try:
+            n = st.db.execute("SELECT count(*) FROM kv WHERE k=?", ("twin-member:cB:" + rid,)).fetchone()[0]
+            self.assertEqual(n, 0)
+        finally:
+            st.db.close()
+
+    def test_reuse_with_new_text_invalidates_a_stale_membership_key(self):
+        # Older partial state: A's row deleted, B's key remains. C archives the same rid with new
+        # text; B must not resolve C's row through the stale key.
+        st = Store(str(self.data / "archive.sqlite"))
+        try:
+            rid = aid_for(2, {"x": 0})
+            st.archive_many([(rid, "cA", 2, "user", None, "A-ONLY-SECRET", 10, 1.0),
+                             (rid, "cB", 2, "user", None, "A-ONLY-SECRET", 10, 1.0)], twin=True)
+            st.db.execute("DELETE FROM archive WHERE rid=?", (rid,))
+            st.archive_many([(rid, "cC", 2, "user", None, "C-ONLY-SECRET", 10, 1.0)], twin=True)
+        finally:
+            st.db.close()
+        st = Store(str(self.data / "archive.sqlite"))
+        try:
+            m = Manager(Config(), st, TokenCounter(3.5), Journal(None))
+            m.twin = "v1"
+            m._twin_pin("cB", 5, {"id": rid})
+            pins = st.pins("cB")
+            text = pins[0][2] if pins else ""
+            self.assertNotIn("C-ONLY-SECRET", text)
+        finally:
+            st.db.close()
+
+    def test_reuse_in_off_mode_invalidates_a_stale_membership_key(self):
+        # C archives the same rid with the twin protocol off after a partial forget left B's key;
+        # the stale-key drop runs for a new rid in any mode, so B must not resolve C's row.
+        st = Store(str(self.data / "archive.sqlite"))
+        try:
+            rid = aid_for(2, {"x": 0})
+            st.archive_many([(rid, "cA", 2, "user", None, "A-ONLY-SECRET", 10, 1.0),
+                             (rid, "cB", 2, "user", None, "A-ONLY-SECRET", 10, 1.0)], twin=True)
+            st.db.execute("DELETE FROM archive WHERE rid=?", (rid,))
+            st.archive_many([(rid, "cC", 2, "user", None, "C-ONLY-SECRET", 10, 1.0)], twin=False)
+        finally:
+            st.db.close()
+        st = Store(str(self.data / "archive.sqlite"))
+        try:
+            m = Manager(Config(), st, TokenCounter(3.5), Journal(None))
+            m.twin = "v1"
+            m._twin_pin("cB", 5, {"id": rid})
+            pins = st.pins("cB")
+            text = pins[0][2] if pins else ""
+            self.assertNotIn("C-ONLY-SECRET", text)
+        finally:
+            st.db.close()
 
     def test_unknown_id_no_changes(self):
         before = hashes(self.root)

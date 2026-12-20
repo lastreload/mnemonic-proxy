@@ -529,17 +529,39 @@ def aid_for(idx: int, m: dict) -> str:
     return "a" + H("args", str(idx), canon(m))[:12]
 
 
+def raw_fp(msgs: list) -> str:
+    """Fingerprint of the exact messages behind a chain hash.
+
+    The chain hash is computed on the canonical form, so two sibling branches can share it while their
+    raw reasoning/arguments differ. An internal event replayed under that hash must also be bound to
+    the exact prefix, otherwise the first branch's event would be replayed into the second.
+    """
+    try:
+        raw = json.dumps(msgs, ensure_ascii=False, separators=(",", ":"))
+    except (TypeError, ValueError):
+        raw = repr(msgs)
+    return H("raw", raw)[:16]
+
+
 def chain_ok(idx: str = "idx", rid: str = "rid") -> str:
-    """Filtro di catena del recall, come frammento SQL (stessi parametri di prima: un solo `?`).
+    """Ambito del recall come frammento SQL, uno solo per tutti i percorsi (stessi parametri: un solo `?`).
 
     `idx < ?` da solo escludeva due cose diverse con la stessa riga: i RAMI FRATELLI (modifiche,
     rigenerazioni) e la domanda in corso -- che è giusto escludere -- ma anche tutto ciò che il
     turno AGENTICO IN CORSO ha prodotto dopo l'ultimo messaggio dell'utente, cioè esattamente i
-    blocchi che il proxy ha appena mascherato e di cui ha dato l'id al modello. `cur_chain` tiene
-    gli id d'archivio del prefisso inviato ORA (meno la domanda in corso, visibile per intero):
-    un ramo fratello ha altri id (rid = hash di indice + contenuto) e resta fuori.
+    blocchi che il proxy ha appena mascherato e di cui ha dato l'id al modello (PR #69).
+
+    Non isolava però i rami fratelli SOTTO il taglio: con una rigenerazione che diverge prima
+    dell'ultimo messaggio umano, i blocchi del ramo abbandonato hanno indice basso e passavano.
+    `cur_chain` tiene gli id d'archivio del prefisso inviato ORA, con il loro indice (meno la
+    domanda in corso, visibile per intero): dove la catena ha autorità -- cioè sugli indici che il
+    prefisso di questa richiesta copre -- l'ambito è l'APPARTENENZA alla catena, e un ramo fratello
+    ha altri id (rid = hash di indice + contenuto). Sugli indici che la catena non copre, e quindi
+    anche con `cur_chain` vuota (MCP in sola lettura, banco, chiamata diretta: nessuna richiesta in
+    corso), resta esattamente il taglio per indice di prima.
     """
-    return "(%s < ? OR %s IN (SELECT rid FROM cur_chain))" % (idx, rid)
+    return ("(%s IN (SELECT rid FROM cur_chain) OR (%s < ? AND %s NOT IN (SELECT idx FROM cur_chain)))"
+            % (rid, idx, idx))
 
 
 def args_text(m: dict) -> str:
@@ -709,6 +731,19 @@ _FAIL = re.compile(r"RETRYABLE|not found in the current file|^Error|\bError:|Tra
 # Plain error headings can contain leading whitespace and omit the colon. This remains a twin-only
 # provenance heuristic; the adapter text and the released receipt/masking behavior stay byte-identical.
 _TWIN_FAIL = re.compile(_FAIL.pattern + r"|^\s*error\b", re.M | re.I)
+
+
+RECALL_OUTCOMES = ("content", "link", "empty", "not_found")
+
+
+def mark_outcome(info: dict | None, what: str) -> None:
+    """Esito di una chiamata di recall per il giornale (`outcome`): `content` = testo d'archivio
+    consegnato, `link` = solo un puntatore o un'indicazione di navigazione (il collegamento di
+    `mode=output` NON conta come risultato), `empty` = nessun risultato, `not_found` = id fuori
+    ambito o sconosciuto. Lo scrive il punto di uscita piu' interno; `Manager.recall` mette il
+    valore di base quando nessuno lo ha dichiarato."""
+    if info is not None:
+        info["outcome"] = what
 
 
 def outcome(name: str, result: str, is_error: bool | None = None) -> str:
@@ -933,12 +968,12 @@ SCHEMA = """
 CREATE TABLE IF NOT EXISTS archive(rid TEXT PRIMARY KEY, conv TEXT, idx INT, role TEXT, name TEXT,
     content TEXT, tokens INT, created REAL);
 CREATE INDEX IF NOT EXISTS archive_conv ON archive(conv, idx);
-CREATE TABLE IF NOT EXISTS chains(h TEXT PRIMARY KEY, conv TEXT, idx INT);
+CREATE TABLE IF NOT EXISTS chains(h TEXT, conv TEXT, idx INT, PRIMARY KEY(h, conv));
 CREATE TABLE IF NOT EXISTS masks(h TEXT PRIMARY KEY, conv TEXT, idx INT, rid TEXT, tokens INT, created REAL);
 CREATE TABLE IF NOT EXISTS segments(conv TEXT, seg INT, cut_idx INT, cut_h TEXT, notes_msg TEXT, kind TEXT,
     created REAL, PRIMARY KEY(conv, seg));
-CREATE TABLE IF NOT EXISTS inserts(h TEXT PRIMARY KEY, conv TEXT, msgs TEXT, strip_content TEXT,
-    strip_reasoning TEXT, created REAL);
+CREATE TABLE IF NOT EXISTS inserts(h TEXT, conv TEXT, msgs TEXT, strip_content TEXT,
+    strip_reasoning TEXT, rh TEXT, created REAL, PRIMARY KEY(conv, h, rh));
 CREATE TABLE IF NOT EXISTS anchors(conv TEXT, seg INT, idx INT, phash TEXT, file TEXT, tokens INT, created REAL,
     PRIMARY KEY(conv, seg));
 CREATE TABLE IF NOT EXISTS pins(id INTEGER PRIMARY KEY AUTOINCREMENT, conv TEXT, idx INT, text TEXT, created REAL,
@@ -948,7 +983,7 @@ CREATE TABLE IF NOT EXISTS autosaves(file TEXT PRIMARY KEY, conv TEXT, seg INT, 
 CREATE TABLE IF NOT EXISTS kv(k TEXT PRIMARY KEY, v TEXT);
 CREATE TABLE IF NOT EXISTS drops(conv TEXT, idx INT, created REAL, PRIMARY KEY(conv, idx));
 CREATE TABLE IF NOT EXISTS fileops(conv TEXT, idx INT, call_id TEXT, op TEXT, path TEXT, outcome TEXT, rid_args TEXT,
-    rid_out TEXT, head TEXT, PRIMARY KEY(conv, idx, call_id));
+    rid_out TEXT, head TEXT, PRIMARY KEY(conv, idx, call_id, rid_args));
 """
 # Twin protocol v1 extension tables. NOT part of the base schema: with the protocol off, opening an archive
 # must leave its schema exactly as the release leaves it -- same tables, same indexes, same file size, nothing
@@ -986,6 +1021,7 @@ class Store:
                 self.db.execute(sql)
             except sqlite3.OperationalError:
                 pass                      # colonna già presente
+        self._migrate_keys()
         self.fts = True
         try:
             self.db.executescript(FTS_SCHEMA)
@@ -997,7 +1033,9 @@ class Store:
             self.fts = False              # SQLite senza FTS5: resta la ricerca per sottostringa
         # 0.3.24: id d'archivio del prefisso della richiesta in corso (vedi chain_ok). Tabella TEMP: vive
         # nella connessione, non tocca il file e non sopravvive al riavvio (è stato di una richiesta).
-        self.db.execute("CREATE TEMP TABLE IF NOT EXISTS cur_chain(rid TEXT PRIMARY KEY)")
+        self.db.execute("CREATE TEMP TABLE IF NOT EXISTS cur_chain(rid TEXT PRIMARY KEY, idx INT)")
+        self.db.execute("CREATE INDEX IF NOT EXISTS temp.cur_chain_idx ON cur_chain(idx)")
+        self.chain_epoch = 0              # cambia a ogni set_chain: invalida le cache che dipendono dall'ambito
         self.lock = threading.RLock()
         self._twin_schema = False
 
@@ -1008,6 +1046,56 @@ class Store:
         with self.lock:
             self.db.executescript(TWIN_SCHEMA)
             self._twin_schema = True
+
+    def _migrate_keys(self) -> None:
+        """Chiavi primarie troppo larghe, corrette dalla revisione dell'ambito unico (0.3.39).
+
+        - `inserts` aveva `h` (hash della catena) come chiave GLOBALE e si leggeva senza conversazione.
+          L'hash non contiene la conversazione, quindi due conversazioni distinte con lo stesso prefisso
+          (per esempio due sessioni tenute separate dal `hint`) si riprendevano a vicenda gli eventi
+          interni -- cioè i risultati di recall -- verbatim nel prompt fisico. Chiave ora `(conv, h)`.
+        - `fileops` aveva `(conv, idx, call_id)`: due rami con lo stesso id di chiamata alla stessa
+          posizione si escludevano a vicenda (`INSERT OR IGNORE`), e restava la riga del ramo
+          abbandonato. Chiave ora con anche `rid_args`, che identifica il ramo.
+
+        Le righe esistenti restano, ognuna con la sua conversazione e il suo ramo.
+        """
+        for name, ddl, cols, key in (
+            ("inserts",
+             "CREATE TABLE %s(h TEXT, conv TEXT, msgs TEXT, strip_content TEXT, strip_reasoning TEXT, "
+             "rh TEXT, created REAL, PRIMARY KEY(conv, h, rh))",
+             "h, conv, msgs, strip_content, strip_reasoning, rh, created", "PRIMARY KEY(conv, h, rh)"),
+            ("fileops",
+             "CREATE TABLE %s(conv TEXT, idx INT, call_id TEXT, op TEXT, path TEXT, outcome TEXT, "
+             "rid_args TEXT, rid_out TEXT, head TEXT, PRIMARY KEY(conv, idx, call_id, rid_args))",
+             "conv, idx, call_id, op, path, outcome, rid_args, rid_out, head",
+             "PRIMARY KEY(conv, idx, call_id, rid_args)"),
+            ("chains",
+             "CREATE TABLE %s(h TEXT, conv TEXT, idx INT, PRIMARY KEY(h, conv))",
+             "h, conv, idx", "PRIMARY KEY(h, conv)"),
+        ):
+            try:
+                sql = (self.db.execute("SELECT sql FROM sqlite_master WHERE type='table' AND name=?",
+                                       (name,)).fetchone() or [""])[0] or ""
+                if not sql or key in " ".join(sql.split()):
+                    continue
+                self.db.execute("BEGIN")
+                self.db.execute(ddl % (name + "_new"))
+                if name == "inserts":
+                    # the pre-0.3.39 table has no rh: the copied rows keep NULL and are not replayable
+                    have_rh = any(r[1] == "rh" for r in self.db.execute("PRAGMA table_info(%s)" % name))
+                    sel = "h, conv, msgs, strip_content, strip_reasoning, " + ("rh" if have_rh else "NULL") + ", created"
+                else:
+                    sel = cols
+                self.db.execute("INSERT OR IGNORE INTO %s_new(%s) SELECT %s FROM %s" % (name, cols, sel, name))
+                self.db.execute("DROP TABLE %s" % name)
+                self.db.execute("ALTER TABLE %s_new RENAME TO %s" % (name, name))
+                self.db.execute("COMMIT")
+            except sqlite3.Error:
+                try:
+                    self.db.execute("ROLLBACK")
+                except sqlite3.Error:
+                    pass
 
     def _in(self, sql: str, keys: list, extra: tuple = ()):
         out = []
@@ -1037,6 +1125,16 @@ class Store:
 
     def archive_many(self, rows: list[tuple], *, twin=False) -> None:
         with self.lock:
+            if rows:
+                # A rid that did not exist before the batch is new: drop membership keys left by an
+                # older partial state (a deleted first owner without its keys), so they cannot resolve
+                # the new row for a different conversation.
+                existing = {r[0] for r in self.db.execute(
+                    "SELECT rid FROM archive WHERE rid IN (%s)" % ",".join("?" * len(rows)),
+                    [r[0] for r in rows])}
+                for rid, *_ in rows:
+                    if rid not in existing:
+                        self.db.execute("DELETE FROM kv WHERE k LIKE 'twin-member:%:' || ?", (rid,))
             self.db.executemany("INSERT OR IGNORE INTO archive VALUES(?,?,?,?,?,?,?,?)", rows)
             if twin:
                 # Grant membership only from content actually submitted by this conversation. The global
@@ -1048,11 +1146,20 @@ class Store:
                     [(conv, rid, idx, role, name, content)
                      for rid, conv, idx, role, name, content, tokens, created in rows])
 
-    def set_chain(self, rids) -> None:
-        """Gli id d'archivio raggiungibili come «richiesta in corso» (vedi chain_ok): sostituiti a ogni richiesta."""
+    def set_chain(self, rows, replace: bool = True) -> None:
+        """Gli id d'archivio raggiungibili come «richiesta in corso», con il loro indice (vedi chain_ok):
+        sostituiti a ogni richiesta. Accetta coppie (rid, idx) oppure soli rid (indice -1 = nessun indice
+        coperto, cioè solo appartenenza). `replace=False` aggiunge all'ambito senza azzerarlo: serve a chi
+        popola l'archivio fuori da `prepare` (banchi, replay di tracce reali) per dichiarare che quei
+        blocchi appartengono al prefisso inviato ora."""
+        pairs = [(r, -1) if isinstance(r, str) else (r[0], r[1]) for r in rows]
         with self.lock:
-            self.db.execute("DELETE FROM cur_chain")
-            self.db.executemany("INSERT OR IGNORE INTO cur_chain VALUES(?)", [(r,) for r in rids])
+            if replace:
+                self.db.execute("DELETE FROM cur_chain")
+            self.db.executemany("INSERT OR IGNORE INTO cur_chain VALUES(?,?)", pairs)
+            # chi mette in cache qualcosa che dipende dall'ambito (recall2.Structure.calls) deve poter
+            # vedere che la catena è cambiata
+            self.chain_epoch += 1
 
     def in_chain(self, rid: str) -> bool:
         if not rid:
@@ -1060,10 +1167,23 @@ class Store:
         with self.lock:
             return self.db.execute("SELECT 1 FROM cur_chain WHERE rid=? LIMIT 1", (rid,)).fetchone() is not None
 
-    # Membership clause of the twin protocol. With the protocol OFF it is never added: the released query,
+# Membership clause of the twin protocol. With the protocol OFF it is never added: the released query,
     # its access plan and the order of blocks tied on `idx` must stay exactly as they are, or a request that
     # the baseline answers with two recall hits can come back empty (third review, functional BLOCKER 1).
     _MEMBER = " OR EXISTS (SELECT 1 FROM kv WHERE k='twin-member:' || ? || ':' || %s)"
+
+    def chain_covers(self, idx: int) -> bool:
+        """La richiesta in corso ha un proprio record a questo indice? (dove la catena ha autorità)"""
+        with self.lock:
+            return self.db.execute("SELECT 1 FROM cur_chain WHERE idx=? LIMIT 1", (idx,)).fetchone() is not None
+
+    def scope_ok(self, rid: str, idx: int, max_idx: int | None) -> bool:
+        """Lo stesso ambito di chain_ok, per i controlli in Python (lettura per id)."""
+        if self.in_chain(rid):
+            return True
+        if self.chain_covers(idx):
+            return False
+        return max_idx is None or idx < max_idx
 
     def get(self, rid: str, conv: str | None = None, *, twin: bool = False):
         with self.lock:
@@ -1200,13 +1320,18 @@ class Store:
             return self.db.total_changes - before
 
     def fileops(self, conv: str, path: str, max_idx: int | None = None):
+        """Storia delle operazioni su un file, nello stesso ambito del resto del recall. Devono essere in
+        ambito ENTRAMBI gli estremi della riga: con `rid_out` solo, due rami con lo stesso risultato
+        generico («Successfully wrote file») hanno lo stesso id d'uscita e la riga del ramo abbandonato
+        passava portando il suo percorso (rilievo HIGH della revisione di sicurezza)."""
         p = (path or "").strip()
+        mi = 10 ** 9 if max_idx is None else max_idx
         with self.lock:
             return self.db.execute(
                 "SELECT idx, op, path, outcome, rid_args, rid_out, head FROM fileops WHERE conv=? AND "
-                + chain_ok("idx", "rid_out") + " AND "
+                + chain_ok("idx", "rid_out") + " AND " + chain_ok("idx", "rid_args") + " AND "
                 "(path=? OR path LIKE ? OR ? LIKE '%' || path) ORDER BY idx",
-                (conv, 10 ** 9 if max_idx is None else max_idx, p, "%" + p, p)).fetchall()
+                (conv, mi, mi, p, "%" + p, p)).fetchall()
 
     def anchor(self, conv: str, seg: int):
         with self.lock:
@@ -1293,23 +1418,32 @@ class Store:
                             "VALUES(?,?,?,?,?,?,?)",
                             (conv, seg, cut_idx, cut_h, notes_msg, kind, time.time()))
 
-    def inserts_for(self, hs: list[str], conv: str | None = None) -> dict[str, dict]:
-        # Twin inserts have their own conversation namespace. Legacy OFF keys and writes stay unchanged:
-        # the global off-mode key is a behavior of the release the protocol deliberately does not change
-        # (see docs/twin-protocol.md, "what the protocol does not change").
-        prefix = "twin:" + conv + ":" if conv else ""
-        with self.lock:
-            rows = self._in("SELECT h, msgs, strip_content, strip_reasoning FROM inserts WHERE h IN (?)",
-                            [prefix + h for h in hs])
-        return {h[len(prefix):]: {"msgs": json.loads(m), "strip_content": sc or "", "strip_reasoning": sr or ""}
-                for h, m, sc, sr in rows}
+    def inserts_for(self, conv: str, items: list[tuple[str, str]], *, twin: bool = False) -> dict[str, dict]:
+        """Eventi interni da reinserire, SOLO di questa conversazione: l'hash della catena non la
+        contiene, e due sessioni con lo stesso prefisso condividono quegli hash (vedi
+        `_migrate_keys`).
 
-    def add_insert(self, h, conv, msgs, strip_content="", strip_reasoning="", *, scoped=False) -> None:
+        `items` è (hash della catena, fingerprint del prefisso esatto): la riga viene riletta solo se
+        entrambe combaciano. Una riga legacy senza `rh` (o con un altro ramo che condivide l'hash
+        canonico) non è verificabile e non viene riprodotta.
+
+        Protocol ON (twin): gli insert vivono nella namespace "twin:<conv>:" della conversazione gemella
+        (`_twin_conv`), non in quella del messaggio; il prefisso è aggiunto qui.
+        """
+        prefix = ("twin:" + conv + ":") if (twin and conv) else ""
+        wanted = {(prefix + h, rp) for h, rp in items}
+        with self.lock:
+            rows = self._in("SELECT h, msgs, strip_content, strip_reasoning, rh FROM inserts "
+                            "WHERE conv=? AND h IN (?)", [prefix + h for h, _ in items], (conv,))
+        return {h[len(prefix):]: {"msgs": json.loads(m), "strip_content": sc or "", "strip_reasoning": sr or ""}
+                for h, m, sc, sr, rp in rows if (h, rp) in wanted}
+
+    def add_insert(self, h, conv, msgs, strip_content="", strip_reasoning="", rh=None, *, scoped=False) -> None:
         if scoped:
             h = "twin:" + conv + ":" + h
         with self.lock:
-            self.db.execute("INSERT OR REPLACE INTO inserts VALUES(?,?,?,?,?,?)",
-                            (h, conv, json.dumps(msgs, ensure_ascii=False), strip_content, strip_reasoning,
+            self.db.execute("INSERT OR REPLACE INTO inserts VALUES(?,?,?,?,?,?,?)",
+                            (h, conv, json.dumps(msgs, ensure_ascii=False), strip_content, strip_reasoning, rh,
                              time.time()))
 
     def has_conv(self, conv: str) -> bool:
@@ -1868,17 +2002,26 @@ class Manager:
         self.store.add_masks(rows, scoped=bool(self.twin))
 
     def build(self, msgs: list, hs: list[str], start: int, notes_msg: str | None, pins_msg: str | None = None,
-              twin_state: str | None = None):
+              conv: str = "", twin_state: str | None = None):
         """-> (fisico, origine) dove origine[j] = indice client del messaggio fisico j, o None (testa/interni).
 
         Twin protocol v1 on: the constant handshake line opens the proxy's own block, every content the proxy
         did NOT write is neutralized (``twin.neutralize``), and ``twin_state`` (index + facts + budget) is
         appended as the last message, which is the end of the stable prefix.
         """
+        if not conv:
+            conv = self._conv
         masks = self._masks_for(hs[start:] + [h + THINK_SUFFIX for h in hs[start:]]
                                      + [h + ARGS_SUFFIX for h in hs[start:]] + [h + DROP_SUFFIX for h in hs[start:]])
-        inserts = self.store.inserts_for(hs[start:] + [h + AUTO_SUFFIX for h in hs[start:]],
-                                         self._twin_conv if self.twin else None)
+        # gli eventi interni da reinserire sono SOLO di questa conversazione (vedi inserts_for): la
+        # chiave non contiene la conversazione e due sessioni con lo stesso prefisso si sarebbero
+        # ripetute a vicenda. In twin mode la namespace è quella della conversazione gemella.
+        fp_by_h = {h: raw_fp(msgs[:i + 1]) for i, h in enumerate(hs) if i < len(msgs)}
+        inserts = self.store.inserts_for(
+            self._twin_conv if self.twin else conv,
+            [(h, fp_by_h[h]) for h in hs[start:] if h in fp_by_h]
+            + [(h + AUTO_SUFFIX, fp_by_h[h]) for h in hs[start:] if h in fp_by_h],
+            twin=self.twin)
         if twin_state is None:
             twin_state = self._twin_state        # set once per request by prepare, after the final estimate
         marks = {}
@@ -1939,7 +2082,7 @@ class Manager:
             if m.get("role") == "assistant":
                 calls.update(call_info(msgs[i]))
                 if m.get("tool_calls"):
-                    a_id = aid_for(i, msgs[i])
+                    a_id = self.args_id(conv, i, msgs[i])
                     call_aid.update({c.get("id"): a_id for c in m["tool_calls"]})
             dk = masks.get(hs[i] + DROP_SUFFIX)
             if dk and is_human_user(m):
@@ -1988,8 +2131,9 @@ class Manager:
                 m = {**m, "reasoning_content": ""}   # segnaposti finti scritti dal modello per imitazione
             ak = masks.get(hs[i] + ARGS_SUFFIX)
             if ak and m.get("role") == "assistant" and m.get("tool_calls"):
-                pend_notes.update(call_notes(msgs[i], ak[0]))
-                m = {**m, "tool_calls": masked_calls(m, ak[0], ak[1])}
+                _rid = self.args_id(conv, i, msgs[i])
+                pend_notes.update(call_notes(msgs[i], _rid))
+                m = {**m, "tool_calls": masked_calls(m, _rid, ak[1])}
             if m.get("role") == "assistant" and m.get("tool_calls") and _FAKE_OMIT.search(json.dumps(m["tool_calls"])):
                 # segnaposti imitati dal modello dentro i propri comandi: via (non devono fare da esempio)
                 m = {**m, "tool_calls": [{**c, "function": {**(c.get("function") or {}), "arguments":
@@ -2298,14 +2442,14 @@ class Manager:
         rows += [(tid_for(i, m), conv, i, "assistant-reasoning", None, m["reasoning_content"],
                   self.tc.count(m["reasoning_content"]), now)
                  for i, m in enumerate(msgs) if m.get("role") == "assistant" and m.get("reasoning_content")]
-        rows += [(aid_for(i, m), conv, i, "assistant-tool-args", None, args_text(m), self.tc.count(args_text(m)), now)
+        rows += [(self.args_id(conv, i, m), conv, i, "assistant-tool-args", None, args_text(m), self.tc.count(args_text(m)), now)
                  for i, m in enumerate(msgs) if m.get("role") == "assistant" and m.get("tool_calls")]
         self.store.archive_many(rows, twin=bool(self.twin))
         # 0.3.24: la catena della richiesta IN CORSO (vedi chain_ok). Esclusa la domanda corrente, che il modello
         # vede per intero: tutto il resto del prefisso resta richiamabile anche dopo l'ultimo messaggio dell'utente,
         # perché è il turno agentico in corso che lo ha appena fatto mascherare.
         cur_user = max((i for i, m in enumerate(msgs) if is_human_user(m)), default=None)
-        self.store.set_chain([r[0] for r in rows if not (r[2] == cur_user and r[3] == "user")])
+        self.store.set_chain([(r[0], r[2]) for r in rows if not (r[2] == cur_user and r[3] == "user")])
         self.kw = template_kwargs(req)
         events.extend(self._scan_marks(conv, msgs, hs))
         events.extend(self._scan_twin_marks(conv, msgs, hs))
@@ -2350,7 +2494,7 @@ class Manager:
             events.append(self.journal.log("segment_miss", conv=conv,
                                            note="storia modificata prima del taglio: segmenti non applicabili"))
         pins_msg = self.store.segment_pins(conv, seg) if seg else None
-        phys, origin = self.build(msgs, hs, start, notes_msg, pins_msg)
+        phys, origin = self.build(msgs, hs, start, notes_msg, pins_msg, conv)
         tools = self.promote_tools(tools_base, catalog, phys, split=split)
         est, per = self.estimate(phys, tools)
         virtual, _ = self.estimate(msgs, client_tools)
@@ -2374,7 +2518,7 @@ class Manager:
         if cfg.mask_enabled and est + tail > cfg.mask_trigger:
             ev = self._mask_batch(conv, msgs, hs, phys, origin, per, est + tail, seg or 0)
             if ev:
-                phys, origin = self.build(msgs, hs, start, notes_msg, pins_msg)
+                phys, origin = self.build(msgs, hs, start, notes_msg, pins_msg, conv)
                 tools = self.promote_tools(tools_base, catalog, phys, split=split)
                 est2, per = self.estimate(phys, tools)
                 # Δ MISURATO sulla stessa richiesta con/senza il pacchetto (GPT-ANSWER3 passo 1)
@@ -2404,7 +2548,7 @@ class Manager:
             ev = self._mask_current_tools(conv, msgs, hs, phys, origin, per, est, tools, resp, seg or 0,
                                           tail_tokens=tail)
             if ev:
-                phys, origin = self.build(msgs, hs, start, notes_msg, pins_msg)
+                phys, origin = self.build(msgs, hs, start, notes_msg, pins_msg, conv)
                 tools = self.promote_tools(tools_base, catalog, phys, split=split)
                 est2, per = self.estimate(phys, tools)
                 ev["tokens_saved_measured"] = est - est2
@@ -2421,7 +2565,7 @@ class Manager:
             events.extend(ev)
             seg, start, notes_msg, _, _ = self._segment_for(conv, hs)
             pins_msg = self.store.segment_pins(conv, seg) if seg else None
-            phys, origin = self.build(msgs, hs, start, notes_msg, pins_msg)
+            phys, origin = self.build(msgs, hs, start, notes_msg, pins_msg, conv)
             tools = self.promote_tools(tools_base, catalog, phys, split=split)
             est, per = self.estimate(phys, tools)
             tail = tail_cost()
@@ -2432,7 +2576,7 @@ class Manager:
             if ev is not None:
                 events.append(ev)
                 if ev.get("injected"):
-                    phys, origin = self.build(msgs, hs, start, notes_msg, pins_msg)
+                    phys, origin = self.build(msgs, hs, start, notes_msg, pins_msg, conv)
                     tools = self.promote_tools(tools_base, catalog, phys, split=split)
                     est, per = self.estimate(phys, tools)
 
@@ -2585,13 +2729,19 @@ class Manager:
                 "expected_reused": max(0, int(pest) - int(lost))}
 
     # ---------- richiamo automatico (ricerca §6-8) ----------
-    def _hidden_rids(self, msgs, hs, start) -> set:
+    def _hidden_rids(self, msgs, hs, start, conv: str | None = None) -> set:
         """id d'archivio dei pezzi della storia corrente che NON sono nel prompt fisico: uscite/ragionamenti/argomenti
-        nascosti (tabella masks per questa catena) e messaggi prima del taglio di segmento."""
+        nascosti (tabella masks per questa catena) e messaggi prima del taglio di segmento.
+
+        Con un taglio di segmento (start > 0) anche l'id risolto della conversazione corrente entra: l'argomento
+        può avere un id privato (la riga canonica è di un'altra conversazione con testo originale diverso) e
+        l'indice del twin deve pubblicare quello, non l'id canonico di un'altra conversazione.
+        """
+        conv = conv or self._twin_conv
         masks = self._masks_for(hs + [h + THINK_SUFFIX for h in hs] + [h + ARGS_SUFFIX for h in hs])
         out = {rid for rid, _ in masks.values()}
         if self.twin:
-            marks = self.store.twin_marks(self._twin_conv)
+            marks = self.store.twin_marks(conv)
             out.update(rid_for(i, m) for i, m in enumerate(msgs)
                        if m.get("role") == "tool" and rid_for(i, m) in marks)
         for i in range(1, min(start, len(msgs))):
@@ -2712,7 +2862,8 @@ class Manager:
         if trig is None:
             return None
         key = hs[i] + AUTO_SUFFIX
-        if self.store.inserts_for([key], conv if self.twin else None):
+        if self.store.inserts_for(self._twin_conv if self.twin else conv,
+                                  [(key, raw_fp(msgs[:i + 1]))], twin=self.twin):
             return None                     # già deciso a una richiesta precedente: build() lo reinserisce
         user, terms = self._auto_query(msgs, i)
         hidden = self._hidden_rids(msgs, hs, start)
@@ -2722,18 +2873,23 @@ class Manager:
             if c.startswith(AUTO_HEADS) or c.startswith("[recall:"):
                 already.update(re.findall(r"id=([rta][0-9a-f]{12})", c))
         t0 = time.time()
-        cands = self.auto_candidates(conv, terms, hidden, already, i)
+        # 0.3.39: stesso ambito del recall MANUALE. Il server passa a ogni recall `max_idx=last_user`
+        # (server.py), mentre qui il limite era l'indice dell'innesco (`i`): con l'innesco «errore» i due
+        # limiti divergevano e l'indizio automatico poteva citare un id che il recall chiamato subito dopo
+        # dal modello rifiutava. Un solo ambito, un solo limite.
+        auto_idx = max((k for k, m in enumerate(msgs) if is_human_user(m)), default=None)
+        cands = self.auto_candidates(conv, terms, hidden, already, auto_idx)
         room = cfg.window - cfg.reserve - resp - est - 64
         budget = min(cfg.auto_recall_max_tokens, max(0, room))
         if cfg.auto_recall_hint:
             text, chosen = self.auto_hint(cands, terms)
             used = self.tc.count(text) if chosen else 0
             self.store.add_insert(key, conv, [{"role": "user", "content": text}] if chosen else [],
-                                  scoped=bool(self.twin))
+                                  rh=raw_fp(msgs[:i + 1]), scoped=bool(self.twin))
             return self.journal.log("auto_recall", conv=conv, trigger=trig, index=i, terms=terms, mode="hint",
                                     candidates=len(cands), hidden=len(hidden), injected=len(chosen), tokens=used,
                                     pieces=chosen, budget=budget, ms=round((time.time() - t0) * 1000, 1),
-                                    last_user=user[:300])
+                                    max_idx=auto_idx, last_user=user[:300])
         n_args = 0
         if self.lang == "it":
             head = (AUTO_HEAD + " Pezzi della parte NASCOSTA di questa conversazione che potrebbero servire per la "
@@ -2779,11 +2935,11 @@ class Manager:
             chosen.append({"rid": rid, "idx": idx, "role": role, "score": round(score, 2), "tokens": t,
                            "matched": matched[:8]})
         msgs_ins = [{"role": "user", "content": head + "".join(blocks)}] if chosen else []
-        self.store.add_insert(key, conv, msgs_ins, scoped=bool(self.twin))
+        self.store.add_insert(key, conv, msgs_ins, rh=raw_fp(msgs[:i + 1]), scoped=bool(self.twin))
         return self.journal.log("auto_recall", conv=conv, trigger=trig, index=i, terms=terms,
                                 candidates=len(cands), hidden=len(hidden), injected=len(chosen),
                                 tokens=used if chosen else 0, pieces=chosen, budget=budget,
-                                ms=round((time.time() - t0) * 1000, 1), last_user=user[:300])
+                                ms=round((time.time() - t0) * 1000, 1), max_idx=auto_idx, last_user=user[:300])
 
     # ---------- registro delle operazioni sui file ----------
     def _scan_fileops(self, conv: str, msgs: list) -> list:
@@ -2794,7 +2950,7 @@ class Manager:
             if m.get("role") == "assistant":
                 ci = call_info(m)
                 for k in ci:
-                    ci[k]["idx"], ci[k]["rid_args"] = i, aid_for(i, m)
+                    ci[k]["idx"], ci[k]["rid_args"] = i, self.args_id(conv, i, m)
                 calls.update(ci)
             elif m.get("role") == "tool":
                 info = calls.get(m.get("tool_call_id"))
@@ -3133,7 +3289,7 @@ class Manager:
                     and '"_omesso"' not in args_text(m) and '"_omitted"' not in args_text(m):
                 n = self.tc.count(args_text(m))
                 if n >= cfg.min_mask_tokens:
-                    rid = aid_for(i, msgs[i])
+                    rid = self.args_id(conv, i, msgs[i])
                     m2 = {**m, "tool_calls": masked_calls(m, rid, n)}
                     # costo delle note che build() aggiunge nei risultati (una per chiamata accorciata, con l'esito
                     # letto dal risultato vero: il testo della nota cambia con l'esito)
@@ -3573,13 +3729,22 @@ class Manager:
         if not self.twin:
             return ""
         est = getattr(est, "stable", est)
-        hidden = self._hidden_rids(msgs, hs, start)
+        # The segmented twin rebuilds the tail over the full history with a cut: there the hidden index
+        # includes pre-cut argument blocks and must use the conversation-resolved id, never a canonical id
+        # owned by another conversation. Without a cut the released index is unchanged.
+        resolved = start > 0 or bool(self.store.segments(conv))
+        hidden = self._hidden_rids(msgs, hs, start, conv)
+        if resolved:
+            # The resolved id of every pre-cut tool call: the canonical row may be another conversation's
+            # raw text, so the index must not publish that id for this conversation.
+            hidden.update(self.args_id(conv, i, m) for i, m in enumerate(msgs[:start])
+                          if m.get("role") == "assistant" and m.get("tool_calls"))
         marks = self.store.twin_marks(conv)
         # The token count of a hidden block must be the SAME number in the index and in its <|mem|>
         # placeholder: both come from the masks table when there is a mask row for it.
         all_masks = self._masks_for(hs + [h + THINK_SUFFIX for h in hs] + [h + ARGS_SUFFIX for h in hs])
         tok_by_rid = {rid: n for rid, n in all_masks.values()}
-        blocks = self._twin_blocks(msgs, hidden, marks, tok_by_rid)
+        blocks = self._twin_blocks(conv, msgs, hidden, marks, tok_by_rid, resolved)
         cap = max(0, int(getattr(self.cfg, "twin_index_max_tokens", 0) or 0))
         candidates = [(j, twinp.index_line(b["id"], b["kind"], b["tok"], b["prov"], b["keys"], b["superseded"]))
                       for j, b in enumerate(blocks)]
@@ -3609,7 +3774,8 @@ class Manager:
                          tokens=self._twin_tokens(out), block_hash=H(out)[:16])
         return out
 
-    def _twin_blocks(self, msgs: list, hidden: set, marks: dict, tok_by_rid: dict | None = None) -> list:
+    def _twin_blocks(self, conv: str, msgs: list, hidden: set, marks: dict,
+                     tok_by_rid: dict | None = None, resolved: bool = False) -> list:
         """Descriptor of every hidden block of the current history, most recent first.
 
         One row per archive id that is NOT in the physical prompt: a masked tool output, a masked reasoning or
@@ -3631,7 +3797,10 @@ class Manager:
                 if m.get("reasoning_content"):
                     cands.append((tid_for(i, m), "think", "assistant", m["reasoning_content"]))
                 if m.get("tool_calls"):
-                    cands.append((aid_for(i, m), "args", "assistant", args_text(m)))
+                    # With a segment cut the arguments may own a private id (the canonical row is another
+                    # conversation's raw text); without one the released canonical id is kept.
+                    cands.append((self.args_id(conv, i, m) if resolved else aid_for(i, m),
+                                  "args", "assistant", args_text(m)))
             for rid, kind, r, text in cands:
                 if rid not in hidden:
                     continue
@@ -3685,7 +3854,39 @@ class Manager:
                 hi = mid - 1
         return text[:lo] + note
 
-    def _recall_page(self, conv, args, max_idx, meta, max_tokens, head_fn=None):
+    def row_in_scope(self, rid: str, conv: str, max_idx: int | None = None,
+                     twin: bool | None = None):
+        """Record che il percorso del server può leggere, per TUTTI i percorsi del recall.
+
+        Ambito (lo stesso di `chain_ok`, qui in Python): la conversazione corrente, più gli id del
+        prefisso inviato ORA (`cur_chain`). La seconda parte serve perché gli id d'archivio non
+        contengono la conversazione e l'inserimento è `INSERT OR IGNORE`: un testo identico alla
+        stessa posizione resta registrato sotto la PRIMA conversazione proprietaria, pur essendo nel
+        prompt che stiamo mandando adesso.
+
+        Nessun ripiego globale: prima, `store.get(rid, conv) or store.get(rid)` in `recall_legacy`,
+        nel selettore a foglia e in `Recall2._row` faceva consegnare al modello il testo di un'ALTRA
+        conversazione dello stesso archivio. MCP resta consultazione esplicita dell'archivio:
+        `mcp_server.Archive.recall` risolve la conversazione da sé e lì `cur_chain` è vuota.
+
+        Protocol ON (twin): la membership della conversazione è l'unica autorità, nessun ripiego.
+        `max_idx` è applicato anche qui, come negli altri percorsi.
+        """
+        if twin is None:
+            twin = bool(getattr(self, "twin", False))
+        if twin:
+            r = self.store.get(rid, conv, twin=True)
+            if r is None:
+                return None
+            return r if self.store.scope_ok(rid, r[2], max_idx) else None
+        r = self.store.get(rid, conv)
+        if r is None and self.store.in_chain(rid):
+            r = self.store.get(rid)
+        if r is None:
+            return None
+        return r if self.store.scope_ok(rid, r[2], max_idx) else None
+
+    def _recall_page(self, conv, args, max_idx, meta, max_tokens, head_fn=None, info=None):
         """One verbatim id span, including its frame in both the result and window budgets.
 
         Keep an entire remainder when it fits. Otherwise center a bounded page on the first query hit;
@@ -3695,8 +3896,9 @@ class Manager:
         rid = str(args.get("id") or "").strip().removeprefix("recall:").removeprefix("id=")
         if not rid:
             return None
-        r = self.store.get(rid, conv, twin=bool(self.twin))
-        if r is None or (max_idx is not None and r[2] >= max_idx and not self.store.in_chain(rid)):
+        r = self.row_in_scope(rid, conv, max_idx)
+        if r is None:
+            mark_outcome(info, "not_found")
             return self.L("recall: id %s non trovato", "recall: id %s not found") % rid
         text = r[5] or ""
         try:
@@ -3729,6 +3931,7 @@ class Manager:
                     terms = re.findall(r"\w+", q)
                     hits = [m for t in terms for m in re.finditer(re.escape(t), text[start:], re.IGNORECASE)]
                 if not hits:
+                    mark_outcome(info, "empty")
                     return self.L("[recall:%s — nessuna corrispondenza per %r da offset=%d; totale=%d]",
                                   "[recall:%s — no match for %r from offset=%d; total=%d]") % (rid, q, start, len(text))
                 pos = start + min(m.start() for m in hits)
@@ -3748,13 +3951,14 @@ class Manager:
             a, b = span(lo)
             if b == a or self.tc.count(render(a, b)) > cap:
                 # Leave a nonempty notice for the server's no-room handling, not a silent empty result.
+                mark_outcome(info, "empty")
                 return self.L("recall: spazio insufficiente; continua con id=%s offset=%d (totale=%d)",
                               "recall: insufficient space; continue with id=%s offset=%d (total=%d)") % (rid, start, len(text))
         if meta is not None:
             meta.append({"rid": rid, "idx": r[2], "rank": 0, "tokens": r[6], "offset": a, "chars": b - a})
         return render(a, b)
 
-    def _recall_lines(self, rid, r, text, q, meta, head_fn) -> str:
+    def _recall_lines(self, rid, r, text, q, meta, head_fn, info=None) -> str:
         lines = text.splitlines()
         low = q.lower()
         hit = [i for i, l in enumerate(lines) if low in l.lower()]
@@ -3762,6 +3966,7 @@ class Manager:
         if not hit and terms:
             hit = [i for i, l in enumerate(lines) if all(t in l.lower() for t in terms)]
         if not hit:
+            mark_outcome(info, "empty")
             return (self.L("[recall:%s \u2014 nessuna riga contiene %r; il testo ha %d righe, %d caratteri: usa offset]",
                            "[recall:%s \u2014 no line contains %r; the text has %d lines, %d characters: use offset]")
                     % (rid, q, len(lines), len(text)))
@@ -3790,11 +3995,13 @@ class Manager:
         return fitted
 
     def recall(self, conv: str, args, max_idx: int | None = None, meta: list | None = None,
-               max_tokens: int | None = None) -> str:
+               max_tokens: int | None = None, info: dict | None = None) -> str:
         """id (testo esatto, solo della conversazione corrente), path (storia delle operazioni sul file), query
-        (FTS5 bm25 + sottostringa esatta per percorsi/identificatori). Filtro di catena: max_idx esclude la domanda
-        corrente e i rami successivi; l'archivio è per conversazione. Tetto: recall_max_tokens.
+        (FTS5 bm25 + sottostringa esatta per percorsi/identificatori). Ambito del richiamo: appartenenza al
+        prefisso inviato ora e, dove la catena non ha autorità, max_idx (esclude la domanda corrente e i rami
+        successivi); l'archivio è per conversazione. Tetto: recall_max_tokens.
         meta (facoltativo): riceve un dict per pezzo restituito {rid, idx, rank, tokens} (giornale recall).
+        info (facoltativo): riceve `outcome` (content / link / empty / not_found) e `max_idx` per il giornale.
         max_tokens: remaining context budget for an id page or the optional leaf selector."""
         if isinstance(args, str):
             try:
@@ -3803,7 +4010,13 @@ class Manager:
                 args = {"query": args}
         args = args if isinstance(args, dict) else {"query": str(args)}
         if not self.twin:
-            return quote_control_frames(self._recall(conv, args, max_idx, meta, max_tokens))
+            out = self._recall(conv, args, max_idx, meta, max_tokens, info)
+            if info is not None:
+                info["max_idx"] = max_idx
+                if not info.get("outcome"):
+                    # nessun punto d'uscita si è dichiarato: testo d'archivio se è stato restituito un pezzo
+                    info["outcome"] = "content" if meta else "empty"
+            return quote_control_frames(out)
         rid = str(args.get("id") or "").strip().removeprefix("recall:").removeprefix("id=")
         if rid and self.store.get(rid, conv, twin=True) is None:
             return twinp.neutralize("recall: id not in this conversation: " + rid)
@@ -3811,7 +4024,11 @@ class Manager:
         # like any other foreign content (a marker stored in the archive must not come back as a live one).
         mine: list = [] if meta is None else meta
         before = len(mine)
-        body = twinp.neutralize(quote_control_frames(self._recall(conv, args, max_idx, mine, max_tokens)))
+        body = twinp.neutralize(quote_control_frames(self._recall(conv, args, max_idx, mine, max_tokens, info)))
+        if info is not None:
+            info["max_idx"] = max_idx
+            if not info.get("outcome"):
+                info["outcome"] = "content" if mine else "empty"
         head = self.twin_recall_head(conv, mine[before:])
         return (head + "\n" + body) if head else body
 
@@ -3838,23 +4055,23 @@ class Manager:
             return twinp.mem(rid, kind, tok, prov, src="", keys=keys)
         return twinp.index_block([twinp.index_line(*r) for r in rows])
 
-    def _recall(self, conv: str, args: dict, max_idx, meta, max_tokens) -> str:
+    def _recall(self, conv: str, args: dict, max_idx, meta, max_tokens, info=None) -> str:
         """Scelta del motore di recall (il risultato passa da quote_control_frames in `recall`)."""
         if self.cfg.recall_struct or self.cfg.recall_multi or self.cfg.recall_flex:
             if getattr(self, "_recall2", None) is None:
                 from .recall2 import Recall2
                 self._recall2 = Recall2(self)
             # Recall2.recall tries the leaf selector first when recall_leaf_select is on
-            return self._recall2.recall(conv, args, max_idx, meta, max_tokens=max_tokens)
+            return self._recall2.recall(conv, args, max_idx, meta, max_tokens=max_tokens, info=info)
         if getattr(self.cfg, "recall_leaf_select", False):
             out = self._leaf_recall(conv, args, max_idx, meta, max_tokens)
             if out is not None:
                 return out
         if max_tokens is not None:
-            out = self._recall_page(conv, args, max_idx, meta, max_tokens)
+            out = self._recall_page(conv, args, max_idx, meta, max_tokens, info=info)
             if out is not None:
                 return out
-        return self.recall_legacy(conv, args, max_idx, meta)
+        return self.recall_legacy(conv, args, max_idx, meta, info=info)
 
     _LEAF_RID = re.compile(r"\b([rta][0-9a-f]{12})\b")
 
@@ -3888,10 +4105,10 @@ class Manager:
             return None
 
         if rid:
-            r = self._archive_row(rid, conv)
+            r = self.row_in_scope(rid, conv, max_idx)
             if r is None:
                 m = self._LEAF_RID.search(rid)
-                r = self._archive_row(m.group(1), conv) if m else None
+                r = self.row_in_scope(m.group(1), conv, max_idx) if m else None
             if r is None and question:
                 # id che non esiste (testo, numero, id senza 'r'): dichiarato nell'intestazione
                 r = by_question()
@@ -3953,21 +4170,18 @@ class Manager:
         tail = self.L("\n[continua: %s id=%s offset=%d]", "\n[continues: %s id=%s offset=%d]") % (self.rn, rid, total)
         return self.tc.count(head) + self.tc.count(tail) + 2
 
-    def _archive_row(self, rid: str, conv: str):
-        """The archived block for an id.
+    def _archive_row(self, rid: str, conv: str, max_idx: int | None = None):
+        """The archived block for an id, on the single scope of `row_in_scope`.
 
-        Protocol ON: strictly a block of THIS conversation (what it submitted, or what it was granted
-        membership of). Protocol OFF: the released lookup, which falls back to the whole archive. That
-        fallback is a pre-existing behavior of 0.3.38 and the protocol deliberately does not change it:
-        inertia with the protocol off is the promise this branch has to keep, and nothing of the protocol
-        is involved in that path (see docs/twin-protocol.md, "what the protocol does not change").
+        Protocol ON (twin): strictly a block of THIS conversation (what it submitted, or what it was
+        granted membership of). Protocol OFF: the current conversation or the prefix being sent now --
+        never another conversation of the same archive, even when the id is deduplicated and the record
+        is owned by the first conversation that used it.
         """
-        if self.twin:
-            return self.store.get(rid, conv, twin=True)
-        return self.store.get(rid, conv) or self.store.get(rid)
+        return self.row_in_scope(rid, conv, max_idx)
 
     def recall_legacy(self, conv: str, args: dict, max_idx: int | None = None, meta: list | None = None,
-                      head_fn=None) -> str:
+                      head_fn=None, info=None) -> str:
         """recall di serie (id / path / query). head_fn: intestazione alternativa per id (recall2)."""
         rid = str(args.get("id") or "").strip().removeprefix("recall:").removeprefix("id=")
         try:
@@ -3976,8 +4190,9 @@ class Manager:
             off = 0
         lim = self.cfg.recall_max_chars
         if rid:
-            r = self._archive_row(rid, conv)
+            r = self.row_in_scope(rid, conv, max_idx)
             if r is None:
+                mark_outcome(info, "not_found")
                 return self.L("recall: id %s non trovato nell'archivio (gli id validi sono quelli scritti dal gestore "
                               "del contesto; prova con query o path)",
                               "recall: id %s not found in the archive (valid ids are the ones written by the context "
@@ -3988,7 +4203,7 @@ class Manager:
                 # 0.3.0 (t_redacted): id + query = solo le righe di QUESTO testo che contengono la query (con una
                 # riga di contesto), non il pezzo dall'inizio. A finestra piccola il pezzo dall'offset non arrivava
                 # mai alla riga cercata.
-                return self._recall_lines(rid, r, text, q, meta, head_fn)
+                return self._recall_lines(rid, r, text, q, meta, head_fn, info=info)
             chunk = text[off:off + lim]
             raw = chunk
             if getattr(self.cfg, "recall_leaf_select", False):
@@ -4024,6 +4239,7 @@ class Manager:
         if path:
             ops = self.store.fileops(conv, path, max_idx=max_idx)
             if not ops:
+                mark_outcome(info, "empty")
                 return self.L("recall: nessuna operazione registrata sul file %r",
                               "recall: no operation recorded on the file %r") % path
             out = [self.L("[recall: storia del file %r, %d operazioni, dalla più vecchia; per lo stato attuale "
@@ -4039,6 +4255,7 @@ class Manager:
             return self.fit_tokens("\n".join(out), self.cfg.recall_max_tokens)
         q = str(args.get("query") or "").strip()
         if not q:
+            mark_outcome(info, "empty")
             return self.L("recall: serve id, path oppure query", "recall: id, path or query is required")
         exact = self.store.search(conv, q, limit=6, max_idx=max_idx, twin=bool(self.twin))
         fts = self.store.search_fts(conv, q, limit=12, max_idx=max_idx, twin=bool(self.twin))
@@ -4048,6 +4265,7 @@ class Manager:
                 seen.add(h[0])
                 hits.append((h, h in exact))
         if not hits:
+            mark_outcome(info, "empty")
             return self.L("recall: nessun risultato per %r", "recall: no results for %r") % q
         terms = [t.lower() for t in re.findall(r"\w+", q) if len(t) > 1]
         out = [self.L("[recall: %d risultati per %r (prima i testi che contengono la frase esatta, poi per "
@@ -4083,11 +4301,36 @@ class Manager:
                              "offset": a0, "exact": is_exact, **({"cut": True} if was_cut else {})})
         return "\n".join(out)
 
+    def args_id(self, conv: str, i: int, m: dict) -> str:
+        """Id della riga degli argomenti del messaggio i di conv.
+
+        L'id canonico è condiviso da messaggi che canonicalizzano uguale ma hanno testo diverso
+        (chiavi duplicate): la riga della prima conversazione non va riusata per l'altra. Se la riga
+        canonica esiste con un altro testo (o in un'altra conversazione), questa conversazione usa
+        un id derivato dal testo originale, così il suo prompt contiene i suoi argomenti e non quelli
+        del proprietario canonico. Il proprietario (primo inserimento) mantiene l'id canonico.
+        Il chiamante inserisce la riga con questo id (il batch insert lo fa).
+        """
+        canon = aid_for(i, m)
+        raw = args_text(m)
+        row = self.store.get(canon)
+        if row is not None:
+            # Same raw text (even in another conversation): the canonical row carries the same
+            # content, so reusing it is safe and keeps the released behaviour for genuine ties.
+            # Different raw text: the canonical row is another message's arguments, never reuse it.
+            if content_text(row[5]) == raw:
+                return canon
+            return "a" + H("argsraw", str(i), raw)[:12]
+        return canon
+
     def remember_internal(self, conv: str, h_last: str, msgs: list, strip_content: str = "",
-                          strip_reasoning: str = "") -> None:
+                          strip_reasoning: str = "", raw: list | None = None) -> None:
         """Eventi interni (chiamata recall + risultato) inseriti dopo l'ultimo messaggio client, chiavati dal suo
-        hash: alla richiesta successiva vengono reinseriti identici, così il prefisso fisico resta stabile."""
-        self.store.add_insert(h_last, conv, msgs, strip_content, strip_reasoning, scoped=bool(self.twin))
+        hash e dal prefisso esatto: alla richiesta successiva vengono reinseriti identici, così il prefisso
+        fisico resta stabile. Senza `raw` la riga non è verificabile e non viene riprodotta."""
+        rh = raw_fp(raw) if raw is not None else None
+        self.store.add_insert(h_last, conv, msgs, strip_content, strip_reasoning, rh=rh,
+                              scoped=bool(self.twin))
 
     # ---------- ancora di masking ----------
     @staticmethod

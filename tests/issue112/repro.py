@@ -15,7 +15,7 @@ os.environ.setdefault('TMPDIR', str(OUT / 'scratch'))
 Path(os.environ['TMPDIR']).mkdir(parents=True, exist_ok=True)
 tempfile.tempdir = os.environ['TMPDIR']
 sys.path.insert(0, str(REPO))
-from ctxproxy.core import Config, Journal, Store, TokenCounter, NOTES_MARK_EN, AUTO_SUFFIX, chain, rid_for
+from ctxproxy.core import Config, Journal, Store, TokenCounter, NOTES_MARK_EN, AUTO_SUFFIX, chain, rid_for, raw_fp
 from ctxproxy.server import Proxy
 from ctxproxy.upstream import Upstream
 from ctxproxy.fake_engine import FakeEngine, render
@@ -196,10 +196,21 @@ class Notes(unittest.TestCase):
         body = self.send(h)
         self.assertEqual(text_count(body,TIMER),1)
         hs = chain(h,TOOLS)
-        self.proxy.store.add_insert(hs[-1]+AUTO_SUFFIX,'synthetic',
-            [{'role':'user','content':'[context manager: automatic recall] '+TIMER}])
+        # 0.3.39: gli inserti sono per conversazione (chiave (conv, h)): l'inserto di prova va registrato
+        # sulla conversazione di QUESTA richiesta, non su un nome inventato, altrimenti non viene reinserito
+        # (ed è proprio il comportamento voluto: un'altra conversazione non si riprende i nostri inserti).
+        conv, _ = self.proxy.store.find_conv(hs)
+        self.assertTrue(conv)
+        self.proxy.store.add_insert(hs[-1]+AUTO_SUFFIX,conv,
+            [{'role':'user','content':'[context manager: automatic recall] '+TIMER}],
+            rh=raw_fp(h))
         with_insert = self.send(h)
         self.assertEqual(text_count(with_insert,TIMER),2)
+        # un inserto di un'ALTRA conversazione con lo stesso hash non viene reinserito
+        self.proxy.store.add_insert(hs[-1]+AUTO_SUFFIX,'synthetic',
+            [{'role':'user','content':'[context manager: automatic recall] ALIENO-91f0'}])
+        other = self.send(h)
+        self.assertEqual(text_count(other,'ALIENO-91f0'),0)
         self.assertEqual(self.proxy.store.db.execute('SELECT COUNT(*) FROM archive WHERE content=?',(TIMER,)).fetchone()[0],1)
         # build replays persisted inserts even if auto_recall is currently disabled.
         self.assertFalse(self.proxy.cfg.auto_recall)

@@ -21,6 +21,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import re
 import sqlite3
 import sys
 import threading
@@ -40,9 +41,9 @@ CREATE INDEX IF NOT EXISTS temp.passages_conv ON passages(conv, idx);
 CREATE TEMP TABLE IF NOT EXISTS passages_done(rid TEXT, kind TEXT, PRIMARY KEY(rid, kind));
 CREATE VIRTUAL TABLE IF NOT EXISTS temp.p_raw USING fts5(t, content='', tokenize='unicode61 remove_diacritics 2');
 CREATE VIRTUAL TABLE IF NOT EXISTS temp.p_norm USING fts5(t, content='', tokenize='unicode61 remove_diacritics 2');
--- 0.3.24: il filtro di catena del recall (core.chain_ok) legge questa tabella. Qui resta VUOTA: un archivio
--- aperto in sola lettura non ha una «richiesta in corso», quindi il filtro vale come il vecchio idx < max_idx.
-CREATE TEMP TABLE IF NOT EXISTS cur_chain(rid TEXT PRIMARY KEY);
+-- 0.3.24: l'ambito del recall (core.chain_ok) legge questa tabella. Qui resta VUOTA: un archivio
+-- aperto in sola lettura non ha una «richiesta in corso», quindi l'ambito vale come il vecchio idx < max_idx.
+CREATE TEMP TABLE IF NOT EXISTS cur_chain(rid TEXT PRIMARY KEY, idx INT);
 """
 
 RECALL_DESC = (
@@ -51,15 +52,21 @@ RECALL_DESC = (
     "names, errors; `id` for the full text of a piece (with `offset` to continue); `path` for the history of a file "
     "(mode timeline, or first = first write); with `id`, mode neighbors/output/reasoning for nearby messages, the "
     "output of a call or the reasoning of the same turn; mode=tree for a map of the session. 'Strong' results = all "
-    "words in the same passage. Read-only. Result headers and notes are in Italian.")
+    "words in the same passage. Read-only. Pass `conversation` when the archive holds more than one conversation; "
+    "the newest is no longer assumed; an `id` alone is ambiguous then, because a block can be "
+    "shared/deduplicated. Result headers and notes are in Italian.")
 
 
 def recall_schema() -> dict:
     s = {"type": "string"}
     i = {"type": "integer"}
     return {"type": "object", "properties": {
-        "conversation": {**s, "description": "conversation id (see conversations); default: the most recent"},
-        "id": {**s, "description": "id of an archived piece, e.g. r1a2b3c4d5e6"},
+        "conversation": {**s, "description": "conversation id (see conversations). Required when the archive "
+                                            "holds more than one conversation; if omitted and there is exactly "
+                                            "one, that one is used. An `id` alone is ambiguous when several conversations exist (a block "
+                                            "can be shared/deduplicated), so pass the conversation with it."},
+        "id": {**s, "description": "id of an archived piece, e.g. r1a2b3c4d5e6; with several conversations, "
+        "pass `conversation` as well"},
         "query": {**s, "description": "text to search"},
         "queries": {"type": "array", "items": s, "description": "several search variants in one call"},
         "path": {**s, "description": "file path or name: history of operations"},
@@ -117,6 +124,7 @@ def open_readonly(path: str) -> Store:
         if tbl not in names:            # archivi di versioni vecchie
             st.db.execute(ddl)
     st.db.executescript(TEMP_SCHEMA)
+    st.chain_epoch = 0
     return st
 
 
@@ -138,7 +146,59 @@ class Archive:
         self.r2.sx = Structure(self.store)
         self.lock = threading.Lock()
 
+    def close(self):
+        try:
+            self.store.db.close()
+        except Exception:
+            pass
+
+    def __del__(self):
+        self.close()
+
     # ---------------------------------------------------------------- strumenti
+    def _conversation_ids(self, db) -> set:
+        """Every conversation that can hold a block: archive rows, chains, internal inserts, twin
+        membership keys and per-conversation kv settings keys. An upgraded/deduplicated archive can
+        have a second conversation only in kv (no chain, no insert, no archive row of its own);
+        counting only the first three hides it and falls back to the first owner for an id-only
+        lookup. Settings keys end with `:<conversation>`; twin-member keys are
+        `twin-member:<conversation>:<rid>`. Conversation ids are proxy-generated and start with 'c'."""
+        ids = {r[0] for r in db.execute(
+            "SELECT conv FROM archive UNION SELECT conv FROM chains UNION SELECT conv FROM inserts")}
+        for k, v in db.execute("SELECT k, v FROM kv"):
+            if k.startswith("twin-member:"):
+                ids.add(k[len("twin-member:"):].split(":", 1)[0])
+            elif ":" in k and not k.startswith(("twin-pin:", "twin-refused:")):
+                cand = k.rsplit(":", 1)[1]
+                if self._CONV_ID_RE.match(cand):
+                    ids.add(cand)
+            else:
+                try:
+                    ids |= self._json_conversations(json.loads(v))
+                except (TypeError, ValueError):
+                    pass
+        return ids
+
+    _CONV_ID_RE = re.compile(r"^c[0-9a-fA-F-]{1,64}$")
+
+    @classmethod
+    def _json_conversations(cls, obj) -> set:
+        """Conversation ids stored as values of conv-like keys in a JSON kv value (e.g. strata_state)."""
+        if isinstance(obj, dict):
+            out = set()
+            for k, val in obj.items():
+                if (isinstance(val, str) and k.lower() in ("conv", "conversation", "cid")
+                        and cls._CONV_ID_RE.match(val)):
+                    out.add(val)
+                out |= cls._json_conversations(val)
+            return out
+        if isinstance(obj, list):
+            out = set()
+            for val in obj:
+                out |= cls._json_conversations(val)
+            return out
+        return set()
+
     def latest_conv(self) -> str | None:
         with self.store.lock:
             r = self.store.db.execute("SELECT conv FROM archive GROUP BY conv ORDER BY max(created) DESC LIMIT 1"
@@ -149,12 +209,40 @@ class Archive:
         args = dict(args or {})
         conv = str(args.pop("conversation", "") or "").strip()
         rid = str(args.get("id") or "").strip().removeprefix("recall:").removeprefix("id=")
-        if not conv and rid:
-            r = self.store.get(rid)
-            conv = r[1] if r else ""
-        conv = conv or self.latest_conv()
+        if not conv:
+            # A read-only archive has no request in flight, so there is no chain to scope the lookup
+            # with. Silently taking the newest conversation would search a conversation the caller did
+            # not name -- and with several of them it also drops the branch filter. Ask for it. An id
+            # alone is not enough either: a block can be shared/deduplicated, so the id would select
+            # its first owner and expose that conversation's neighbours.
+            # The archive deduplicates identical rows under their first owner, so counting only
+            # `archive` can hide a second conversation that shares the block. Count the conversations
+            # that hold the block through the chain/insert state as well; if more than one has it,
+            # the id (or the newest conversation) is ambiguous and the caller must name the conversation.
+            try:
+                n = len(self._conversation_ids(self.store.db))
+            except sqlite3.OperationalError:
+                n = self.store.db.execute("SELECT count(DISTINCT conv) FROM archive").fetchone()[0]
+            if n > 1:
+                if rid:
+                    return ("conversation is required: the archive holds %d conversations. Pass `conversation` "
+                            "(see the conversations tool); an id alone is ambiguous when several conversations "
+                            "exist." % n)
+                return ("conversation is required: the archive holds %d conversations. Pass `conversation` "
+                        "(see the conversations tool)." % n)
+            if rid:
+                r = self.store.get(rid)
+                if r is None:
+                    return "recall: id %s not found" % rid
+                conv = r[1]
+            else:
+                conv = self.latest_conv()
         if not conv:
             return "empty archive"
+        if rid and self.store.get(rid, conv) is None:
+            # The id is not in the named conversation: a deduplicated row owned by another
+            # conversation must not be returned under the caller's conversation.
+            return "recall: id %s not found in conversation %s" % (rid, conv)
         with self.lock:
             out = self.r2.recall(conv, args, None, [])
         return "[conversation %s]\n%s" % (conv, out)
@@ -163,10 +251,16 @@ class Archive:
         limit = max(1, min(int((args or {}).get("limit") or 20), 500))
         q = str((args or {}).get("query") or "").strip().lower()
         with self.store.lock:
+            ids = self._conversation_ids(self.store.db)
+            self.store.db.execute("CREATE TEMP TABLE IF NOT EXISTS _mcp_convs(conv TEXT PRIMARY KEY)")
+            self.store.db.execute("DELETE FROM _mcp_convs")
+            self.store.db.executemany("INSERT OR IGNORE INTO _mcp_convs(conv) VALUES(?)", [(c,) for c in ids])
             rows = self.store.db.execute(
-                "SELECT conv, count(*), coalesce(sum(tokens), 0), min(created), max(created), "
+                "SELECT a.conv, count(ar.rid), coalesce(sum(ar.tokens), 0), min(ar.created), max(ar.created), "
                 "(SELECT content FROM archive b WHERE b.conv=a.conv AND b.role='user' ORDER BY idx LIMIT 1) "
-                "FROM archive a GROUP BY conv ORDER BY max(created) DESC").fetchall()
+                "FROM _mcp_convs a "
+                "LEFT JOIN archive ar ON ar.conv = a.conv "
+                "GROUP BY a.conv ORDER BY max(ar.created) DESC").fetchall()
             segs = dict(self.store.db.execute("SELECT conv, count(*) FROM segments GROUP BY conv").fetchall())
         out = []
         for conv, n, tok, t0, t1, first in rows:

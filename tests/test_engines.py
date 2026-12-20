@@ -324,18 +324,18 @@ class TestMcp(unittest.TestCase):
         self.assertEqual(self.srv.handle({"jsonrpc": "2.0", "id": 3, "method": "nope"})["error"]["code"], -32601)
 
     def test_recall_query_id_path_tree(self):
-        out = self.call("recall", {"query": "velocità iniziale"})
+        out = self.call("recall", {"conversation": "convA", "query": "velocità iniziale"})
         self.assertIn("conversation convA", out)
         self.assertIn("startSpeed", out)
-        self.assertIn("startSpeed", self.call("recall", {"queries": ["start speed", "velocita"]}),
+        self.assertIn("startSpeed", self.call("recall", {"conversation": "convA", "queries": ["start speed", "velocita"]}),
                       "parole flessibili: startSpeed spezzato")
-        self.assertIn("Ho scritto", self.call("recall", {"id": "r00000000003"}))
-        self.assertIn("src/game.js", self.call("recall", {"path": "src/game.js", "mode": "timeline"}) +
-                      self.call("recall", {"query": "game.js"}))
+        self.assertIn("Ho scritto", self.call("recall", {"conversation": "convA", "id": "r00000000003"}))
+        self.assertIn("src/game.js", self.call("recall", {"conversation": "convA", "path": "src/game.js", "mode": "timeline"}) +
+                      self.call("recall", {"conversation": "convA", "query": "game.js"}))
         # 0.3.1: the MCP server answers in English (Config.prompt_language default; its descriptions were already English)
-        self.assertIn("map of the session", self.call("recall", {"mode": "tree"}))
+        self.assertIn("map of the session", self.call("recall", {"conversation": "convA", "mode": "tree"}))
         self.assertIn("parser", self.call("recall", {"conversation": "convB", "query": "parser"}))
-        self.assertIn("convB", self.call("recall", {"id": "rzzzzzzzzzzz"}), "con id: la conversazione del pezzo")
+        self.assertIn("convB", self.call("recall", {"conversation": "convB", "id": "rzzzzzzzzzzz"}), "con id: la conversazione del pezzo")
 
     def test_conversations_and_journal(self):
         d = json.loads(self.call("conversations"))
@@ -348,8 +348,8 @@ class TestMcp(unittest.TestCase):
         self.assertTrue(all(json.loads(x)["event"] == "recall" and "messages" not in json.loads(x) for x in lines))
 
     def test_read_only(self):
-        self.call("recall", {"query": "snake"})
-        self.call("recall", {"query": "snake"})
+        self.call("recall", {"conversation": "convA", "query": "snake"})
+        self.call("recall", {"conversation": "convA", "query": "snake"})
         self.assertEqual(os.stat(self.db).st_mtime_ns, self.mtime)
         names = {r[0] for r in sqlite3.connect(self.db).execute("SELECT name FROM sqlite_master")}
         self.assertNotIn("passages", names, "indice dei passaggi solo in TEMP")
@@ -361,7 +361,7 @@ class TestMcp(unittest.TestCase):
             {"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}},
             {"jsonrpc": "2.0", "method": "notifications/initialized"},
             {"jsonrpc": "2.0", "id": 2, "method": "tools/call",
-             "params": {"name": "recall", "arguments": {"query": "snake"}}}]) + b"\nnon-json\n")
+             "params": {"name": "recall", "arguments": {"conversation": "convA", "query": "snake"}}}]) + b"\nnon-json\n")
         out = io.BytesIO()
         self.srv.serve_stdio(inp, out)
         resp = [json.loads(x) for x in out.getvalue().splitlines()]

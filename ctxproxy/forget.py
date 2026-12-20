@@ -126,6 +126,28 @@ def plan(db, data, conv, slot, arc, live_roots):
     rows = {t: db.execute("SELECT count(*) FROM %s WHERE conv=?" % ident(t), (conv,)).fetchone()[0]
             for t, cols in tables.items() if "conv" in cols}
     keys = kv_keys(db, tables, conv)
+    # Membership keys are per conversation and are not part of the forgotten conv's own kv entries, but a
+    # row deleted with the conversation can still be referenced by another conversation's membership key
+    # (shared/deduplicated archive rows). Drop those stale keys too: otherwise a later conversation that
+    # reuses the id can be resolved through the stale membership and leak its text into a pin.
+    member_keys = set()
+    if "kv" in tables:
+        # Keys where this conv is a member: covering a row owned by another conversation that survives
+        # the forget (the second-owner direction) as well as the rows this conv owns (deleted below).
+        member_keys.update(k for (k,) in db.execute(
+            "SELECT k FROM kv WHERE instr(k, 'twin-member:' || ? || ':') = 1", (conv,)))
+        if "archive" in tables:
+            for (rid,) in db.execute("SELECT rid FROM archive WHERE conv=?", (conv,)):
+                member_keys.update(k for (k,) in db.execute(
+                    "SELECT k FROM kv WHERE k LIKE 'twin-member:%:' || ?", (rid,)))
+        # Keys whose rid no longer exists are stale (an older partial forget can leave one behind);
+        # prune them so a reused id cannot resolve a row through them.
+        for (k,) in db.execute("SELECT k FROM kv WHERE k LIKE 'twin-member:%'"):
+            parts = k.split(":", 2)
+            if len(parts) == 3 and not db.execute(
+                    "SELECT 1 FROM archive WHERE rid=? LIMIT 1", (parts[2],)).fetchone():
+                member_keys.add(k)
+    member_keys = sorted(member_keys)
     dropped = {t: db.execute("SELECT count(*) FROM %s" % ident(t)).fetchone()[0] for t in INDEX if t in tables}
     files = []
     if slot and Path(slot).exists():
@@ -177,10 +199,11 @@ def plan(db, data, conv, slot, arc, live_roots):
             kept = {k: v for k, v in obj.items() if not state_name(k, conv)}
             if len(kept) != len(obj):
                 rewrites[owners] = json.dumps(kept, ensure_ascii=False, indent=0).encode("utf-8")
-    if not (sum(rows.values()) or keys or any(p not in garbage for p in files) or jrows or rewrites):
+    if not (sum(rows.values()) or keys or member_keys or any(p not in garbage for p in files) or jrows or rewrites):
         raise ValueError("conversation not found: %s" % conv)
-    return dict(rows=rows, keys=keys, dropped=dropped, files=files, manifests=manifests, garbage=garbage,
-                journal=journal, journal_rows=jrows, journal_bytes=jbytes, rewrites=rewrites)
+    return dict(rows=rows, keys=keys, member_keys=member_keys, dropped=dropped, files=files,
+                manifests=manifests, garbage=garbage, journal=journal, journal_rows=jrows,
+                journal_bytes=jbytes, rewrites=rewrites)
 
 
 @contextmanager
@@ -204,6 +227,9 @@ def report(p, conv, dry_run):
     for t, n in sorted(p["rows"].items()):
         print("  table %s: %d rows%s" % (t, n, " (conversation match; full index dropped below)" if t in INDEX else ""))
     print("  kv: %d entries (%s)" % (len(p["keys"]), ", ".join(p["keys"]) or "none"))
+    if p.get("member_keys"):
+        print("  stale twin membership keys for the deleted rows: %d (%s)" %
+              (len(p["member_keys"]), ", ".join(p["member_keys"])))
     print("  structured recall index: drop %s (rebuilt lazily for surviving conversations)" %
           (", ".join("%s=%d rows" % x for x in p["dropped"].items()) or "none"))
     for path in p["files"]:
@@ -225,7 +251,8 @@ def apply(dbpath, p, conv, arc):
         with db:
             for table in p["rows"]:
                 db.execute("DELETE FROM %s WHERE conv=?" % ident(table), (conv,))
-            db.executemany("DELETE FROM kv WHERE k=?", [(k,) for k in p["keys"]])
+            db.executemany("DELETE FROM kv WHERE k=?",
+                           [(k,) for k in p["keys"] + p.get("member_keys", [])])
             for table in p["dropped"]:
                 db.execute("DROP TABLE %s" % ident(table))
             if "archive_fts" in schema(db):
@@ -328,6 +355,10 @@ def main(argv=None):
                     print("INCOMPLETE: some data could not be removed; fix the errors and retry.", file=sys.stderr)
                     return 1
                 print("Forgot %s. FTS rebuilt, SQLite vacuumed, state removed and journal filtered." % a.conv)
+                print("WARNING: this deletes the archive copy, not the conversation the client still has. "
+                      "If the same agent session continues and sends the same conversation id/hint, the next "
+                      "request re-archives the history. Close/reset that session (or start a new one) before "
+                      "forgetting.")
                 return 0
     except (OSError, ValueError, sqlite3.Error, KvaError) as e:
         print("forget: %s" % e, file=sys.stderr)

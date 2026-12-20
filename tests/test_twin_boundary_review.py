@@ -51,7 +51,7 @@ class TestInsertBoundary(unittest.TestCase):
         self.assertEqual(untagged['content'], twin.neutralize(PAYLOAD))
         self.assertTrue(recall.startswith('<|mem '))
         self.assertIn(twin.neutralize(PAYLOAD), recall)
-        m.remember_internal(p.conv, p.hs[-1], internal)
+        m.remember_internal(p.conv, p.hs[-1], internal, raw=h)
         replay = m.prepare({'messages': h, 'max_tokens': 256})
         got = next(x for x in replay.messages if x.get('tool_call_id') == 'lookup')
         self.assertEqual(got['content'], recall)
@@ -62,7 +62,7 @@ class TestInsertBoundary(unittest.TestCase):
         h = [{'role': 'user', 'content': 'go'}]
         p = m.prepare({'messages': h, 'max_tokens': 256})
         m.remember_internal(p.conv, p.hs[-1], [{'role': 'assistant', 'content': PAYLOAD}],
-                            strip_content=PAYLOAD, strip_reasoning=PAYLOAD)
+                            strip_content=PAYLOAD, strip_reasoning=PAYLOAD, raw=h)
         follow = h + [{'role': 'assistant', 'content': PAYLOAD + 'tail',
                        'reasoning_content': PAYLOAD + 'thought'}]
         replay = m.prepare({'messages': follow, 'max_tokens': 256})
@@ -78,7 +78,7 @@ class TestInsertBoundary(unittest.TestCase):
                 a, _, _ = manager(cfg, store=st)
                 pa = a.prepare(req, hint='A', twin='v1' if source_on else None)
                 internal = [{'role': 'assistant', 'content': 'private insert ' + PAYLOAD}]
-                a.remember_internal(pa.conv, pa.hs[-1], internal)
+                a.remember_internal(pa.conv, pa.hs[-1], internal, raw=req["messages"])
                 b, _, _ = manager(cfg, store=st)
                 pb = b.prepare(req, hint='B', twin='v1' if target_on else None)
                 self.assertNotIn('private insert', all_text(pb))
@@ -209,6 +209,32 @@ class TestArchiveMembership(unittest.TestCase):
         p = m.prepare({'messages': h, 'max_tokens': 256})
         self.assertIn(f'id={rid} ', p.messages[-1]['content'])
         self.assertEqual(st.db.execute('SELECT count(*) FROM masks').fetchone()[0], 0)
+
+    def test_segmented_twin_index_uses_the_conversation_resolved_args_id(self):
+        """The segmented twin rebuilds the tail over the full history with a cut, so a hidden argument
+        block belongs to the index. When the canonical arguments row is owned by another conversation
+        (same canonical JSON, different raw text) the index must publish this conversation's resolved id,
+        never the canonical id that would resolve to the other conversation's text."""
+        from ctxproxy.core import aid_for, chain
+        st = Store(':memory:')
+        cfg = {'twin_protocol': 'v1', 'segments_enabled': True, 'window': 4000,
+               'allow_small_window': True, 'mask_trigger': 10 ** 9, 'mask_target': 10 ** 9,
+               'reserve': 100, 'default_response': 256}
+        hA = history(n=4)
+        hB = history(n=4)
+        spec = 2 + 4 * (len(hA) // 4 - 1)  # last assistant tool call
+        hA[spec]['tool_calls'][0]['function']['arguments'] = '{"path":"x","other":1}'
+        hB[spec]['tool_calls'][0]['function']['arguments'] = '{"other":1,"path":"x"}'
+        a, _, _ = manager(cfg, store=st)
+        a.prepare({'messages': hA, 'max_tokens': 256}, hint='A')
+        b, _, _ = manager(cfg, store=st)
+        pb = b.prepare({'messages': hB, 'max_tokens': 256}, hint='B')
+        canon = aid_for(spec, hA[spec])
+        private = b.args_id(pb.conv, spec, hB[spec])
+        self.assertNotEqual(canon, private)
+        state = b.twin_state(pb.conv, hB, chain(hB, None), spec + 2, 1000)
+        self.assertNotIn(canon, state)
+        self.assertIn(f'id={private} ', state)
 
 
 if __name__ == '__main__':

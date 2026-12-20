@@ -161,16 +161,14 @@ class TestInternalReceipts(unittest.TestCase):
 class TestOffModeIsolation(unittest.TestCase):
     """5, 6, 7 — cross-conversation reads of the ORDINARY state (archive by id, persisted inserts, masks).
 
-    These three paths behave EXACTLY the same on 0.3.38 (178da0d), with the protocol never involved: the
-    counterexamples were executed on the release and on this branch and gave the same answer, so they are
-    pre-existing defects of the released product, not something this branch introduces. They stay out of
-    this change on purpose, because the promise this branch has to keep is that with the protocol off the
-    prompt, the journal and the archive are byte for byte those of the release. The tests below pin that
-    equality down, so a future repair of the released behavior is a deliberate decision and not a drift.
-    See RESULT-A.md and docs/twin-protocol.md, "what the protocol does not change".
+    On 0.3.38 (178da0d) these paths resolved an id from another conversation: the protocol was not
+    involved, so it was a defect of the release, not of the twin mode. The single-scope fix (PR #122)
+    closes it for every mode; the tests below pin the new behavior and, for the conversation that owns
+    the block, the byte-for-byte prompt identity with the release. A future repair of the old behavior
+    would be a regression, not a drift.
     """
 
-    def test_off_mode_recall_by_id_keeps_the_released_global_fallback(self):
+    def test_off_mode_recall_by_id_does_not_read_another_conversation(self):
         st = Store(":memory:")
         a, _, _ = manager({"twin_protocol": "v1", "mask_enabled": False}, store=st)
         ha = history(n=1, output="A_ONLY_SECRET=purple-7319\n")
@@ -181,7 +179,9 @@ class TestOffModeIsolation(unittest.TestCase):
         pb = b.prepare({"messages": history(n=1, output="B text\n"), "max_tokens": 256}, hint="B")
         self.assertFalse(b.twin)
         self.assertIsNone(st.get(foreign, pb.conv))
-        self.assertIn("A_ONLY_SECRET", b.recall(pb.conv, {"id": foreign}))     # as on 0.3.38
+        out = b.recall(pb.conv, {"id": foreign})
+        self.assertNotIn("A_ONLY_SECRET", out)
+        self.assertTrue("not found" in out.lower() or "non trovato" in out.lower(), out)
 
     def test_a_twin_conversation_still_refuses_a_foreign_id(self):
         """What this branch DOES guarantee: with the protocol on there is no global fallback."""
@@ -203,7 +203,8 @@ class TestOffModeIsolation(unittest.TestCase):
         a, _, _ = manager({"twin_protocol": "v1", "mask_enabled": False}, store=st)
         pa = a.prepare({"messages": anchor, "max_tokens": 256}, hint="A")
         a.remember_internal(pa.conv, pa.hs[-1],
-                            [{"role": "assistant", "content": "A_INTERNAL_ONLY=violet-8841 " + DROP}])
+                            [{"role": "assistant", "content": "A_INTERNAL_ONLY=violet-8841 " + DROP}],
+                            raw=anchor)
         b, _, _ = manager({"twin_protocol": "v1", "mask_enabled": False}, store=st)
         pb = b.prepare({"messages": anchor, "max_tokens": 256}, hint="B")
         self.assertNotIn("A_INTERNAL_ONLY", all_text(pb))       # what the protocol guarantees

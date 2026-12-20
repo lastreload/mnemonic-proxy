@@ -1,5 +1,72 @@
 # Changelog
 
+## Unreleased
+
+- **One recall scope for every path (conversation isolation).** Four defects next to PR #69, each with a test
+  that is red on `main`:
+  - **No read outside the conversation.** `store.get(rid, conv) or store.get(rid)` in the legacy recall, the leaf
+    selector and `Recall2._row` could resolve an id belonging to another conversation of the same archive and
+    continue `around` there. All paths now use one scope (`Manager.row_in_scope`): the current conversation plus
+    the ids of the prefix being sent **now**. The second part is required: archive ids do not contain the
+    conversation and inserts are `INSERT OR IGNORE`, so identical text at the same position stays under the first
+    owning conversation while being part of the prompt sent now. No global fallback. The same scope restores
+    reachability of a deduplicated block by id on the paging path, which used to answer `not found`.
+  - **Sibling branches below `max_idx`.** `idx < max_idx` did not isolate an abandoned branch whose divergence
+    is before the last human message: those blocks have a low index and passed on every path (id, query/FTS,
+    file history, `mode=output`/`neighbors`/`call`, `mode=tree`). `cur_chain` now stores each id's index and the
+    scope is chain membership **where the chain has authority** (the indices the current prefix covers), the old
+    index cut elsewhere. With an empty `cur_chain` (read-only MCP, benches, direct calls: no request in flight)
+    behaviour is unchanged. Declared perimeter: an archive block of this conversation that is not in the prefix
+    being sent and sits at an index the prefix covers is indistinguishable from an abandoned branch, so it is no
+    longer recallable during a request. This affects one real configuration: a client that pins the conversation
+    and compacts its own history.
+  - **`auto_recall` used a different limit** (the trigger index instead of the last human message), so with the
+    error trigger the automatic hint could cite an id the manual recall refuses. Same limit now, stated in the
+    `auto_recall` journal event (`max_idx`).
+  - **Journal.** The `recall` event carries `outcome` (`content` / `link` / `empty` / `not_found`; a `mode=output`
+    link is `link`, not a result) and `max_idx`.
+- **The state derived from the archive is scoped too** (security review of the branch, one red test per finding):
+  internal replay events (`inserts`) were keyed by chain hash alone and read without the conversation, so two
+  conversations with the same prefix replayed each other's recall results verbatim in the physical prompt; the
+  key is now `(conv, h)`, with a migration that keeps every existing row with its conversation. Id-page headers
+  took the conversation from the record (the first owner of a deduplicated block) and call→output links came
+  from all branches; both are bound to the request's scope and the cache follows the chain. The file register
+  was filtered on `rid_out` only and keyed without `rid_args`, so an abandoned branch could hide the live one;
+  both ends must be in scope and the key includes `rid_args` (migrated). `mode=first` now filters the reasoning
+  of the same message by scope. Two asymmetries are documented and left as they are: a deduplicated block is
+  reachable by id but not findable by `query`/FTS (searches are scoped to the conversation first), and
+  `cur_chain` stays in the connection after the request (the server serializes the whole operation).
+- **`mnemonic-mcp` no longer guesses the conversation.** A read-only archive has no request in flight, so there
+  is no chain; omitting `conversation` used to open the newest conversation and drop the branch filter. The tool
+  now requires `conversation` when the archive holds more than one (an `id` still infers its own conversation;
+  with exactly one conversation, that one is used). The tool description says so.
+- **MCP guard counts kv-only conversations.** In an upgraded/deduplicated archive a second conversation can
+  exist only as a twin membership key (no chain, insert or archive row of its own). The read-only guard
+  counted only `archive`/`chains`/`inserts`, treated the archive as one conversation and could return the
+  first owner's rows for an id-only lookup; it now counts the membership keys, per-conversation kv
+  settings keys and conversation ids inside JSON kv values (e.g. `strata_state`) too, and lists them in
+  `conversations` with the exact conversation id (the key is `twin-member:<conv>:<rid>`, settings keys end
+  with `:<conversation>`).
+- **Forget drops stale twin membership keys.** A shared/deduplicated row owned by the forgotten conversation
+  can still be referenced by another conversation's membership key. If that id is reused later with different
+  raw text, the stale key could resolve the new row and a pin could copy its text. Forgetting now removes the
+  membership keys of the rows it deletes, for every conversation, and the keys where the forgotten conv is the
+  member (so forgetting the second owner of a shared row cannot leave a key that a reused id would follow).
+  A retry for a conversation left with only an orphan membership key finds it through that key and cleans it
+  instead of raising "conversation not found". It also prunes membership keys whose rid no longer exists
+  (an older partial forget can leave one behind), so a reused id cannot resolve a row through them. Archiving
+  a rid that did not exist before drops stale membership keys for that rid before granting the new ones, so a
+  reused canonical id cannot be resolved through a key left by another conversation.
+- **Segmented twin hidden index resolves ids per conversation.** The segmented twin rebuilds the tail over
+  the full history with a cut, so a hidden argument block belongs to the index. When the canonical arguments
+  row is owned by another conversation (same canonical JSON, different raw text), the index now publishes
+  the current conversation's resolved id, never the canonical id that would resolve to the other
+  conversation's text. Without a segment cut the released canonical index is unchanged.
+- **`forget` warns that the client's copy is not deleted.** The command removes the archive copy, but if the same
+  agent session continues and sends the same conversation id/hint, the next request re-archives the history.
+  Close/reset that session (or start a new one) before forgetting; the warning is printed after a successful
+  deletion and `docs/manual-forget.md` explains it.
+
 ## 0.3.40 — 2026-12-18
 
 - **Colibri, via generic OpenAI.** Colibri 2.4.0 qualified through `--engine openai` with a short functional run on
@@ -93,7 +160,6 @@
   placeholder costs 114.5 tokens on average, the `<|mem …|>` marker 61.2 — 27,490 tokens back, 46.6 % less. One
   index line costs 40.1 on average. Without the `key` field the marker costs 46.4 (59.5 % less); with 5 terms,
   64.6.
-
 ## 0.3.38 — 2026-12-07
 
 - **Unknown config fields are reported at startup.** A top-level `--config` key that is not a known option

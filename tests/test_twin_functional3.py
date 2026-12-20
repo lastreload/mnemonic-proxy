@@ -67,7 +67,10 @@ class TestOffModeRecallTie(unittest.TestCase):
         m.recall(p.conv, {"query": NEEDLE}, max_idx=len(msgs) - 1)
         st.db.set_trace_callback(None)
         self.assertTrue(seen)
-        self.assertFalse([q for q in seen if "twin-member" in q])
+        # The recall SELECTs must not carry the clause; a maintenance DELETE that drops a stale twin
+        # key for a newly archived rid is a write, not a recall query, and is allowed even in OFF mode.
+        self.assertFalse([q for q in seen
+                          if "twin-member" in q and q.lstrip().upper().startswith("SELECT")])
 
     def test_the_protocol_clause_is_there_when_the_protocol_is_on(self):
         m, st = plain({"twin_protocol": "v1"})
