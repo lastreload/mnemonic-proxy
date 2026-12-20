@@ -40,6 +40,11 @@
   is no chain; omitting `conversation` used to open the newest conversation and drop the branch filter. The tool
   now requires `conversation` when the archive holds more than one (an `id` still infers its own conversation;
   with exactly one conversation, that one is used). The tool description says so.
+- **Segmented twin hidden index resolves ids per conversation.** The segmented twin rebuilds the tail over
+  the full history with a cut, so a hidden argument block belongs to the index. When the canonical arguments
+  row is owned by another conversation (same canonical JSON, different raw text), the index now publishes
+  the current conversation's resolved id, never the canonical id that would resolve to the other
+  conversation's text. Without a segment cut the released canonical index is unchanged.
 - **`forget` warns that the client's copy is not deleted.** The command removes the archive copy, but if the same
   agent session continues and sends the same conversation id/hint, the next request re-archives the history.
   Close/reset that session (or start a new one) before forgetting; the warning is printed after a successful

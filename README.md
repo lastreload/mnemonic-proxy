@@ -68,6 +68,9 @@ Measured on our hardware, mostly single runs ([details](docs/benchmarks.md)):
 - It does not make the model smarter. Keeping the text exact does not guarantee that the model looks for it, or
   looks in the right place.
 - Search is by words, not by meaning: a paraphrase with no word in common can miss.
+- A block stored once because two conversations share it byte-for-byte is reachable by id in either
+  conversation, but a search in the second one does not return it: searches are scoped to the conversation
+  before they look.
 - Fast resume needs a server that can save its state: llama-server and Strata (ds4-server keeps its own, and
   Colibri resumes on its own with `Q38_PREFIX_DISK=1`). The other servers get everything else.
 - The model still sees one window at a time. The rest is retrievable, not "in context".

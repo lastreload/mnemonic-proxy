@@ -2734,7 +2734,6 @@ class Manager:
             marks = self.store.twin_marks(conv)
             out.update(rid_for(i, m) for i, m in enumerate(msgs)
                        if m.get("role") == "tool" and rid_for(i, m) in marks)
-        segmented = start > 0
         for i in range(1, min(start, len(msgs))):
             m = msgs[i]
             out.add(rid_for(i, m))
@@ -2743,8 +2742,6 @@ class Manager:
                     out.add(tid_for(i, m))
                 if m.get("tool_calls"):
                     out.add(aid_for(i, m))
-                    if segmented:
-                        out.add(self.args_id(conv, i, m))
         return out
 
     def _auto_query(self, msgs, trigger_idx) -> tuple[str, list[str]]:
@@ -3722,16 +3719,21 @@ class Manager:
         if not self.twin:
             return ""
         est = getattr(est, "stable", est)
+        # The segmented twin rebuilds the tail over the full history with a cut: there the hidden index
+        # includes pre-cut argument blocks and must use the conversation-resolved id, never a canonical id
+        # owned by another conversation. Without a cut the released index is unchanged.
+        resolved = start > 0 or bool(self.store.segments(conv))
         hidden = self._hidden_rids(msgs, hs, start, conv)
+        if resolved:
+            # The resolved id of every pre-cut tool call: the canonical row may be another conversation's
+            # raw text, so the index must not publish that id for this conversation.
+            hidden.update(self.args_id(conv, i, m) for i, m in enumerate(msgs[:start])
+                          if m.get("role") == "assistant" and m.get("tool_calls"))
         marks = self.store.twin_marks(conv)
         # The token count of a hidden block must be the SAME number in the index and in its <|mem|>
         # placeholder: both come from the masks table when there is a mask row for it.
         all_masks = self._masks_for(hs + [h + THINK_SUFFIX for h in hs] + [h + ARGS_SUFFIX for h in hs])
         tok_by_rid = {rid: n for rid, n in all_masks.values()}
-        # The segmented twin rebuilds the tail over the full history with a cut: there the hidden index
-        # includes pre-cut argument blocks and must use the conversation-resolved id, never a canonical id
-        # owned by another conversation. Without a cut the released index is unchanged.
-        resolved = start > 0 or bool(self.store.segments(conv))
         blocks = self._twin_blocks(conv, msgs, hidden, marks, tok_by_rid, resolved)
         cap = max(0, int(getattr(self.cfg, "twin_index_max_tokens", 0) or 0))
         candidates = [(j, twinp.index_line(b["id"], b["kind"], b["tok"], b["prov"], b["keys"], b["superseded"]))
