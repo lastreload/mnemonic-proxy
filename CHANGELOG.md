@@ -43,13 +43,16 @@
 - **MCP guard counts kv-only conversations.** In an upgraded/deduplicated archive a second conversation can
   exist only as a twin membership key (no chain, insert or archive row of its own). The read-only guard
   counted only `archive`/`chains`/`inserts`, treated the archive as one conversation and could return the
-  first owner's rows for an id-only lookup; it now counts the membership keys too and lists them in
-  `conversations` with the exact conversation id (the key is `twin-member:<conv>:<rid>`).
+  first owner's rows for an id-only lookup; it now counts the membership keys and per-conversation kv
+  settings keys too and lists them in `conversations` with the exact conversation id (the key is
+  `twin-member:<conv>:<rid>`, and settings keys end with `:<conversation>`).
 - **Forget drops stale twin membership keys.** A shared/deduplicated row owned by the forgotten conversation
   can still be referenced by another conversation's membership key. If that id is reused later with different
   raw text, the stale key could resolve the new row and a pin could copy its text. Forgetting now removes the
   membership keys of the rows it deletes, for every conversation, and the keys where the forgotten conv is the
   member (so forgetting the second owner of a shared row cannot leave a key that a reused id would follow).
+  A retry for a conversation left with only an orphan membership key finds it through that key and cleans it
+  instead of raising "conversation not found".
 - **Segmented twin hidden index resolves ids per conversation.** The segmented twin rebuilds the tail over
   the full history with a cut, so a hidden argument block belongs to the index. When the canonical arguments
   row is owned by another conversation (same canonical JSON, different raw text), the index now publishes
