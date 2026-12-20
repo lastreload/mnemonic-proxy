@@ -252,6 +252,29 @@ class TestForget(unittest.TestCase):
         finally:
             st.db.close()
 
+    def test_reuse_in_off_mode_invalidates_a_stale_membership_key(self):
+        # C archives the same rid with the twin protocol off after a partial forget left B's key;
+        # the stale-key drop runs for a new rid in any mode, so B must not resolve C's row.
+        st = Store(str(self.data / "archive.sqlite"))
+        try:
+            rid = aid_for(2, {"x": 0})
+            st.archive_many([(rid, "cA", 2, "user", None, "A-ONLY-SECRET", 10, 1.0),
+                             (rid, "cB", 2, "user", None, "A-ONLY-SECRET", 10, 1.0)], twin=True)
+            st.db.execute("DELETE FROM archive WHERE rid=?", (rid,))
+            st.archive_many([(rid, "cC", 2, "user", None, "C-ONLY-SECRET", 10, 1.0)], twin=False)
+        finally:
+            st.db.close()
+        st = Store(str(self.data / "archive.sqlite"))
+        try:
+            m = Manager(Config(), st, TokenCounter(3.5), Journal(None))
+            m.twin = "v1"
+            m._twin_pin("cB", 5, {"id": rid})
+            pins = st.pins("cB")
+            text = pins[0][2] if pins else ""
+            self.assertNotIn("C-ONLY-SECRET", text)
+        finally:
+            st.db.close()
+
     def test_unknown_id_no_changes(self):
         before = hashes(self.root)
         st, _, err = self.run_forget("--conv", "unknown")
