@@ -40,9 +40,9 @@ CREATE INDEX IF NOT EXISTS temp.passages_conv ON passages(conv, idx);
 CREATE TEMP TABLE IF NOT EXISTS passages_done(rid TEXT, kind TEXT, PRIMARY KEY(rid, kind));
 CREATE VIRTUAL TABLE IF NOT EXISTS temp.p_raw USING fts5(t, content='', tokenize='unicode61 remove_diacritics 2');
 CREATE VIRTUAL TABLE IF NOT EXISTS temp.p_norm USING fts5(t, content='', tokenize='unicode61 remove_diacritics 2');
--- 0.3.24: il filtro di catena del recall (core.chain_ok) legge questa tabella. Qui resta VUOTA: un archivio
--- aperto in sola lettura non ha una «richiesta in corso», quindi il filtro vale come il vecchio idx < max_idx.
-CREATE TEMP TABLE IF NOT EXISTS cur_chain(rid TEXT PRIMARY KEY);
+-- 0.3.24: l'ambito del recall (core.chain_ok) legge questa tabella. Qui resta VUOTA: un archivio
+-- aperto in sola lettura non ha una «richiesta in corso», quindi l'ambito vale come il vecchio idx < max_idx.
+CREATE TEMP TABLE IF NOT EXISTS cur_chain(rid TEXT PRIMARY KEY, idx INT);
 """
 
 RECALL_DESC = (
@@ -51,14 +51,17 @@ RECALL_DESC = (
     "names, errors; `id` for the full text of a piece (with `offset` to continue); `path` for the history of a file "
     "(mode timeline, or first = first write); with `id`, mode neighbors/output/reasoning for nearby messages, the "
     "output of a call or the reasoning of the same turn; mode=tree for a map of the session. 'Strong' results = all "
-    "words in the same passage. Read-only. Result headers and notes are in Italian.")
+    "words in the same passage. Read-only. Pass `conversation` when the archive holds more than one conversation; "
+    "the newest is no longer assumed. Result headers and notes are in Italian.")
 
 
 def recall_schema() -> dict:
     s = {"type": "string"}
     i = {"type": "integer"}
     return {"type": "object", "properties": {
-        "conversation": {**s, "description": "conversation id (see conversations); default: the most recent"},
+        "conversation": {**s, "description": "conversation id (see conversations). Required when the archive "
+                                            "holds more than one conversation; if omitted and there is exactly "
+                                            "one, that one is used. An `id` also identifies its conversation."},
         "id": {**s, "description": "id of an archived piece, e.g. r1a2b3c4d5e6"},
         "query": {**s, "description": "text to search"},
         "queries": {"type": "array", "items": s, "description": "several search variants in one call"},
@@ -117,6 +120,7 @@ def open_readonly(path: str) -> Store:
         if tbl not in names:            # archivi di versioni vecchie
             st.db.execute(ddl)
     st.db.executescript(TEMP_SCHEMA)
+    st.chain_epoch = 0
     return st
 
 
@@ -151,8 +155,19 @@ class Archive:
         rid = str(args.get("id") or "").strip().removeprefix("recall:").removeprefix("id=")
         if not conv and rid:
             r = self.store.get(rid)
-            conv = r[1] if r else ""
-        conv = conv or self.latest_conv()
+            if r is None:
+                return "recall: id %s not found" % rid
+            conv = r[1]
+        if not conv:
+            # A read-only archive has no request in flight, so there is no chain to scope the lookup
+            # with. Silently taking the newest conversation would search a conversation the caller did
+            # not name -- and with several of them it also drops the branch filter. Ask for it; an id
+            # already identifies its conversation, so `id` alone still works.
+            n = self.store.db.execute("SELECT count(DISTINCT conv) FROM archive").fetchone()[0]
+            if n > 1:
+                return ("conversation is required: the archive holds %d conversations. Pass `conversation` "
+                        "(see the conversations tool), or `id` of a piece to infer it." % n)
+            conv = self.latest_conv()
         if not conv:
             return "empty archive"
         with self.lock:
