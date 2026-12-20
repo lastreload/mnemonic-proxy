@@ -40,6 +40,15 @@
   is no chain; omitting `conversation` used to open the newest conversation and drop the branch filter. The tool
   now requires `conversation` when the archive holds more than one (an `id` still infers its own conversation;
   with exactly one conversation, that one is used). The tool description says so.
+- **MCP guard counts kv-only conversations.** In an upgraded/deduplicated archive a second conversation can
+  exist only as a twin membership key (no chain, insert or archive row of its own). The read-only guard
+  counted only `archive`/`chains`/`inserts`, treated the archive as one conversation and could return the
+  first owner's rows for an id-only lookup; it now counts the membership keys too and lists them in
+  `conversations`.
+- **Forget drops stale twin membership keys.** A shared/deduplicated row owned by the forgotten conversation
+  can still be referenced by another conversation's membership key. If that id is reused later with different
+  raw text, the stale key could resolve the new row and a pin could copy its text. Forgetting now removes the
+  membership keys of the rows it deletes, for every conversation.
 - **Segmented twin hidden index resolves ids per conversation.** The segmented twin rebuilds the tail over
   the full history with a cut, so a hidden argument block belongs to the index. When the canonical arguments
   row is owned by another conversation (same canonical JSON, different raw text), the index now publishes
