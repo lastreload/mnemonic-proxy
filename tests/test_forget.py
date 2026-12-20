@@ -238,7 +238,7 @@ class TestForget(unittest.TestCase):
             st.archive_many([(rid, "cA", 2, "user", None, "A-ONLY-SECRET", 10, 1.0),
                              (rid, "cB", 2, "user", None, "A-ONLY-SECRET", 10, 1.0)], twin=True)
             st.db.execute("DELETE FROM archive WHERE rid=?", (rid,))
-            st.archive_many([(rid, "cC", 2, "user", None, "C-ONLY-SECRET", 10, 1.0)], twin=False)
+            st.archive_many([(rid, "cC", 2, "user", None, "C-ONLY-SECRET", 10, 1.0)], twin=True)
         finally:
             st.db.close()
         st = Store(str(self.data / "archive.sqlite"))

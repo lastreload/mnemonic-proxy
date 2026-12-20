@@ -1125,7 +1125,7 @@ class Store:
 
     def archive_many(self, rows: list[tuple], *, twin=False) -> None:
         with self.lock:
-            if rows:
+            if twin and rows:
                 # A rid that did not exist before the batch is new: drop membership keys left by an
                 # older partial state (a deleted first owner without its keys), so they cannot resolve
                 # the new row for a different conversation.
