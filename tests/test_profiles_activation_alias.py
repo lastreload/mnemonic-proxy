@@ -228,14 +228,24 @@ class TestActivationAlias(ProfileBase):
         self.turn()
         self.assertEqual(self.probes(), 1)
 
-    def test_undeclared_alias_keeps_existing_probe_and_restore_behavior(self):
+    def test_undeclared_alias_does_not_lose_or_restore_state(self):
+        """Issue #112: with no declared alias the activation probe is a real engine request the
+        Tracker never saw, so it must not read as a foreign_request and force a restore."""
         self.proxy.specs[0].values.pop('engine_aliases')
         for _ in range(5):
             self.turn()
         self.assertEqual(self.probes(), 6)
-        self.assertEqual(len(self.events('strata_state_lost')), 4)
-        self.assertTrue(all(e['reason'] == 'foreign_request' for e in self.events('strata_state_lost')))
-        self.assertEqual(sum(slot[0] == 'restore' for slot in self.engine.slots), 4)
+        self.assertEqual(self.events('strata_state_lost'), [])
+        self.assertEqual(sum(slot[0] == 'restore' for slot in self.engine.slots), 0)
+
+    def test_undeclared_alias_count_tokens_does_not_lose_state(self):
+        """#112: count_tokens probes as well; the counter adoption covers both entry points."""
+        self.proxy.specs[0].values.pop('engine_aliases')
+        for _ in range(5):
+            self.count()
+            self.turn()
+        self.assertEqual(self.events('strata_state_lost'), [])
+        self.assertEqual(sum(slot[0] == 'restore' for slot in self.engine.slots), 0)
 
     def test_real_foreign_request_still_invalidates_and_restores(self):
         from ctxproxy.upstream import Upstream

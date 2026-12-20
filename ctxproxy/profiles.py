@@ -342,6 +342,15 @@ class ProfileProxy:
                                "could not activate model %r before reading its context (HTTP %d): %s"
                                % (model, st, data[:300].decode("utf-8", "replace")), "model_activation_failed")
         self.active_model = model
+        child = self.contexts.get(model) if hasattr(self, "contexts") else None
+        if child is not None:
+            tracker = getattr(child.up, "adopt_engine_counter", None)
+            if tracker is not None:
+                # The probe is a real request the Tracker does not wrap. Adopt the engine counter
+                # so the next check cannot read it as a foreign_request and restore a state that
+                # the probe itself did not change (#112).
+                from .engines import _get_json
+                tracker(_get_json(self.up, "/v1/status") or {})
 
     @staticmethod
     def _copy_cfg(dst: Config, src: Config):

@@ -216,6 +216,24 @@ class Tracker:
             raise
         return _TrackedStream(call, lambda u: self._after(text, s, u), lambda: self._set(None))
 
+    def adopt_engine_counter(self, status: dict) -> None:
+        """The proxy made a request the Tracker does not wrap (an activation probe).
+
+        Adopt the engine's request counter so the next check cannot mistake that
+        request for a foreign_request. The tracked prompt is unchanged: the probe
+        is a synthetic turn after the last tracked checkpoint.
+        """
+        with self.mu:
+            if self.state is None:
+                return
+            req = (status.get("activity") or {}).get("requests")
+            if req is None:
+                return
+            state = dict(self.state)
+            state["requests"] = req
+            self.state = state
+            self._set(state)
+
     def slot(self, action: str, filename: str) -> dict:
         r = self.up.slot(action, filename)
         if action == "save" and self.state:
