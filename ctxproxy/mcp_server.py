@@ -156,16 +156,39 @@ class Archive:
         `twin-member:<conversation>:<rid>`. Conversation ids are proxy-generated and start with 'c'."""
         ids = {r[0] for r in db.execute(
             "SELECT conv FROM archive UNION SELECT conv FROM chains UNION SELECT conv FROM inserts")}
-        for k, _ in db.execute("SELECT k, v FROM kv"):
+        for k, v in db.execute("SELECT k, v FROM kv"):
             if k.startswith("twin-member:"):
                 ids.add(k[len("twin-member:"):].split(":", 1)[0])
             elif ":" in k:
                 cand = k.rsplit(":", 1)[1]
                 if self._CONV_ID_RE.match(cand):
                     ids.add(cand)
+            else:
+                try:
+                    ids |= self._json_conversations(json.loads(v))
+                except (TypeError, ValueError):
+                    pass
         return ids
 
     _CONV_ID_RE = re.compile(r"^c[0-9a-fA-F-]{1,64}$")
+
+    @classmethod
+    def _json_conversations(cls, obj) -> set:
+        """Conversation ids stored as values of conv-like keys in a JSON kv value (e.g. strata_state)."""
+        if isinstance(obj, dict):
+            out = set()
+            for k, val in obj.items():
+                if (isinstance(val, str) and k.lower() in ("conv", "conversation", "cid")
+                        and cls._CONV_ID_RE.match(val)):
+                    out.add(val)
+                out |= cls._json_conversations(val)
+            return out
+        if isinstance(obj, list):
+            out = set()
+            for val in obj:
+                out |= cls._json_conversations(val)
+            return out
+        return set()
 
     def latest_conv(self) -> str | None:
         with self.store.lock:

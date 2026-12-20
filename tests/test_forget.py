@@ -209,6 +209,26 @@ class TestForget(unittest.TestCase):
         finally:
             st.db.close()
 
+    def test_forget_retry_prunes_a_partial_first_owner_membership_key(self):
+        # An older release deleted the first owner's row but left the second owner's key; a retry
+        # must find the conversation through the stale key and prune it.
+        st = Store(str(self.data / "archive.sqlite"))
+        try:
+            rid = aid_for(2, {"x": 0})
+            st.archive_many([(rid, "cA", 2, "user", None, "A-ONLY-SECRET", 10, 1.0),
+                             (rid, "cB", 2, "user", None, "A-ONLY-SECRET", 10, 1.0)], twin=True)
+            st.db.execute("DELETE FROM archive WHERE rid=?", (rid,))
+        finally:
+            st.db.close()
+        st, out, err = command(self.data, "--conv", "cA")
+        self.assertEqual(st, 0, err)
+        st = Store(str(self.data / "archive.sqlite"))
+        try:
+            n = st.db.execute("SELECT count(*) FROM kv WHERE k=?", ("twin-member:cB:" + rid,)).fetchone()[0]
+            self.assertEqual(n, 0)
+        finally:
+            st.db.close()
+
     def test_unknown_id_no_changes(self):
         before = hashes(self.root)
         st, _, err = self.run_forget("--conv", "unknown")

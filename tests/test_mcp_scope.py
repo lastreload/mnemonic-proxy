@@ -157,6 +157,23 @@ class TestMcpConversationScope(unittest.TestCase):
         listed = json.loads(Archive(self.path).conversations({}))
         self.assertIn("cB", [c["conversation"] for c in listed["conversations"]])
 
+    def test_second_conversation_only_in_json_state_is_guarded(self):
+        # strata_state can hold the conversation while the archive row belongs to the first owner;
+        # the guard must read JSON kv values, not only key suffixes and membership keys.
+        st = Store(self.path)
+        try:
+            rid = aid_for(2, {"x": 0})
+            st.archive_many([(rid, "cA", 2, "user", None, "A-ONLY-SECRET", 10, 1.0)], twin=False)
+            st.db.execute("INSERT INTO kv(k,v) VALUES('strata_state', ?)",
+                          (json.dumps({"conv": "cB", "seg": 1}),))
+        finally:
+            st.db.close()
+        out = Archive(self.path).recall({"id": rid, "mode": "neighbors"})
+        self.assertIn("conversation is required", out)
+        self.assertNotIn("A-ONLY-SECRET", out)
+        listed = json.loads(Archive(self.path).conversations({}))
+        self.assertIn("cB", [c["conversation"] for c in listed["conversations"]])
+
     def test_identical_prefix_second_conversation_requires_explicit(self):
         st = Store(self.path)
         try:

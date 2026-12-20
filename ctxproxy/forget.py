@@ -140,6 +140,13 @@ def plan(db, data, conv, slot, arc, live_roots):
             for (rid,) in db.execute("SELECT rid FROM archive WHERE conv=?", (conv,)):
                 member_keys.update(k for (k,) in db.execute(
                     "SELECT k FROM kv WHERE k LIKE 'twin-member:%:' || ?", (rid,)))
+        # Keys whose rid no longer exists are stale (an older partial forget can leave one behind);
+        # prune them so a reused id cannot resolve a row through them.
+        for (k,) in db.execute("SELECT k FROM kv WHERE k LIKE 'twin-member:%'"):
+            parts = k.split(":", 2)
+            if len(parts) == 3 and not db.execute(
+                    "SELECT 1 FROM archive WHERE rid=? LIMIT 1", (parts[2],)).fetchone():
+                member_keys.add(k)
     member_keys = sorted(member_keys)
     dropped = {t: db.execute("SELECT count(*) FROM %s" % ident(t)).fetchone()[0] for t in INDEX if t in tables}
     files = []
