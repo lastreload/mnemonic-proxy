@@ -968,7 +968,7 @@ SCHEMA = """
 CREATE TABLE IF NOT EXISTS archive(rid TEXT PRIMARY KEY, conv TEXT, idx INT, role TEXT, name TEXT,
     content TEXT, tokens INT, created REAL);
 CREATE INDEX IF NOT EXISTS archive_conv ON archive(conv, idx);
-CREATE TABLE IF NOT EXISTS chains(h TEXT PRIMARY KEY, conv TEXT, idx INT);
+CREATE TABLE IF NOT EXISTS chains(h TEXT, conv TEXT, idx INT, PRIMARY KEY(h, conv));
 CREATE TABLE IF NOT EXISTS masks(h TEXT PRIMARY KEY, conv TEXT, idx INT, rid TEXT, tokens INT, created REAL);
 CREATE TABLE IF NOT EXISTS segments(conv TEXT, seg INT, cut_idx INT, cut_h TEXT, notes_msg TEXT, kind TEXT,
     created REAL, PRIMARY KEY(conv, seg));
@@ -1070,6 +1070,9 @@ class Store:
              "rid_args TEXT, rid_out TEXT, head TEXT, PRIMARY KEY(conv, idx, call_id, rid_args))",
              "conv, idx, call_id, op, path, outcome, rid_args, rid_out, head",
              "PRIMARY KEY(conv, idx, call_id, rid_args)"),
+            ("chains",
+             "CREATE TABLE %s(h TEXT, conv TEXT, idx INT, PRIMARY KEY(h, conv))",
+             "h, conv, idx", "PRIMARY KEY(h, conv)"),
         ):
             try:
                 sql = (self.db.execute("SELECT sql FROM sqlite_master WHERE type='table' AND name=?",

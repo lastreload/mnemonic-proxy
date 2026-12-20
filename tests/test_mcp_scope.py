@@ -95,6 +95,22 @@ class TestMcpConversationScope(unittest.TestCase):
         self.assertNotIn("A-ONLY-SECRET", out)
         self.assertNotIn("ALPHA", out)
 
+    def test_identical_prefix_second_conversation_requires_explicit(self):
+        st = Store(self.path)
+        try:
+            st.archive_many([
+                ("rShared", "cA", 0, "user", None, "shared prefix ALPHA", 20, 1000),
+                ("rASecret", "cA", 1, "user", None, "A-ONLY-SECRET", 20, 1001),
+                ("rShared", "cB", 0, "user", None, "shared prefix ALPHA", 20, 2000),
+            ])
+            st.add_chain("cA", ["hShared"])
+            st.add_chain("cB", ["hShared"])   # the same chain hash: the second conversation must still be recorded
+        finally:
+            st.db.close()
+        out = Archive(self.path).recall({"id": "rShared", "mode": "neighbors"})
+        self.assertIn("conversation is required", out)
+        self.assertNotIn("A-ONLY-SECRET", out)
+
     def test_shared_id_does_not_infer_the_first_owner(self):
         st = Store(self.path)
         try:
