@@ -1323,7 +1323,7 @@ class Store:
         """Storia delle operazioni su un file, nello stesso ambito del resto del recall. Devono essere in
         ambito ENTRAMBI gli estremi della riga: con `rid_out` solo, due rami con lo stesso risultato
         generico («Successfully wrote file») hanno lo stesso id d'uscita e la riga del ramo abbandonato
-        passava portando il suo percorso (rilievo HIGH della revisione Daybreak Blue)."""
+        passava portando il suo percorso (rilievo HIGH della revisione di sicurezza)."""
         p = (path or "").strip()
         mi = 10 ** 9 if max_idx is None else max_idx
         with self.lock:

@@ -1,7 +1,7 @@
 # `mode=output`: what the model actually receives, and what to do about it
 
 Read-only measurement of our own production journal, written while the recall scope was being fixed
-(card `t_bca283a9`, point 5: measure and propose, no behaviour change). The script is
+(measure and propose, no behaviour change). The script is
 `tools/measure_output_mode.py`; it opens the archive with `mode=ro` and writes nothing.
 
 ## The two shapes of `mode=output`

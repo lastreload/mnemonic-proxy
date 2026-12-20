@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # Author: Maurizio Verde — LastReload
-"""Misura (sola lettura) di che cosa consegna `mode=output` (card t_bca283a9, punto 5).
+"""Misura (sola lettura) di che cosa consegna `mode=output` (misura e proposta, nessun cambio di comportamento).
 
 Per ogni evento `recall` del giornale con `id` e `mode=output`:
   - id di un'uscita (`r…`): la risposta è un PUNTATORE all'id della chiamata (`a…`), `results` vuoto;

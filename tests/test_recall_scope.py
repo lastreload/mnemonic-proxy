@@ -446,11 +446,11 @@ class TestJournalOutcome(Base):
         self.assertEqual(recalls[0].get("outcome"), "content")
 
 
-# --------------------------------------- 6. revisione Daybreak Blue: stato derivato dallo stesso ambito
+# --------------------------------------- 6. revisione di sicurezza: stato derivato dallo stesso ambito
 
 
 class TestInsertsStayInTheirConversation(Base):
-    """Rilievo BLOCKER della revisione Daybreak Blue sulla PR #122.
+    """Rilievo BLOCKER della revisione di sicurezza sulla PR #122.
 
     La tabella `inserts` (eventi interni reinseriti a ogni richiesta perché il prefisso fisico resti
     stabile: chiamata di recall + risultato, e gli inserimenti del richiamo automatico) ha come chiave
@@ -550,7 +550,7 @@ class TestInsertsStayInTheirConversation(Base):
 
 
 class TestHeadersStayInScope(Base):
-    """Rilievi HIGH della revisione Daybreak Blue: il corpo del risultato era in ambito, ma lo stato
+    """Rilievi HIGH della revisione di sicurezza: il corpo del risultato era in ambito, ma lo stato
     DERIVATO (intestazioni, collegamenti chiamata→uscita, registro file) no."""
 
     cfg_over = {"recall_struct": True, "recall_multi": True, "recall_flex": True}

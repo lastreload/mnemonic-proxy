@@ -217,7 +217,7 @@ class Structure:
         Nello stesso ambito del resto del recall (`core.chain_ok`): senza filtro, i collegamenti venivano
         ricavati da TUTTI i rami della conversazione, quindi l'intestazione di un'uscita viva poteva
         portare il comando, il percorso e l'id degli argomenti di un ramo abbandonato (rilievo HIGH della
-        revisione Daybreak Blue). Il registro file è ammesso solo se ENTRAMBI i suoi estremi sono in
+        revisione di sicurezza). Il registro file è ammesso solo se ENTRAMBI i suoi estremi sono in
         ambito. La cache tiene conto della catena corrente (`chain_epoch`), non solo della conversazione.
         """
         mi = 10 ** 9 if max_idx is None else max_idx
@@ -522,7 +522,7 @@ class Recall2:
         """Intestazione di una pagina per id. La conversazione è quella della RICHIESTA, non `r[1]`: con
         l'eccezione dei blocchi condivisi per deduplica il record può appartenere alla prima conversazione
         proprietaria, e leggere lì segmenti e collegamenti mostrava il percorso e l'id della chiamata di
-        quell'altra conversazione (rilievo HIGH della revisione Daybreak Blue)."""
+        quell'altra conversazione (rilievo HIGH della revisione di sicurezza)."""
         conv = conv or r[1]
         cuts = seg_bounds(self.st, conv)
         return self.head(r[0], r[2], r[3], r[6], conv, cuts, span=(off, off + chunk_len), total=total) + "\n"
