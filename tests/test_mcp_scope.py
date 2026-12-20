@@ -95,6 +95,30 @@ class TestMcpConversationScope(unittest.TestCase):
         self.assertNotIn("A-ONLY-SECRET", out)
         self.assertNotIn("ALPHA", out)
 
+    def test_upgraded_archive_with_hidden_second_conversation_is_guarded(self):
+        # old chains PK (h): the second conversation's chain was never recorded, but its
+        # internal insert still names it, so the guard must not fall back to the first owner.
+        st = Store(self.path)
+        try:
+            st.archive_many([
+                ("rShared", "cA", 0, "user", None, "shared prefix ALPHA", 20, 1000),
+                ("rASecret", "cA", 1, "user", None, "A-ONLY-SECRET", 20, 1001),
+                ("rShared", "cB", 0, "user", None, "shared prefix ALPHA", 20, 2000),
+            ])
+            st.db.execute("DROP TABLE chains")
+            st.db.execute("CREATE TABLE chains(h TEXT PRIMARY KEY, conv TEXT, idx INT)")
+            st.add_chain("cA", ["hShared"])
+            st.db.execute("INSERT INTO inserts VALUES(?,?,?,?,?,?,?)",
+                          ("hShared", "cB", "[]", "", "", None, 0))
+        finally:
+            st.db.close()
+        out = Archive(self.path).recall({"id": "rShared", "mode": "neighbors"})
+        self.assertIn("conversation is required", out)
+        self.assertNotIn("A-ONLY-SECRET", out)
+        listed = Archive(self.path).conversations({})
+        self.assertIn("cB", listed)
+        self.assertNotIn("A-ONLY-SECRET", listed)
+
     def test_identical_prefix_second_conversation_requires_explicit(self):
         st = Store(self.path)
         try:

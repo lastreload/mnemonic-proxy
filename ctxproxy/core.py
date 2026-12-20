@@ -2121,8 +2121,9 @@ class Manager:
                 m = {**m, "reasoning_content": ""}   # segnaposti finti scritti dal modello per imitazione
             ak = masks.get(hs[i] + ARGS_SUFFIX)
             if ak and m.get("role") == "assistant" and m.get("tool_calls"):
-                pend_notes.update(call_notes(msgs[i], ak[0]))
-                m = {**m, "tool_calls": masked_calls(m, ak[0], ak[1])}
+                _rid = self.args_id(conv, i, msgs[i])
+                pend_notes.update(call_notes(msgs[i], _rid))
+                m = {**m, "tool_calls": masked_calls(m, _rid, ak[1])}
             if m.get("role") == "assistant" and m.get("tool_calls") and _FAKE_OMIT.search(json.dumps(m["tool_calls"])):
                 # segnaposti imitati dal modello dentro i propri comandi: via (non devono fare da esempio)
                 m = {**m, "tool_calls": [{**c, "function": {**(c.get("function") or {}), "arguments":
@@ -3272,7 +3273,7 @@ class Manager:
                     and '"_omesso"' not in args_text(m) and '"_omitted"' not in args_text(m):
                 n = self.tc.count(args_text(m))
                 if n >= cfg.min_mask_tokens:
-                    rid = aid_for(i, msgs[i])
+                    rid = self.args_id(conv, i, msgs[i])
                     m2 = {**m, "tool_calls": masked_calls(m, rid, n)}
                     # costo delle note che build() aggiunge nei risultati (una per chiamata accorciata, con l'esito
                     # letto dal risultato vero: il testo della nota cambia con l'esito)

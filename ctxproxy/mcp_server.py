@@ -169,7 +169,8 @@ class Archive:
             try:
                 n = self.store.db.execute(
                     "SELECT count(DISTINCT conv) FROM ("
-                    "SELECT conv FROM archive UNION SELECT conv FROM chains)").fetchone()[0]
+                    "SELECT conv FROM archive UNION SELECT conv FROM chains "
+                    "UNION SELECT conv FROM inserts)").fetchone()[0]
             except sqlite3.OperationalError:
                 n = self.store.db.execute("SELECT count(DISTINCT conv) FROM archive").fetchone()[0]
             if n > 1:
@@ -201,9 +202,12 @@ class Archive:
         q = str((args or {}).get("query") or "").strip().lower()
         with self.store.lock:
             rows = self.store.db.execute(
-                "SELECT conv, count(*), coalesce(sum(tokens), 0), min(created), max(created), "
+                "SELECT a.conv, count(ar.rid), coalesce(sum(ar.tokens), 0), min(ar.created), max(ar.created), "
                 "(SELECT content FROM archive b WHERE b.conv=a.conv AND b.role='user' ORDER BY idx LIMIT 1) "
-                "FROM archive a GROUP BY conv ORDER BY max(created) DESC").fetchall()
+                "FROM (SELECT conv FROM archive UNION SELECT conv FROM chains "
+                "UNION SELECT conv FROM inserts) a "
+                "LEFT JOIN archive ar ON ar.conv = a.conv "
+                "GROUP BY a.conv ORDER BY max(ar.created) DESC").fetchall()
             segs = dict(self.store.db.execute("SELECT conv, count(*) FROM segments GROUP BY conv").fetchall())
         out = []
         for conv, n, tok, t0, t1, first in rows:
