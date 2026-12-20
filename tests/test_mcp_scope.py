@@ -119,6 +119,27 @@ class TestMcpConversationScope(unittest.TestCase):
         self.assertIn("cB", listed)
         self.assertNotIn("A-ONLY-SECRET", listed)
 
+    def test_kv_only_second_conversation_requires_explicit(self):
+        # upgraded archive: the second conversation has a twin membership key but no chain, insert or
+        # archive row of its own (its row was deduplicated under the first owner). Counting only the
+        # first three tables would hide it and let an id-only lookup return the first owner's rows.
+        st = Store(self.path)
+        try:
+            st.archive_many([
+                ("rShared", "cA", 0, "user", None, "shared prefix ALPHA", 20, 1000),
+                ("rASecret", "cA", 1, "user", None, "A-ONLY-SECRET", 20, 1001),
+            ])
+            st.db.execute("DROP TABLE chains")
+            st.db.execute("CREATE TABLE chains(h TEXT PRIMARY KEY, conv TEXT, idx INT)")
+            st.db.execute("INSERT INTO kv(k,v) VALUES(?,?)", ("twin-member:cB:rShared", "1"))
+        finally:
+            st.db.close()
+        out = Archive(self.path).recall({"id": "rShared", "mode": "neighbors"})
+        self.assertIn("conversation is required", out)
+        self.assertNotIn("A-ONLY-SECRET", out)
+        listed = Archive(self.path).conversations({})
+        self.assertIn("cB", listed)
+
     def test_identical_prefix_second_conversation_requires_explicit(self):
         st = Store(self.path)
         try:

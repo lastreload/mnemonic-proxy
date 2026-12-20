@@ -146,6 +146,19 @@ class Archive:
         self.lock = threading.Lock()
 
     # ---------------------------------------------------------------- strumenti
+    @staticmethod
+    def _conversation_ids(db) -> str:
+        """Every conversation that can hold a block: archive rows, chains, internal inserts and twin
+        membership keys. An upgraded/deduplicated archive can have a second conversation only in kv
+        (no chain, no insert, no archive row of its own); counting only the first three hides it and
+        falls back to the first owner for an id-only lookup."""
+        return """
+            SELECT conv FROM archive
+            UNION SELECT conv FROM chains
+            UNION SELECT conv FROM inserts
+            UNION SELECT substr(k, 12) FROM kv WHERE k LIKE 'twin-member:%'
+        """
+
     def latest_conv(self) -> str | None:
         with self.store.lock:
             r = self.store.db.execute("SELECT conv FROM archive GROUP BY conv ORDER BY max(created) DESC LIMIT 1"
@@ -168,9 +181,9 @@ class Archive:
             # the id (or the newest conversation) is ambiguous and the caller must name the conversation.
             try:
                 n = self.store.db.execute(
-                    "SELECT count(DISTINCT conv) FROM ("
-                    "SELECT conv FROM archive UNION SELECT conv FROM chains "
-                    "UNION SELECT conv FROM inserts)").fetchone()[0]
+                    "SELECT count(DISTINCT conv) FROM (__CONV_IDS__)"
+                    .replace("__CONV_IDS__", self._conversation_ids(self.store.db))
+                ).fetchone()[0]
             except sqlite3.OperationalError:
                 n = self.store.db.execute("SELECT count(DISTINCT conv) FROM archive").fetchone()[0]
             if n > 1:
@@ -204,10 +217,10 @@ class Archive:
             rows = self.store.db.execute(
                 "SELECT a.conv, count(ar.rid), coalesce(sum(ar.tokens), 0), min(ar.created), max(ar.created), "
                 "(SELECT content FROM archive b WHERE b.conv=a.conv AND b.role='user' ORDER BY idx LIMIT 1) "
-                "FROM (SELECT conv FROM archive UNION SELECT conv FROM chains "
-                "UNION SELECT conv FROM inserts) a "
+                "FROM (__CONV_IDS__) a "
                 "LEFT JOIN archive ar ON ar.conv = a.conv "
-                "GROUP BY a.conv ORDER BY max(ar.created) DESC").fetchall()
+                "GROUP BY a.conv ORDER BY max(ar.created) DESC".replace(
+                    "__CONV_IDS__", self._conversation_ids(self.store.db))).fetchall()
             segs = dict(self.store.db.execute("SELECT conv, count(*) FROM segments GROUP BY conv").fetchall())
         out = []
         for conv, n, tok, t0, t1, first in rows:
