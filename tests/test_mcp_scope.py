@@ -4,6 +4,7 @@ A read-only archive has no request in flight, so there is no chain to scope the 
 omitting `conversation` silently opened the newest conversation and dropped the branch filter; the
 lookup could then answer about a conversation the caller never named.
 """
+import json
 import os
 import tempfile
 import unittest
@@ -137,8 +138,8 @@ class TestMcpConversationScope(unittest.TestCase):
         out = Archive(self.path).recall({"id": "rShared", "mode": "neighbors"})
         self.assertIn("conversation is required", out)
         self.assertNotIn("A-ONLY-SECRET", out)
-        listed = Archive(self.path).conversations({})
-        self.assertIn("cB", listed)
+        listed = json.loads(Archive(self.path).conversations({}))
+        self.assertIn("cB", [c["conversation"] for c in listed["conversations"]])
 
     def test_identical_prefix_second_conversation_requires_explicit(self):
         st = Store(self.path)

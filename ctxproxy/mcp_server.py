@@ -156,7 +156,7 @@ class Archive:
             SELECT conv FROM archive
             UNION SELECT conv FROM chains
             UNION SELECT conv FROM inserts
-            UNION SELECT substr(k, 12) FROM kv WHERE k LIKE 'twin-member:%'
+            UNION SELECT substr(k, 13, instr(substr(k, 13), ':') - 1) FROM kv WHERE k LIKE 'twin-member:%'
         """
 
     def latest_conv(self) -> str | None:

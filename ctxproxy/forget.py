@@ -130,12 +130,17 @@ def plan(db, data, conv, slot, arc, live_roots):
     # row deleted with the conversation can still be referenced by another conversation's membership key
     # (shared/deduplicated archive rows). Drop those stale keys too: otherwise a later conversation that
     # reuses the id can be resolved through the stale membership and leak its text into a pin.
-    member_keys = []
-    if "kv" in tables and "archive" in tables:
-        for (rid,) in db.execute("SELECT rid FROM archive WHERE conv=?", (conv,)):
-            member_keys.extend(k for (k,) in db.execute(
-                "SELECT k FROM kv WHERE k LIKE 'twin-member:%:' || ?", (rid,)))
-        member_keys = sorted(set(member_keys))
+    member_keys = set()
+    if "kv" in tables:
+        # Keys where this conv is a member: covering a row owned by another conversation that survives
+        # the forget (the second-owner direction) as well as the rows this conv owns (deleted below).
+        member_keys.update(k for (k,) in db.execute(
+            "SELECT k FROM kv WHERE instr(k, 'twin-member:' || ? || ':') = 1", (conv,)))
+        if "archive" in tables:
+            for (rid,) in db.execute("SELECT rid FROM archive WHERE conv=?", (conv,)):
+                member_keys.update(k for (k,) in db.execute(
+                    "SELECT k FROM kv WHERE k LIKE 'twin-member:%:' || ?", (rid,)))
+    member_keys = sorted(member_keys)
     dropped = {t: db.execute("SELECT count(*) FROM %s" % ident(t)).fetchone()[0] for t in INDEX if t in tables}
     files = []
     if slot and Path(slot).exists():

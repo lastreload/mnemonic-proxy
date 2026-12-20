@@ -168,6 +168,28 @@ class TestForget(unittest.TestCase):
         text = pins[0][2] if pins else ""
         self.assertNotIn("C-only-secret", text)
 
+    def test_forget_second_owner_does_not_leave_a_stale_membership_key(self):
+        # A owns a row shared with B; B is forgotten. The row (owned by A) survives, but B's membership
+        # key must go too: a later request reusing B's conversation id must not resolve A's copy through it.
+        def msg(raw):
+            return {"role": "assistant", "content": "", "tool_calls": [
+                {"id": "c", "type": "function", "function": {"name": "f", "arguments": raw}}]}
+        rid = aid_for(2, msg('{"x":0}'))
+        store = Store(str(self.data / "archive.sqlite"))
+        store.archive_many([(rid, "cA", 2, "assistant-tool-args", None, "B-shared-text", 10, 1.0),
+                            (rid, "cB", 2, "assistant-tool-args", None, "B-shared-text", 10, 1.0)], twin=True)
+        store.add_chain("cB", ["hB"])
+        st, out, err = command(self.data, "--conv", "cB")
+        self.assertEqual(st, 0, err)
+        # A's copy survives (it is not the forgotten conversation)
+        self.assertIsNotNone(store.get(rid, "cA"))
+        m = Manager(Config(), store, TokenCounter(3.5), Journal(None))
+        m.twin = "v1"
+        m._twin_pin("cB", 5, {"id": rid})
+        pins = store.pins("cB")
+        text = pins[0][2] if pins else ""
+        self.assertNotIn("B-shared-text", text)
+
     def test_unknown_id_no_changes(self):
         before = hashes(self.root)
         st, _, err = self.run_forget("--conv", "unknown")
