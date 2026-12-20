@@ -164,7 +164,7 @@ footer b{color:var(--cy)}
   <h2>How it works</h2>
   <p class="sub">An OpenAI / Anthropic / Responses-compatible HTTP proxy. Your agent talks to it exactly as it would talk to the model. No summaries written by a model, no vector database required.</p>
   <div class="flow">
-    <div class="card"><div class="k">01 · HIDE</div><h3>Mask, don't summarize</h3><p>Old tool outputs and reasoning leave the prompt in stable blocks and become one-line receipts with an id. The prefix stays byte-identical between blocks, so the engine's KV cache keeps working.</p></div>
+    <div class="card"><div class="k">01 · HIDE</div><h3>Mask, don't summarize</h3><p>Old tool outputs (and old reasoning, opt-in) leave the prompt in stable blocks and become one-line receipts with an id. The prefix stays byte-identical between blocks, so the engine's KV cache keeps working.</p></div>
     <div class="card"><div class="k">02 · RECALL</div><h3>Structured, exact recall</h3><p>A <code>recall</code> tool searches the verbatim archive: first write of a file, its full edit timeline, command → output, the reasoning behind an edit — every hit tagged with message number and segment.</p></div>
     <div class="card"><div class="k">03 · SEGMENT</div><h3>Segments with handoff notes</h3><p>When even the masked window fills up, the model writes its own notes, the segment is sealed and a fresh one starts. Pinned lines (<code>!!</code>) survive every switch.</p></div>
     <div class="card"><div class="k">04 · SAVE</div><h3>Saved engine state</h3><p>On engines that support it (llama-server, Strata) the KV state is saved to disk: resuming after a pause, a restart or another client takes 1–3&nbsp;s instead of a full re-read.</p></div>

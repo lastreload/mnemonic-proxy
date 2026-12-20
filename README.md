@@ -23,7 +23,7 @@ word for word, and the model can read it back with a `recall` tool when it needs
 
 It is for you if you run a local model server (Strata, llama-server, Ollama, LM Studio, Unsloth, ds4-server,
 [Halogen](docs/engines.md#halogen-via-generic-openai), [Colibri](docs/engines.md#colibri-via-generic-openai) or
-any OpenAI-compatible server) and a coding agent (Claude Code, Codex, opencode, pi, Hermes, DeepSeek Harness, Continue), and you are tired
+any OpenAI-compatible server) and a coding agent (Claude Code, Codex, opencode, pi, omp, Hermes, DeepSeek Harness, Continue), and you are tired
 of auto-compaction.
 
 > [!TIP]
@@ -47,25 +47,26 @@ exactly as it was written.</sub></p>
 
 ## What it does for you
 
-Measured on our hardware, single runs ([details](docs/benchmarks.md)):
+Measured on our hardware, mostly single runs ([details](docs/benchmarks.md)):
 
 - **Hours on one GPU.** A 3 h 15 min coding session on a single 12 GB GPU: 448K tokens of history, at most 105K in the
-  prompt at any time.
+  prompt at any time (128K window).
 - **Better answers than a summary.** On 100 AgentLongBench questions about old tool outputs, the same model answered
   86 right with the proxy in a 32K window, 47 with a model-written summary and 69 with the full history in a larger
   window. A repeat run gave 85, 57 and 75. The proxy runs used the recommended recall options
   (`recall_struct`, `recall_flex`, `recall_multi`), which are off by default; without them the 128K half drops
-  sharply ([details](docs/benchmarks.md#benchmark-agentlongbench-with-a-32k-window)).
+  sharply ([details](docs/benchmarks.md#benchmark-agentlongbench-with-a-32k-window); how to turn them on in the
+  [Quick start](#quick-start)).
 - **Fast resume.** A 110K-token conversation comes back from disk in 1.4 s instead of about 50 s, on engines that
-  can save their state.
+  can save their state (measured on a Strata development build; not re-measured on the release).
 
 ## What it does not do
 
 - It does not make the model smarter. Keeping the text exact does not guarantee that the model looks for it, or
   looks in the right place.
 - Search is by words, not by meaning: a paraphrase with no word in common can miss.
-- Fast resume needs a server that can save its state: llama-server and Strata (ds4-server keeps its own). The
-  other servers get everything else.
+- Fast resume needs a server that can save its state: llama-server and Strata (ds4-server keeps its own, and
+  Colibri resumes on its own with `Q38_PREFIX_DISK=1`). The other servers get everything else.
 - The model still sees one window at a time. The rest is retrievable, not "in context".
 - Our numbers come from single runs on our machines. [What we have not proven](docs/limits.md) lists the gaps.
 
@@ -91,13 +92,20 @@ mnemonic-proxy --upstream http://127.0.0.1:8095 --port 8096 --data ./data
 Then point your agent at the proxy, `http://127.0.0.1:8096/v1`, instead of the server, and turn off the agent's own
 auto-compaction (next section).
 
-To upgrade an existing installation, run `pip install --upgrade mnemonic-proxy` in its environment and restart
-the proxy (and the dashboard, if used). Version 0.3.40 needs no data/config migration: model profiles are opt-in, and local setups without keys
-keep working without new options. [Optional client authentication](docs/configuration.md#optional-client-authentication-and-key-files)
-uses a client key distinct from the engine key; enable it only when you intend clients to send that key.
+The benchmark numbers above used options that change what the model sees, so they are off by default. To use them,
+put them in a `config.json`, pass `--config config.json` to both commands, and start a new conversation:
 
-No model at hand? `uvx mnemonic-proxy demo` shows the archive and `recall` working in one minute, with a scripted
-fake model.
+<!-- readme-test: illustrative; config: proxy -->
+```json
+{
+  "recall_struct": true, "recall_flex": true, "recall_multi": true,
+  "mask_reasoning": true, "mask_tool_args": true, "tools_paging": true
+}
+```
+
+The full recommended configuration, saved state included, is in [Configuration](docs/configuration.md).
+
+To upgrade, run `pip install --upgrade mnemonic-proxy` in the same environment and restart the proxy.
 
 ## Connect your agent
 
@@ -119,7 +127,8 @@ part of long prompts. [Engines](docs/engines.md) has the command for each server
 
 ## How it works
 
-1. **Hide.** When the prompt grows, old tool outputs and old reasoning are replaced by a one-line receipt with an id.
+1. **Hide.** When the prompt grows, old tool outputs (and, with `mask_reasoning`, old reasoning) are replaced by a
+   one-line receipt with an id.
    The receipt says what the call was and how it ended.
 2. **Keep.** The original text goes to a local SQLite archive, unchanged.
 3. **Recall.** The model gets a `recall` tool to search the archive and read any piece back. The proxy answers these
@@ -133,14 +142,12 @@ part of long prompts. [Engines](docs/engines.md) has the command for each server
 
 Everything stays on your machine. The proxy talks only to the server you give it, with no telemetry. The archive is
 plain text and holds everything the agent saw, secrets included: protect the `data` folder. The proxy listens on
-`127.0.0.1` without client authentication by default. Existing local setups need no new keys or options.
-Client authentication is optional: `--client-key-file` enables it; `--api-key-file` instead supplies the engine's
+`127.0.0.1` without client authentication by default. Client authentication is optional: `--client-key-file` enables it; `--api-key-file` instead supplies the engine's
 key. A public bind without a client key warns but still starts. These flags do not provide HTTPS or make the
 service Internet-ready: keep it local or separately protect the network/transport. [Security](docs/security.md)
 
 ## Documentation
 
-- [Shutdown contract](docs/shutdown.md): first Ctrl+C, active requests and SQLite safety
 - [Install and platforms](docs/install.md): Linux, macOS, Windows, WSL, a one-click launcher
 - [Agents](docs/agents.md): full setup for each agent, tested versions
 - [Engines](docs/engines.md): Strata, llama-server, ds4-server, Ollama, LM Studio, Unsloth, Halogen and Colibri (generic OpenAI), saved state
@@ -150,6 +157,9 @@ service Internet-ready: keep it local or separately protect the network/transpor
 - [Benchmarks](docs/benchmarks.md): the long session, AgentLongBench, recall, saved state
 - [What we have not proven](docs/limits.md)
 - [Troubleshooting](docs/troubleshooting.md)
+- [Security](docs/security.md): exposure, keys, what the archive holds
+- [Forgetting a conversation](docs/manual-forget.md): removing a conversation from the archive
+- [Shutdown contract](docs/shutdown.md): first Ctrl+C, active requests and SQLite safety
 - [Tools](docs/tools.md): archive audit, restore measurement, dashboard, the proxy's own endpoints
 - [Development](docs/development.md): tests, and how this documentation is tested
 - [Credits and license](docs/credits.md): thanks, citation
