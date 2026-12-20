@@ -328,6 +328,10 @@ def main(argv=None):
                     print("INCOMPLETE: some data could not be removed; fix the errors and retry.", file=sys.stderr)
                     return 1
                 print("Forgot %s. FTS rebuilt, SQLite vacuumed, state removed and journal filtered." % a.conv)
+                print("WARNING: this deletes the archive copy, not the conversation the client still has. "
+                      "If the same agent session continues and sends the same conversation id/hint, the next "
+                      "request re-archives the history. Close/reset that session (or start a new one) before "
+                      "forgetting.")
                 return 0
     except (OSError, ValueError, sqlite3.Error, KvaError) as e:
         print("forget: %s" % e, file=sys.stderr)

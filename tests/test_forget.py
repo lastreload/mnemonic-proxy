@@ -137,6 +137,14 @@ class TestForget(unittest.TestCase):
         self.assertEqual((self.data / "journal.jsonl").read_bytes(), b'{"conv": "c10", "event": "request"}\n')
         self.assertNotIn(b"secretwordc1\x00", (self.data / "archive.sqlite").read_bytes())
 
+    def test_warning_about_a_continuing_agent_session(self):
+        # The deletion is real, but the client's own copy is outside the archive: a session that keeps
+        # running with the same conversation id re-sends the history and the proxy archives it again.
+        st, out, err = self.run_forget("--conv", "c1")
+        self.assertEqual(st, 0, err)
+        self.assertIn("re-archives the history", out)
+        self.assertIn("Close/reset", out)
+
     def test_unknown_id_no_changes(self):
         before = hashes(self.root)
         st, _, err = self.run_forget("--conv", "unknown")

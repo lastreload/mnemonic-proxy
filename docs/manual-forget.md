@@ -29,5 +29,10 @@ command. Backups, filesystem snapshots, remote engine memory and separately copi
    filter matching filenames from `router-slot-models.json`. Include a configured external `data_dir` if used.
 8. Verify all tables, FTS (search a unique word), filenames and journal. Verify an unrelated conversation still
    recalls exactly. Treat any error as incomplete deletion, not a successful forget.
+9. Close/reset the agent session that used this conversation id before forgetting, and do not continue it
+   afterwards. The archive holds the proxy's copy; the client's own context is outside its scope. If the same
+   session continues and sends the same conversation id/hint, the next request re-archives the history (the
+   proxy stores what it receives), so the copy would be back even though the rows were deleted. `forget`
+   prints this warning after a successful deletion; treat it as a requirement, not a hint.
 
 Unlink and SQLite compaction are not a forensic secure wipe on SSDs, copy-on-write filesystems or backups.
