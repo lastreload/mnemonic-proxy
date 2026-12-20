@@ -159,7 +159,7 @@ class Archive:
         for k, v in db.execute("SELECT k, v FROM kv"):
             if k.startswith("twin-member:"):
                 ids.add(k[len("twin-member:"):].split(":", 1)[0])
-            elif ":" in k and not k.startswith("twin-pin:"):
+            elif ":" in k and not k.startswith(("twin-pin:", "twin-refused:")):
                 cand = k.rsplit(":", 1)[1]
                 if self._CONV_ID_RE.match(cand):
                     ids.add(cand)

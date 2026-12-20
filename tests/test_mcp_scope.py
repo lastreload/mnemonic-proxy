@@ -190,6 +190,22 @@ class TestMcpConversationScope(unittest.TestCase):
         listed = json.loads(Archive(self.path).conversations({}))
         self.assertNotIn("cdeadbeef", [c["conversation"] for c in listed["conversations"]])
 
+    def test_twin_refused_key_is_not_a_conversation(self):
+        # A rejected twin mark twin-refused:<hash> is not a conversation; a hash starting with 'c'
+        # must not create a phantom second conversation.
+        st = Store(self.path)
+        try:
+            rid = aid_for(2, {"x": 0})
+            st.archive_many([(rid, "cA", 2, "user", None, "A-ONLY-SECRET", 10, 1.0)], twin=False)
+            st.db.execute("INSERT INTO kv(k,v) VALUES('twin-refused:cdeadbeef','x')")
+        finally:
+            st.db.close()
+        out = Archive(self.path).recall({"id": rid})
+        self.assertIn("conversation cA", out)
+        self.assertNotIn("conversation is required", out)
+        listed = json.loads(Archive(self.path).conversations({}))
+        self.assertNotIn("cdeadbeef", [c["conversation"] for c in listed["conversations"]])
+
     def test_identical_prefix_second_conversation_requires_explicit(self):
         st = Store(self.path)
         try:
