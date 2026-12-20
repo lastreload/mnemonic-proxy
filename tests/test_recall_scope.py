@@ -626,3 +626,23 @@ class TestHeadersStayInScope(Base):
 
 if __name__ == "__main__":
     unittest.main()
+
+class TestArgumentsIdRawText(unittest.TestCase):
+    """L'id degli argomenti deve derivare dal testo originale, non dal JSON canonico.
+
+    Due chiamate con lo stesso JSON canonico ma testo diverso (chiavi duplicate) producono lo stesso
+    id con la forma vecchia: la riga della prima conversazione verrebbe riusata per l'altra.
+    """
+
+    def test_arguments_id_uses_exact_raw_text(self):
+        def msg(args):
+            return {"role": "assistant", "content": "", "tool_calls": [
+                {"id": "c1", "type": "function",
+                 "function": {"name": "f", "arguments": args}}]}
+
+        a = msg('{"private":"A-ONLY-SECRET","private":""}')
+        b = msg('{"private":""}')
+        self.assertNotEqual(aid_for(2, a), aid_for(2, b),
+                            "lo stesso JSON canonico con testo diverso deve avere id diversi")
+        self.assertEqual(aid_for(2, a), aid_for(2, json.loads(json.dumps(a))),
+                         "lo stesso testo originale deve avere lo stesso id")

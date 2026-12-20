@@ -49,16 +49,38 @@ class TestMcpConversationScope(unittest.TestCase):
         self.assertIn("conversation only", out)
         self.assertIn("SOLO", out)
 
-    def test_id_infers_its_own_conversation(self):
+    def test_id_requires_conversation_when_archive_has_several(self):
         self.build({"cA": ["alpha unique token ALPHA"], "cB": ["beta unique token BETA"]})
         out = Archive(self.path).recall({"id": "rcA00"})
-        self.assertIn("conversation cA", out)
-        self.assertIn("ALPHA", out)
+        self.assertIn("conversation is required", out)
+        self.assertNotIn("ALPHA", out)
         self.assertNotIn("BETA", out)
 
-    def test_unknown_id_is_reported_not_swapped_for_the_latest(self):
+    def test_unknown_id_with_explicit_conversation_is_not_swapped_for_the_latest(self):
         self.build({"cA": ["alpha unique token ALPHA"], "cB": ["beta unique token BETA"]})
-        out = Archive(self.path).recall({"id": "missing"})
+        out = Archive(self.path).recall({"conversation": "cA", "id": "missing"})
         self.assertIn("not found", out)
         self.assertNotIn("ALPHA", out)
         self.assertNotIn("BETA", out)
+
+    def test_shared_id_does_not_infer_the_first_owner(self):
+        st = Store(self.path)
+        try:
+            st.archive_many([
+                ("rX00", "cA", 0, "user", None, "shared tool output SHARED", 20, 1000),
+                ("rA1", "cA", 1, "user", None, "A-ONLY-PRIVATE-PATH /srv/alpha", 20, 1001),
+                ("rX00", "cB", 0, "user", None, "shared tool output SHARED", 20, 1000),
+                ("rB1", "cB", 1, "user", None, "B-ONLY-TOKEN", 20, 1002),
+            ])
+            st.add_chain("cA", ["rX00", "rA1"])
+            st.add_chain("cB", ["rX00", "rB1"])
+        finally:
+            st.db.close()
+        a = Archive(self.path)
+        out = a.recall({"id": "rX00"})
+        self.assertIn("conversation is required", out)
+        self.assertNotIn("A-ONLY-PRIVATE-PATH", out)
+        out_b = a.recall({"conversation": "cB", "id": "rX00"})
+        self.assertNotIn("A-ONLY-PRIVATE-PATH", out_b)
+        out_a = a.recall({"conversation": "cA", "id": "rX00"})
+        self.assertIn("SHARED", out_a)

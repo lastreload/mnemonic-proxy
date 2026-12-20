@@ -525,8 +525,13 @@ AUTO_SUFFIX = ":auto"
 
 
 def aid_for(idx: int, m: dict) -> str:
-    """id d'archivio degli argomenti delle tool call di un messaggio assistant."""
-    return "a" + H("args", str(idx), canon(m))[:12]
+    """id d'archivio degli argomenti delle tool call di un messaggio assistant.
+
+    L'id deriva dal testo originale degli argomenti (`args_text`), non dalla sua forma canonica:
+    due chiamate con lo stesso JSON canonico ma testo diverso (chiavi duplicate, spazi) restano
+    record distinti, altrimenti la riga della prima conversazione sarebbe riusata per l'altra.
+    """
+    return "a" + H("args", str(idx), args_text(m))[:12]
 
 
 def chain_ok(idx: str = "idx", rid: str = "rid") -> str:

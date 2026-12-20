@@ -52,7 +52,8 @@ RECALL_DESC = (
     "(mode timeline, or first = first write); with `id`, mode neighbors/output/reasoning for nearby messages, the "
     "output of a call or the reasoning of the same turn; mode=tree for a map of the session. 'Strong' results = all "
     "words in the same passage. Read-only. Pass `conversation` when the archive holds more than one conversation; "
-    "the newest is no longer assumed. Result headers and notes are in Italian.")
+    "the newest is no longer assumed; an `id` alone is ambiguous then, because a block can be "
+    "shared/deduplicated. Result headers and notes are in Italian.")
 
 
 def recall_schema() -> dict:
@@ -61,8 +62,10 @@ def recall_schema() -> dict:
     return {"type": "object", "properties": {
         "conversation": {**s, "description": "conversation id (see conversations). Required when the archive "
                                             "holds more than one conversation; if omitted and there is exactly "
-                                            "one, that one is used. An `id` also identifies its conversation."},
-        "id": {**s, "description": "id of an archived piece, e.g. r1a2b3c4d5e6"},
+                                            "one, that one is used. An `id` alone is ambiguous when several conversations exist (a block "
+                                            "can be shared/deduplicated), so pass the conversation with it."},
+        "id": {**s, "description": "id of an archived piece, e.g. r1a2b3c4d5e6; with several conversations, "
+        "pass `conversation` as well"},
         "query": {**s, "description": "text to search"},
         "queries": {"type": "array", "items": s, "description": "several search variants in one call"},
         "path": {**s, "description": "file path or name: history of operations"},
@@ -153,21 +156,27 @@ class Archive:
         args = dict(args or {})
         conv = str(args.pop("conversation", "") or "").strip()
         rid = str(args.get("id") or "").strip().removeprefix("recall:").removeprefix("id=")
-        if not conv and rid:
-            r = self.store.get(rid)
-            if r is None:
-                return "recall: id %s not found" % rid
-            conv = r[1]
         if not conv:
             # A read-only archive has no request in flight, so there is no chain to scope the lookup
             # with. Silently taking the newest conversation would search a conversation the caller did
-            # not name -- and with several of them it also drops the branch filter. Ask for it; an id
-            # already identifies its conversation, so `id` alone still works.
+            # not name -- and with several of them it also drops the branch filter. Ask for it. An id
+            # alone is not enough either: a block can be shared/deduplicated, so the id would select
+            # its first owner and expose that conversation's neighbours.
             n = self.store.db.execute("SELECT count(DISTINCT conv) FROM archive").fetchone()[0]
             if n > 1:
+                if rid:
+                    return ("conversation is required: the archive holds %d conversations. Pass `conversation` "
+                            "(see the conversations tool); an id alone is ambiguous when several conversations "
+                            "exist." % n)
                 return ("conversation is required: the archive holds %d conversations. Pass `conversation` "
-                        "(see the conversations tool), or `id` of a piece to infer it." % n)
-            conv = self.latest_conv()
+                        "(see the conversations tool)." % n)
+            if rid:
+                r = self.store.get(rid)
+                if r is None:
+                    return "recall: id %s not found" % rid
+                conv = r[1]
+            else:
+                conv = self.latest_conv()
         if not conv:
             return "empty archive"
         with self.lock:
