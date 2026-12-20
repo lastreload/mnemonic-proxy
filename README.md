@@ -59,6 +59,9 @@ Measured on our hardware, mostly single runs ([details](docs/benchmarks.md)):
   [Quick start](#quick-start)).
 - **Fast resume.** A 110K-token conversation comes back from disk in 1.4 s instead of about 50 s, on engines that
   can save their state (measured on a Strata development build; not re-measured on the release).
+- **Read-only search from a new session.** `mnemonic-mcp` serves the same archive over MCP (`recall`,
+  `conversations`, `journal`); a new session can look back at past conversations without starting the proxy, and
+  it never writes.
 
 ## What it does not do
 
@@ -68,6 +71,11 @@ Measured on our hardware, mostly single runs ([details](docs/benchmarks.md)):
 - Fast resume needs a server that can save its state: llama-server and Strata (ds4-server keeps its own, and
   Colibri resumes on its own with `Q38_PREFIX_DISK=1`). The other servers get everything else.
 - The model still sees one window at a time. The rest is retrievable, not "in context".
+- The read-only MCP server has no request in flight, so it has no chain: it searches the whole conversation you
+  name and refuses to guess which conversation that is when the archive holds several. It cannot reproduce the
+  proxy's per-request branch isolation.
+- `forget` removes the archive copy, not the client's own context: a session that keeps running with the same
+  conversation id re-archives it on the next request, so close/reset the session first.
 - Our numbers come from single runs on our machines. [What we have not proven](docs/limits.md) lists the gaps.
 
 ## Quick start
