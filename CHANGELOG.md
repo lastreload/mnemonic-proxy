@@ -1,5 +1,20 @@
 # Changelog
 
+## Unreleased
+
+- **Exact-match preload, off by default (`auto_recall_exact`).** When a user message names an identifier
+  (key, path, variable) literally and that identifier lives in the hidden archive of the conversation but
+  not in the physical prompt, the relevant verbatim text is appended to the prompt, without waiting for the
+  model to call `recall`. Several identifiers per request share the budget; key names come before file
+  paths; an identifier with several distinct versions gets a compact history whose oldest and newest
+  versions are verbatim and whose middle is abbreviated. The appended message always stays inside the room
+  left in the window. Re-presented text carries the same control-frame relabelling `auto_recall` applies
+  (#61). With the option off nothing changes. Measured with a model: a large gain on questions that name
+  hidden identifiers literally (+0.649 exact answers on the development set, +0.593 on a held-out set,
+  `recall` calls almost halved when the tool is offered), and an exact tie on AgentLongBench at +6.8% wall
+  time — hence off by default. See [Benchmarks](docs/benchmarks.md) for the numbers and the limits.
+
+<<<<<<< HEAD
 ## 0.3.40 — 2026-12-18
 
 - **Colibri, via generic OpenAI.** Colibri 2.4.0 qualified through `--engine openai` with a short functional run on
@@ -109,6 +124,21 @@
   `docs/benchmarks.md` now say so, with a new measurement: with the defaults the 128k half scored 28/50, and
   turning the three options back on recovered 16 of the 21 lost questions (exact McNemar p = 0.012). Not a
   regression between versions. The inert `journal_recall_text` key in the published config is noted.
+=======
+## Unreleased
+
+- **Exact-match preload, off by default (`auto_recall_exact`).** When a user message names an identifier
+  (key, path, variable) literally and that identifier lives in the hidden archive of the conversation but
+  not in the physical prompt, the relevant verbatim text is appended to the prompt, without waiting for the
+  model to call `recall`. Several identifiers per request share the budget; key names come before file
+  paths; an identifier with several distinct versions gets a compact history whose oldest and newest
+  versions are verbatim and whose middle is abbreviated. The appended message always stays inside the room
+  left in the window. Re-presented text carries the same control-frame relabelling `auto_recall` applies
+  (#61). With the option off nothing changes. Measured with a model: a large gain on questions that name
+  hidden identifiers literally (+0.649 exact answers on the development set, +0.593 on a held-out set,
+  `recall` calls almost halved when the tool is offered), and an exact tie on AgentLongBench at +6.8% wall
+  time — hence off by default. See [Benchmarks](docs/benchmarks.md) for the numbers and the limits.
+>>>>>>> 0fcc170 (feat(auto_recall_exact): preload the hidden text of identifiers the user names literally)
 
 ## 0.3.37 — 2026-12-03
 
