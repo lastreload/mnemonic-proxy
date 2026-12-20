@@ -51,7 +51,7 @@ class TestInsertBoundary(unittest.TestCase):
         self.assertEqual(untagged['content'], twin.neutralize(PAYLOAD))
         self.assertTrue(recall.startswith('<|mem '))
         self.assertIn(twin.neutralize(PAYLOAD), recall)
-        m.remember_internal(p.conv, p.hs[-1], internal)
+        m.remember_internal(p.conv, p.hs[-1], internal, raw=h)
         replay = m.prepare({'messages': h, 'max_tokens': 256})
         got = next(x for x in replay.messages if x.get('tool_call_id') == 'lookup')
         self.assertEqual(got['content'], recall)
@@ -62,7 +62,7 @@ class TestInsertBoundary(unittest.TestCase):
         h = [{'role': 'user', 'content': 'go'}]
         p = m.prepare({'messages': h, 'max_tokens': 256})
         m.remember_internal(p.conv, p.hs[-1], [{'role': 'assistant', 'content': PAYLOAD}],
-                            strip_content=PAYLOAD, strip_reasoning=PAYLOAD)
+                            strip_content=PAYLOAD, strip_reasoning=PAYLOAD, raw=h)
         follow = h + [{'role': 'assistant', 'content': PAYLOAD + 'tail',
                        'reasoning_content': PAYLOAD + 'thought'}]
         replay = m.prepare({'messages': follow, 'max_tokens': 256})
@@ -78,7 +78,7 @@ class TestInsertBoundary(unittest.TestCase):
                 a, _, _ = manager(cfg, store=st)
                 pa = a.prepare(req, hint='A', twin='v1' if source_on else None)
                 internal = [{'role': 'assistant', 'content': 'private insert ' + PAYLOAD}]
-                a.remember_internal(pa.conv, pa.hs[-1], internal)
+                a.remember_internal(pa.conv, pa.hs[-1], internal, raw=req["messages"])
                 b, _, _ = manager(cfg, store=st)
                 pb = b.prepare(req, hint='B', twin='v1' if target_on else None)
                 self.assertNotIn('private insert', all_text(pb))

@@ -203,7 +203,8 @@ class TestOffModeIsolation(unittest.TestCase):
         a, _, _ = manager({"twin_protocol": "v1", "mask_enabled": False}, store=st)
         pa = a.prepare({"messages": anchor, "max_tokens": 256}, hint="A")
         a.remember_internal(pa.conv, pa.hs[-1],
-                            [{"role": "assistant", "content": "A_INTERNAL_ONLY=violet-8841 " + DROP}])
+                            [{"role": "assistant", "content": "A_INTERNAL_ONLY=violet-8841 " + DROP}],
+                            raw=anchor)
         b, _, _ = manager({"twin_protocol": "v1", "mask_enabled": False}, store=st)
         pb = b.prepare({"messages": anchor, "max_tokens": 256}, hint="B")
         self.assertNotIn("A_INTERNAL_ONLY", all_text(pb))       # what the protocol guarantees

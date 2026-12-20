@@ -508,7 +508,8 @@ class TestInsertsStayInTheirConversation(Base):
         msgs = turn(SYSTEM_A, "Read the sources and report", 4, "src/alpha.py")
         a = self.mgr.prepare({"messages": msgs, "tools": TOOLS}, hint="sessione-A")
         self.store.add_insert(a.hs[-1] + ":auto", a.conv,
-                              [{"role": "user", "content": "[gestore del contesto] AUTO-A-ONLY-91f0"}])
+                              [{"role": "user", "content": "[gestore del contesto] AUTO-A-ONLY-91f0"}],
+                              rh=raw_fp(msgs))
         b = self.mgr.prepare({"messages": msgs, "tools": TOOLS}, hint="sessione-B")
         for m in b.messages:
             self.assertNotIn("AUTO-A-ONLY-91f0", content_text(m.get("content")))
