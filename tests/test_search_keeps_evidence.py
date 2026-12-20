@@ -1,7 +1,7 @@
 # Author: Maurizio Verde — LastReload
 """0.3.5 (correction 2): a search round never consumes the evidence already acquired.
 
-Regressions from the two reviews of correction 2 (Sol §5, Argon §5.1): verified copies only on certified coverage
+Regressions from the two reviews of correction 2 (reviews §5 and §5.1): verified copies only on certified coverage
 (disjoint excerpts of one record, a cut after `meta`, records with identical text, a witness turned receipt, empty
 `meta`), the search/final passage (several calls in one round, a generation far above S, a notice that does not fit,
 exact boundaries, an underestimated search), answerfix K after the closure, tool definitions, mixed calls,
@@ -63,7 +63,7 @@ class TestVerifiedCopy(unittest.TestCase):
                 "_src": window.sources_from_meta(meta, cut=cut)}, meta
 
     def test_disjoint_lines_of_one_record_are_not_copies(self):
-        """Sol: recall(id, query=alpha) and recall(id, query=omega) return different lines of the same record; with
+        """A review: recall(id, query=alpha) and recall(id, query=omega) return different lines of the same record; with
         a rid-only rule the second was a 'copy'."""
         m, _ = self.mgr()
         a, ma = self.result(m, {"id": "r0123456789ab", "query": "line 7:"})
@@ -98,7 +98,7 @@ class TestVerifiedCopy(unittest.TestCase):
         self.assertEqual(window.copy_of([page_cut, q]), {})
 
     def test_cut_after_meta_is_never_a_copy(self):
-        """Argon 2.2: recall(id) of 3500 chars cut to 1000 by the guard: the next page [1000, ...) is not 'inside'."""
+        """Review 2.2: recall(id) of 3500 chars cut to 1000 by the guard: the next page [1000, ...) is not 'inside'."""
         m, _ = self.mgr()
         a, ma = self.result(m, {"id": "r0123456789ab", "offset": 0}, cut=True)
         b, _ = self.result(m, {"id": "r0123456789ab", "offset": 1000})
@@ -533,7 +533,7 @@ class Unit(unittest.TestCase):
         self.assertTrue(st.force_final)
 
     def test_short_result_that_fits_stays_whole(self):
-        """Argon: cap < 256 but the result fits -> delivered whole, no notice, search not closed."""
+        """A review: cap < 256 but the result fits -> delivered whole, no notice, search not closed."""
         st = window.SearchState()
         new = [{"role": "assistant", "content": "", "tool_calls": [{"id": "a", "type": "function", "function": {
             "name": RECALL_NAME, "arguments": "{}"}}]}]

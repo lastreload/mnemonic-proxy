@@ -1,6 +1,6 @@
-# mnemonic-proxy 0.3.2 × ds4 × DeepSeek V4 Flash Q2 su AI395 (ROCm ufficiale): corsa breve di riferimento
-Card t_a9c962c4, 12/10/2026 notte. Host AI395 (Strix Halo, Radeon 8060S gfx1151, GTT 124 GiB).
-Tutti i numeri vengono dai log (`<ds4>/long-run/flash/`). Confronto con la corsa A Qwen3.8 della card t_cc27eaa0.
+# mnemonic-proxy 0.3.2 × ds4 × DeepSeek V4 Flash Q2 su una macchina Ryzen AI Max+ 395 (ROCm ufficiale): corsa breve di riferimento
+Card t_redacted, 12/10/2026 notte. Host: una macchina Ryzen AI Max+ 395 (Strix Halo, Radeon 8060S gfx1151, GTT 124 GiB).
+Tutti i numeri vengono dai log (`<ds4>/long-run/flash/`). Confronto con la corsa A Qwen3.8 della card t_redacted.
 
 ## In breve
 - **Flash pre-0731 si carica e gira sulla ds4 ufficiale** (`origin/main`, build `make strix-halo`, nessuna patch).
@@ -10,7 +10,7 @@ Tutti i numeri vengono dai log (`<ds4>/long-run/flash/`). Confronto con la corsa
   "non l'ho memorizzato" (onesto, non inventato). Passo 16: 5 su 5, il terzo errore recuperato con `recall`
   dall'archivio del proxy. Qwen A: tutto giusto anche al passo 10.
 - **Problema di memoria trovato**: con le impostazioni di default ds4 riempie la GTT con una cache q8→fp16
-  finché restano 8 GiB liberi di GTT; su AI395 la GTT è quasi tutta la RAM, quindi MemAvailable scende a
+  finché restano 8 GiB liberi di GTT; su una macchina Ryzen AI Max+ 395 la GTT è quasi tutta la RAM, quindi MemAvailable scende a
   ~9 GB (fumo 1, guardia scattata, nessun OOM). Spenta con `DS4_CUDA_NO_Q8_F16_CACHE=1` (variabile già
   letta dal runtime ROCm di ds4): MemAvailable minima 13,2 GiB nella corsa. Margine reale piccolo.
 
@@ -63,7 +63,7 @@ invece di 1571 / 7849 di Qwen).
 - Riferimento giugno (`bench-baseline.txt`, build più vecchia): 150–178 tok/s prefill, 13,3–15,3 decode.
 
 ## Corsa con proxy (come corsa A)
-| misura | Flash (questa card) | Qwen3.8 A (t_cc27eaa0) |
+| misura | Flash (questa card) | Qwen3.8 A (t_redacted) |
 |---|---:|---:|
 | passi completati | **16/16** | 16/16 |
 | durata | **3661 s (61 min)** | 5109 s (85 min) |
@@ -108,7 +108,7 @@ Trappole (risposte attese in `traps.json`):
 - Modello **pre-0731**: il modello di riferimento attuale di ds4 è Flash 0731 (non scaricato: su `/`
   54 GB liberi, servono ~81 GiB).
 - La corsa è stata fatta con la cache q8→fp16 **spenta**: la configurazione di default è più veloce nel
-  prefill ma lascia ~9 GB di RAM disponibile su AI395 con le altre app aperte; non è stata provata in
+  prefill ma lascia ~9 GB di RAM disponibile su una macchina Ryzen AI Max+ 395 con le altre app aperte; non è stata provata in
   una corsa lunga.
 - Il passo 10 sbagliato a metà non è confrontabile con certezza con Qwen: Qwen ha usato recall anche lì,
   Flash no (dipende dal modello, non dal proxy: il proxy dava lo stesso suggerimento).

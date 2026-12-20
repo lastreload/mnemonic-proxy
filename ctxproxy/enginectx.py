@@ -2,7 +2,7 @@
 """Generic engines that tell their real context size: Ollama and LM Studio (0.3.8).
 
 Both run in base mode (engine kind `openai`, no saved state) and both cut an over-long prompt IN SILENCE, answering
-HTTP 200 (measured on AI395, docs/dev-notes/ENGINE-WINDOW-038-RESULT.md): Ollama drops the oldest messages, LM Studio
+HTTP 200 (measured on a Ryzen AI Max+ 395 machine, docs/dev-notes/ENGINE-WINDOW-038-RESULT.md): Ollama drops the oldest messages, LM Studio
 drops the middle. Their default contexts are small (Ollama 4096, LM Studio 8192). The proxy therefore reads the
 context the engine really runs with and never builds a prompt for a bigger window.
 

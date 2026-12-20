@@ -25,7 +25,7 @@
   about the past, and we could not reproduce that setup.
 - One sequence: the proxy serialises requests and assumes it is the engine's only client; another client on the
   same engine costs re-reads.
-- llama-server router mode: tested on CPU with two tiny models (stories260K, stories15M) and on AI395 (Vulkan) with
+- llama-server router mode: tested on CPU with two tiny models (stories260K, stories15M) and on a Ryzen AI Max+ 395 machine (Vulkan) with
   Qwen3.6-35B-A3B (64K) and Gemma 4 E2B (32K), `--models-max 1`, one slot per model. Not tested: `--parallel` > 1,
   `--models-max` > 1 with evictions under load, `--sleep-idle-seconds`, `/models/sse` (not used: the proxy reads
   `/models` at every request), `check --live`. A client that goes away while a model loads frees the proxy only when

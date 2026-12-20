@@ -667,7 +667,7 @@ class Proxy:
                         - self.mgr.estimate(phys + new, p.tools)[0] - 64
                     need = self.tc.count(out)
                     if need > max(room, 0):
-                        # 0.3.0 (t_5de89914): a finestra piccola prima si accorcia lo spazio della risposta (fino a
+                        # 0.3.0 (t_redacted): a finestra piccola prima si accorcia lo spazio della risposta (fino a
                         # default_response), poi si taglia il risultato. Prima il risultato veniva tagliato a zero.
                         floor = min(resp_budget, int(self.cfg.default_response))
                         give = min(need - max(room, 0), resp_budget - floor) if room + resp_budget - floor > 0 else 0
@@ -1097,7 +1097,7 @@ class Proxy:
     def _shrink_newest(self, p, loop, question, sink, fits, need, tools) -> None:
         """The newest group (last assistant call + its results) does not fit with F: its results become receipts
         (newest first), then the group is cancelled as a whole - the cost of the search that was just admitted,
-        never an older piece of evidence (Sol, correction 2)."""
+        never an older piece of evidence (a review, correction 2)."""
         j = max((k for k, m in enumerate(loop) if m.get("role") == "assistant"), default=None)
         if j is None:
             return
@@ -1150,7 +1150,7 @@ class Proxy:
 
     def _free_search(self, p, phys0, loop, new, body, rnd, floor, question, need, where):
         """Free bands 0-1 (verified copies, finished reasoning - this round's included) of loop + new until the
-        room for a result reaches `need` (Argon: need, not a smaller want). Never a non-copy result."""
+        room for a result reaches `need` (a review: need, not a smaller want). Never a non-copy result."""
         cap = self._result_cap(p, phys0, loop, new, body, floor)
         removed = []
         while cap < need:

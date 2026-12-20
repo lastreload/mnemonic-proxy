@@ -1,6 +1,6 @@
 """Real backend 6c5afc86 fixtures: no template rewriting or weakened equality.
 
-A templates/requests/prompts/IDs captured by t_ce1fd4c0 on PC4070TI.
+A templates/requests/prompts/IDs captured by t_redacted on a 12 GB RTX 4070 Ti machine.
 Templates extracted from the existing GGUF; tokenizer provenance in offline report.
 """
 import copy

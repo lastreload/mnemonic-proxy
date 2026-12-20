@@ -144,7 +144,7 @@ class TestStrictEngine(unittest.TestCase):
         """Long reasoning per round: every recall result that reaches the model is not empty, the search rounds remove
         only reasoning (never a result: 0.3.5) and the loop ends with an answer.
         0.3.5: this test asked for >= 4 results in 16K with 4K-token results; 0.3.3/0.3.4 got there only by throwing
-        away the results of the earlier rounds (Argon, correction 2, 5.1.3). Now two or three distinct results fill
+        away the results of the earlier rounds (a review, correction 2, 5.1.3). Now two or three distinct results fill
         the window and the search closes (final for space) keeping all of them."""
         sc = Scenario(16384, rounds=20, reasoning_chars=12000, extra={"max_recall_rounds": 8})
         try:

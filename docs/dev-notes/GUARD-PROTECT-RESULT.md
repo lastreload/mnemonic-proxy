@@ -1,6 +1,6 @@
 # 0.3.4 — i pezzi che portano gli identificativi della domanda si rimuovono per ultimi
 
-Risultato della card `t_b6643416` (gemelli/proxy-guard, ramo `fix/guard-question-idents`, base `fix/window-guard`
+Risultato della card `t_redacted` (gemelli/proxy-guard, ramo `fix/guard-question-idents`, base `fix/window-guard`
 = PR #8: `6f0cf1c` + `9222794`). Solo CPU, nessuna GPU, nessun push.
 
 ## 1. Il difetto, misurato sul giornale vero
@@ -62,7 +62,7 @@ Suite: **312 test ok su 3.10, 338 ok su 3.14** (`python3.10 -m unittest discover
 
 ## 4. Prova a tappeto e identità a 128K
 
-`tests/sweep_window_guard.py --n 2000 --workers 12 --tokdir /mnt/gsq-ssd/strata-data/packs/iq3_xxs/tokenizer`:
+`tests/sweep_window_guard.py --n 2000 --workers 12 --tokdir <local path>`:
 
 | | richieste | sforamenti | rimozioni | giri finali |
 |---|---|---|---|---|
@@ -77,7 +77,7 @@ Stesso numero di richieste (le stesse decisioni di recall), 0 sforamenti e 0 ecc
 la prova a tappeto *non* fallisce ma misura male: il guardiano conta con la sua stima, mentre il motore finto
 contava con `TokenCounter.raw` pezzo per pezzo, e le due cose differiscono — la prima esecuzione di questa card
 ha riportato 4.934 "sforamenti" che erano solo questo disallineamento. Usare
-`/mnt/mneme-nvme/g3/venv/bin/python` (tokenizers 0.23.2). Rimedio nel banco: se il tokenizer non si carica, il
+`<local path>` (tokenizers 0.23.2). Rimedio nel banco: se il tokenizer non si carica, il
 motore finto usa il contatore del guardiano (`px.wguard.count_body`), come già fa `tests/test_window_guard.py`, e
 `tokenizer_loaded` compare nel riepilogo.
 

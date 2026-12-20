@@ -1,4 +1,4 @@
-"""Test della card t_49579af0: evento di giornale `tool_heads` (nomi e peso delle definizioni in testa).
+"""Test della card t_redacted: evento di giornale `tool_heads` (nomi e peso delle definizioni in testa).
 
     python3 -m unittest -v tests.test_tool_heads
 
@@ -64,9 +64,9 @@ def tool(name, desc="", **props):
 # (bash, edit, write, read, grep, glob, list, apply_patch, todowrite, webfetch, task)
 OPENCODE = ["bash", "edit", "write", "read", "grep", "glob", "list", "apply_patch", "todowrite", "webfetch", "task"]
 # Hermes: nomi registrati nel codice installato, sola lettura:
-#   /home/mverde/.hermes/hermes-agent/tools/file_tools.py        -> read_file, write_file, patch, search_files
-#   /home/mverde/.hermes/hermes-agent/tools/terminal_tool.py:1631 -> terminal
-#   /home/mverde/.hermes/hermes-agent/tools/{browser_tool,async_delegation,web_tools,...}.py -> gli altri
+#   <hermes tools>/file_tools.py        -> read_file, write_file, patch, search_files
+#   <hermes tools>/terminal_tool.py:1631 -> terminal
+#   <hermes tools>/{browser_tool,async_delegation,web_tools,...}.py -> gli altri
 HERMES = ["read_file", "write_file", "patch", "search_files", "terminal", "process_manage", "execute_code",
           "browser_exec", "delegate_task", "web_search", "web_extract", "vision_analyze", "todo_list",
           "skill_view", "skills_list", "skill_manage", "memory", "clarify", "session_search", "image_generate",

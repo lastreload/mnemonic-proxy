@@ -1,7 +1,7 @@
 # Author: Maurizio Verde — LastReload
 """recall by id, page after page, must return every character of the archived text exactly once.
 
-Found by the AgentLongBench harness (card t_72e4c026): when a page is cut by recall_max_tokens, the truncation
+Found by the AgentLongBench harness (card t_redacted): when a page is cut by recall_max_tokens, the truncation
 notice of fit_tokens stayed inside the page (the cleanup only knew the old "... use offset]" wording), the header
 counted it as data and the next offset skipped as many real characters as the notice is long (146 per page).
 

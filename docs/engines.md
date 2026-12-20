@@ -27,7 +27,7 @@ against a mock engine and with short real client runs, not yet on long real sess
   request is refused with a clear error; it is never sent with the config window. Saved files are bound to the model
   that wrote them: a file is never restored into another model. Start every model with `--slot-save-path` (put it
   in the `[*]` section of the preset) and `parallel = 1`, and give each model a `ctx-size` of at least 16K.
-  **Loading takes time** (on AI395 a 35B-A3B Q4 model took ~73 s from a USB disk, 12 s from the page cache): with
+  **Loading takes time** (on a Ryzen AI Max+ 395 machine, a 35B-A3B Q4 model took ~73 s from a USB disk, 12 s from the page cache): with
   `stream: true` the proxy sends an SSE comment (`: loading model <id>`; Anthropic API: a `ping` event) every
   `router_keepalive_s` (10 s) until the model is loaded and its n_ctx read, so a client with a read timeout does not
   give up; if the client has gone away the request is dropped before anything is generated (journal
@@ -36,7 +36,7 @@ against a mock engine and with short real client runs, not yet on long real sess
   **One history per conversation**: when a smaller model needs masking to fit, the masked history is what the bigger
   model gets afterwards too (it can read the masked results again with its tools; its earlier saved file no longer
   matches). The disk check before an autosave uses the bytes/token measured on the last save of the same model
-  (×1.25; 20000 until the model has saved once). Tested on CPU with tiny models and on AI395 (Radeon 8060S,
+  (×1.25; 20000 until the model has saved once). Tested on CPU with tiny models and on a Ryzen AI Max+ 395 machine (Radeon 8060S,
   Vulkan) with Qwen3.6-35B-A3B and Gemma 4 E2B (`docs/dev-notes/ROUTER-MODE-RESULT.md`). Ready to copy:
   `examples/preset.router.example.ini` (start with `llama-server --models-preset preset.router.example.ini
   --models-max 1 --port 8095`) and `examples/config.llama-server-router.json`.
@@ -395,7 +395,7 @@ Reports (Italian): [DS4-LONG-RESULT.md](https://github.com/lastreload/mnemonic-p
 
 ### Unsloth, measured
 
-**0.3.24, Unsloth 2026.11.3** (2026-11-09): AI395 (Ryzen AI Max+ 395, Radeon 8060S, Vulkan). Unsloth installed with
+**0.3.24, Unsloth 2026.11.3** (2026-11-09): a Ryzen AI Max+ 395 machine with a Radeon 8060S and Vulkan. Unsloth installed with
 its own script (`--no-torch`; prebuilt llama.cpp `b12209`, Vulkan), started with `unsloth run --model
 Qwen3.6-35B-A3B-MTP-UD-Q4_K_XL.gguf --context-length 32768 --api-only -p 8888 --disable-tools` and Unsloth's
 defaults for the rest (4 slots, MTP drafting, reasoning on). Proxy 0.3.24 from PyPI, no config, no `--tokenizer`,
@@ -422,7 +422,7 @@ sessions, Unsloth's server-side tools, the desktop app, Windows and macOS.
 
 ### opencode on Strata, measured
 
-**0.3.21, opencode 1.19.5 on Strata** (2026-11-01): PC4070TI, Strata 0.2.6 / engine 0.1.50 with Qwen3.8 Flash Next
+**0.3.21, opencode 1.19.5 on Strata** (2026-11-01): a 12 GB RTX 4070 Ti machine, Strata 0.2.6 / engine 0.1.50 with Qwen3.8 Flash Next
 GSQ-RCO IQ3_XXS, `--max-context 131072 --kv int8 --kv-resident 32768`, proxy window 131072 (mask trigger ~80K,
 target ~40K), `--tokenizer` from the pack. opencode installed in an isolated prefix with its own `XDG_*` dirs,
 auto-compaction off, one session, eight consecutive turns driven with `opencode run` / `run -c` on a throwaway copy

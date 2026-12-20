@@ -1,5 +1,5 @@
 # Author: Maurizio Verde — LastReload
-"""0.3.0 — recall a finestra piccola (card t_5de89914, Qwen3.8 su ds4-ROCm, pi, --ctx 8192).
+"""0.3.0 — recall a finestra piccola (card t_redacted, Qwen3.8 su ds4-ROCm, pi, --ctx 8192).
 
 Dal vivo: `cat server.log` (9.282 caratteri) mascherato; il modello chiama recall per id, poi id+offset, poi
 id+query "ERROR"; il proxy restituisce pezzi dall'inizio (o da un offset), poi li taglia a zero perché lo spazio

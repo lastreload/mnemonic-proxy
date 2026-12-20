@@ -338,7 +338,7 @@ class TestDefaultIdentity(unittest.TestCase):
         self.assertEqual((wg.violations, wg.refused), (0, 0))
 
     def test_guard_identity_at_128k_exact_with_real_recalls(self):
-        """0.3.5 (Sol, correction 2): the 128K identity with the EXACT count (pack tokenizer passed to the
+        """0.3.5 (a review, correction 2): the 128K identity with the EXACT count (pack tokenizer passed to the
         TokenCounter) and a turn that really runs a recall (outputs masked early): guard on and off send the same
         requests, byte for byte."""
         if not EXACT:

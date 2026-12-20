@@ -1,5 +1,5 @@
 # LEAF-SELECT — recall a sotto-blocco foglia e stop prematuro dopo il recall (P0–P6)
-Maurizio Verde — LastReload. 12–13/10/2026, PC4070TI (RTX 4070 Ti 12 GB, 64 GB RAM).
+Maurizio Verde — LastReload. 12–13/10/2026, una macchina con 12 GB di RTX 4070 Ti (RTX 4070 Ti 12 GB, 64 GB RAM).
 Opzioni: `recall_leaf_select` (`ctxproxy/leafsel.py`), `answer_thinking_after_recall` e `truncation_guard`
 (`ctxproxy/answerfix.py`). Tutte spente di serie: con la config di serie il comportamento è identico byte per byte
 alla 0.3.2 (`tests/test_default_identity.py`).

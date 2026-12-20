@@ -1,9 +1,9 @@
-# strata_recall (dalla 0.2.0: `recall`): recupero affidabile (task t_3b7d7714)
+# strata_recall (dalla 0.2.0: `recall`): recupero affidabile (task t_redacted)
 
 Tutto è stato fatto offline e solo su CPU, senza modelli, solo con SQLite/FTS5 e Python stdlib. Le opzioni nuove sono tutte **spente di serie**: con le opzioni spente il comportamento è identico a prima (`recall()` → `recall_legacy()`, verificato da test). Il proxy installato non è stato toccato.
 
 ## Banco di prova (`bench/`)
-- Archivi: copie in `bench/data/{prova-paging,nibble2,g3}.sqlite`, fatte con la API backup di SQLite dagli archivi di tre sessioni reali. **Non sono nel repository** (contengono sessioni private): il banco richiede archivi propri, con domande ricostruite per essi.
+- Archivi: copie in `bench<local path>`, fatte con la API backup di SQLite dagli archivi di tre sessioni reali. **Non sono nel repository** (contengono sessioni private): il banco richiede archivi propri, con domande ricostruite per essi.
 - Domande: `questions_spec.py` → `build_questions.py` → `questions.json`. In tutto 71: 37 per lo sviluppo (dev) e 34 per la verifica (test). Comprendono le 6 di oggi, le domande di G3, domande nuove da prova-paging e nibble2, 8 controlli negativi e 4 parafrasi. Per ogni domanda l'evidenza è una regola (regex + ruolo + intervallo di messaggi) che viene risolta negli id dell'archivio. Se un gruppo non trova evidenza, il build fallisce, così le etichette non possono restare vuote senza che ce ne accorgiamo.
 - Separazione: la verifica è stata tenuta da parte. La taratura è avvenuta solo su dev; con test ho solo misurato.
 - Comandi: `python3 bench/recall_bench.py --label X --split dev|test [--set opzione=valore …] [--list-miss] [--show id]` e `python3 bench/auto_bench.py --split all`.

@@ -1,6 +1,6 @@
-Real-template fixtures, task t_ce1fd4c0
+Real-template fixtures, task t_redacted
 
-Captured on PC4070TI using llama.cpp 6c5afc86ae84448ae4d744e357017e2c490ad9c3.
+Captured on a 12 GB RTX 4070 Ti machine using llama.cpp 6c5afc86ae84448ae4d744e357017e2c490ad9c3.
 backend-A.json preserves the integral /apply-template requests/responses for text
 and tools, plus /tokenize IDs for the tools prompt. No generated output is in
 this fixture: qualification stopped before inference.

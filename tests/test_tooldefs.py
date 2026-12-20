@@ -1,4 +1,4 @@
-"""Test della card t_e41e63fd: definizioni strumenti accorciate (ctxproxy/tooldefs.py), spente per default."""
+"""Test della card t_redacted: definizioni strumenti accorciate (ctxproxy/tooldefs.py), spente per default."""
 from __future__ import annotations
 
 import copy

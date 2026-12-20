@@ -1,4 +1,4 @@
-"""Test della card t_419fc085: consegna delle chiamate di strumento nei tre punti corretti in 0.3.32.
+"""Test della card t_redacted: consegna delle chiamate di strumento nei tre punti corretti in 0.3.32.
 
 1. `--mode off` è passaggio trasparente anche in streaming (nessuna trattenuta, nessuno scarto).
 2. Ordine di consegna al client identico all'ordine del motore anche dopo una chiamata trattenuta,

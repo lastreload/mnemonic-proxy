@@ -1,4 +1,4 @@
-"""Regressioni del commento #88 e del turno a chiamate miste di #90 (card t_f3c707b9).
+"""Regressioni del commento #88 e del turno a chiamate miste di #90 (card t_redacted).
 
     python3 -m unittest -v tests.test_issue88_mixed_paging
 
