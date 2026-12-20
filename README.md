@@ -79,6 +79,12 @@ Measured on our hardware, mostly single runs ([details](docs/benchmarks.md)):
   proxy's per-request branch isolation.
 - `forget` removes the archive copy, not the client's own context: a session that keeps running with the same
   conversation id re-archives it on the next request, so close/reset the session first.
+- In OFF mode the id is canonical: a block stored with a trailing-whitespace suffix can be returned by another
+  conversation's id lookup (same canonical id, raw suffix from the first owner). Only relevant if data is
+  encoded in that suffix.
+- The read-only MCP id lookup with an explicit conversation still requires that conversation to own the row in
+  twin mode: a shared block stored under another conversation is refused to an explicit caller that has twin
+  membership. That is an overblock, not a disclosure.
 - Our numbers come from single runs on our machines. [What we have not proven](docs/limits.md) lists the gaps.
 
 ## Quick start
