@@ -160,6 +160,17 @@ footer b{color:var(--cy)}
   </div>
 </section>
 
+<section id="alb">
+  <h2>Better answers than a summary</h2>
+  <p class="sub">100 <a href="https://github.com/euReKa025/AgentLongBench">AgentLongBench</a> questions about old tool outputs (histories of ~74K and ~150K tokens), official scorer. The same model answered with the proxy in a 32K window, with a summary it wrote itself, with truncation, and with the full history in a larger window:</p>
+  <table>
+    <tr><th>correct / 100</th><th>full window</th><th>proxy (32K)</th><th>summary</th><th>truncation</th></tr>
+    <tr><td>first run</td><td>69</td><td class="y">86</td><td>47</td><td>49</td></tr>
+    <tr><td>repeat run</td><td>75</td><td class="y">85</td><td>57</td><td>62</td></tr>
+  </table>
+  <p class="cap">Qwen3.8 Flash Next IQ3_XXS on Strata 0.1.40, one RTX 4070 Ti 12 GB, one model, engine and seed. Proxy vs summary, preregistered: 44 questions right only with the proxy, 5 only with the summary (exact McNemar p = 7.6e-9). The proxy runs used the recommended recall options (<code>recall_struct</code>, <code>recall_flex</code>, <code>recall_multi</code>), which are off by default; with them off the proxy scored 28/50 on the 150K half. <a href="https://github.com/lastreload/mnemonic-proxy/blob/main/docs/benchmarks.md#benchmark-agentlongbench-with-a-32k-window">Details</a>.</p>
+</section>
+
 <section id="how">
   <h2>How it works</h2>
   <p class="sub">An OpenAI / Anthropic / Responses-compatible HTTP proxy. Your agent talks to it exactly as it would talk to the model. No summaries written by a model, no vector database required.</p>
@@ -167,7 +178,7 @@ footer b{color:var(--cy)}
     <div class="card"><div class="k">01 · HIDE</div><h3>Mask, don't summarize</h3><p>Old tool outputs (and old reasoning, opt-in) leave the prompt in stable blocks and become one-line receipts with an id. The prefix stays byte-identical between blocks, so the engine's KV cache keeps working.</p></div>
     <div class="card"><div class="k">02 · RECALL</div><h3>Structured, exact recall</h3><p>A <code>recall</code> tool searches the verbatim archive: first write of a file, its full edit timeline, command → output, the reasoning behind an edit — every hit tagged with message number and segment.</p></div>
     <div class="card"><div class="k">03 · SEGMENT</div><h3>Segments with handoff notes</h3><p>When even the masked window fills up, the model writes its own notes, the segment is sealed and a fresh one starts. Pinned lines (<code>!!</code>) survive every switch.</p></div>
-    <div class="card"><div class="k">04 · SAVE</div><h3>Saved engine state</h3><p>On engines that support it (llama-server, Strata) the KV state is saved to disk: resuming after a pause, a restart or another client takes 1–3&nbsp;s instead of a full re-read.</p></div>
+    <div class="card"><div class="k">04 · SAVE</div><h3>Saved engine state</h3><p>On engines that support it (llama-server, Strata; ds4-server keeps its own, Colibri resumes on its own with <code>Q38_PREFIX_DISK=1</code>) the KV state is saved to disk: resuming after a pause, a restart or another client takes 1–3&nbsp;s instead of a full re-read.</p></div>
     <div class="card"><div class="k">05 · ARCHIVE</div><h3>Deduplicated cold storage</h3><p>Old state files are rebuilt bit-for-bit from content-addressed zstd blocks: −36% disk on our sessions, sha256-verified before every restore.</p></div>
     <div class="card"><div class="k">06 · LEAN</div><h3>Tools on demand</h3><p>Agents ship tens of thousands of tokens of tool definitions. The proxy keeps the core ones and loads the rest by name: 25.6K → 6.2K tokens on every request.</p></div>
   </div>
@@ -196,7 +207,7 @@ footer b{color:var(--cy)}
         <tr><td>Strata (session-files branch), 69K tokens, after restart</td><td class="y">2.9 s</td><td>33 s</td></tr>
         <tr><td>llama-server, 8.2K tokens, CPU, Qwen3-0.6B</td><td class="y">1.9 s</td><td>28.6 s</td></tr>
       </table>
-      <p class="cap">Context restore only; loading the model is separate.</p>
+      <p class="cap">Context restore only; loading the model is separate. The Strata rows were measured on a development build; on release 0.1.40 restore times were not re-measured.</p>
       <h2 style="margin-top:34px">Claude Code and Codex, live</h2>
       <table>
         <tr><th>on Strata, 12&nbsp;GB GPU</th><th>Claude Code</th><th>Codex</th></tr>
@@ -254,7 +265,7 @@ footer b{color:var(--cy)}
 
 <section id="run">
   <h2>Run it</h2>
-  <p class="sub">Python ≥ 3.10, standard library only (optional: <code>tokenizers</code> for exact counts). Point it at any OpenAI-compatible engine; with llama-server you also get saved state. <b>Engine window: at least 16K, 32K or more recommended</b> — below 16K the proxy refuses to start.</p>
+  <p class="sub">Python ≥ 3.10, standard library only (the optional <code>[exact]</code> extra adds <code>tokenizers</code> and <code>jinja2</code> for exact counts). Point it at any OpenAI-compatible engine; with llama-server you also get saved state. <b>Engine window: at least 16K, 32K or more recommended</b> — below 16K the proxy refuses to start.</p>
 <pre><span class="c"># 1. an engine — llama.cpp with slot saving</span>
 <span class="p">$</span> llama-server -m model.gguf -c 131072 --slot-save-path ./slots --port 8095
 
@@ -267,7 +278,11 @@ footer b{color:var(--cy)}
 <span class="p">$</span> ANTHROPIC_BASE_URL=http://127.0.0.1:8096 claude          <span class="c"># Anthropic Messages</span>
 <span class="p">$</span> codex -c model_providers.local.base_url=http://127.0.0.1:8096/v1 \
         -c model_providers.local.wire_api=responses        <span class="c"># Responses</span></pre>
-  <p class="sub" style="margin-top:18px">Every engine (Strata, llama-server, llama-server in router mode, ds4-server, Colibri, any OpenAI-compatible server), every agent and every OS, with the config file to copy: <a href="https://github.com/lastreload/mnemonic-proxy/blob/main/docs/install.md#install">Install</a> in the documentation (agents: <a href="https://github.com/lastreload/mnemonic-proxy/blob/main/docs/agents.md#connect-your-agent">Connect your agent</a>). <b>llama-server router mode</b> (several models, loaded on demand; since 0.3.7): the window is read from each model's own context before the prompt is built, and saved state is kept per model.</p>
+  <p class="sub" style="margin-top:18px">Every engine (Strata, llama-server, llama-server in router mode, ds4-server, Ollama, LM Studio, Unsloth, Halogen, Colibri, any OpenAI-compatible server), every agent (Claude Code, Codex, opencode, pi, omp, Hermes, DeepSeek Harness, Continue) and every OS, with the config file to copy: <a href="https://github.com/lastreload/mnemonic-proxy/blob/main/docs/install.md#install">Install</a> in the documentation (agents: <a href="https://github.com/lastreload/mnemonic-proxy/blob/main/docs/agents.md#connect-your-agent">Connect your agent</a>). <b>llama-server router mode</b> (several models, loaded on demand; since 0.3.7): the window is read from each model's own context before the prompt is built, and saved state is kept per model.</p>
+  <p class="sub" style="margin-top:18px">Turn off the agent's own auto-compaction. <b>The benchmark numbers used options that change what the model sees</b>, so they are off by default: to use them, start a new conversation with a <code>config.json</code> passed as <code>--config config.json</code>:</p>
+<pre>{ "recall_struct": true, "recall_flex": true, "recall_multi": true,
+  "mask_reasoning": true, "mask_tool_args": true, "tools_paging": true }</pre>
+  <p class="sub" style="margin-top:18px">The full recommended configuration, saved state included, is in <a href="https://github.com/lastreload/mnemonic-proxy/blob/main/docs/configuration.md">Configuration</a>. Ollama and LM Studio: give the model a context of 32768 first; with their defaults (4096 or 8192) they silently drop part of long prompts.</p>
   <p class="sub" style="margin-top:18px">The recommended README and ds4 example configs keep <code>auto_recall: false</code>: retrieval is requested by the model. The 100-question AgentLongBench confirmation run logged 379 model-requested <code>recall</code> calls and zero <code>auto_recall</code> events. Automatic hints are opt-in: <code>auto_recall_hint: true</code> only selects hint mode and also requires <code>auto_recall: true</code>; it does not enable retrieval by itself.</p>
   <table style="margin-top:26px">
     <tr><th>client \ engine</th><th>Strata</th><th>llama-server</th><th>ds4-server</th><th>any OpenAI-compatible</th></tr>
