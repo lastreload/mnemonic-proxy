@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.3.41 — 2026-12-20
 
 - **One recall scope for every path (conversation isolation).** Four defects next to PR #69, each with a test
   that is red on `main`:
