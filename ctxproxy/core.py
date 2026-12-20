@@ -2735,7 +2735,7 @@ class Manager:
                 if m.get("reasoning_content"):
                     out.add(tid_for(i, m))
                 if m.get("tool_calls"):
-                    out.add(aid_for(i, m))
+                    out.add(self.args_id(conv, i, m))
         return out
 
     def _auto_query(self, msgs, trigger_idx) -> tuple[str, list[str]]:
@@ -3771,7 +3771,7 @@ class Manager:
                 if m.get("reasoning_content"):
                     cands.append((tid_for(i, m), "think", "assistant", m["reasoning_content"]))
                 if m.get("tool_calls"):
-                    cands.append((aid_for(i, m), "args", "assistant", args_text(m)))
+                    cands.append((self.args_id(conv, i, m), "args", "assistant", args_text(m)))
             for rid, kind, r, text in cands:
                 if rid not in hidden:
                     continue
