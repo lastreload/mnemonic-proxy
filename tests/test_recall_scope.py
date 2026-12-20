@@ -26,7 +26,7 @@ import unittest
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
-from ctxproxy.core import (Config, Journal, Manager, Store, TokenCounter, aid_for,  # noqa: E402
+from ctxproxy.core import (Config, Journal, Manager, Store, TokenCounter, aid_for, raw_fp,  # noqa: E402
                            content_text, is_human_user, rid_for)
 
 SYSTEM_A = {"role": "system", "content": "You are agent ALPHA. " * 20}
@@ -463,7 +463,7 @@ class TestInsertsStayInTheirConversation(Base):
         msgs = turn(SYSTEM_A, "Read the sources and report", 4, "src/alpha.py")
         a = self.mgr.prepare({"messages": msgs, "tools": TOOLS, "hint": None}, hint="sessione-A")
         secret = "[recall:r0000000000aa] A-ONLY-VERBATIM-6f21 segreto della conversazione A"
-        self.mgr.remember_internal(a.conv, a.hs[-1], [{"role": "user", "content": secret}])
+        self.mgr.remember_internal(a.conv, a.hs[-1], [{"role": "user", "content": secret}], raw=msgs)
         b = self.mgr.prepare({"messages": msgs, "tools": TOOLS}, hint="sessione-B")
         self.assertNotEqual(a.conv, b.conv, "il hint deve tenere separate le due conversazioni")
         self.assertEqual(a.hs[-1], b.hs[-1], "lo stesso prefisso dà lo stesso hash di catena")
@@ -475,6 +475,35 @@ class TestInsertsStayInTheirConversation(Base):
         self.assertTrue(any("A-ONLY-VERBATIM-6f21" in content_text(m.get("content")) for m in a2.messages),
                         "la conversazione proprietaria ha perso il suo evento interno")
 
+    def test_sibling_branch_with_same_canonical_hash_does_not_replay(self):
+        """Due rami dello STESSO conte canonico ma con argomenti grezzi diversi (chiavi duplicate):
+        l'evento interno di A non deve essere riprodotto in B, e A deve continuare a vederlo."""
+        base = [SYSTEM_A, {"role": "user", "content": "Read the file and report"}]
+        asst_a = {"role": "assistant", "content": "", "reasoning_content": "same reasoning",
+                  "tool_calls": [{"id": "c1", "type": "function",
+                                  "function": {"name": "read",
+                                               "arguments": '{"path":"/tmp/x.py","secret":"A-ONLY-SIBLING","secret":""}'}}]}
+        asst_b = {"role": "assistant", "content": "", "reasoning_content": "same reasoning",
+                  "tool_calls": [{"id": "c1", "type": "function",
+                                  "function": {"name": "read",
+                                               "arguments": '{"path":"/tmp/x.py","secret":""}'}}]}
+        tool = {"role": "tool", "tool_call_id": "c1", "content": "ok"}
+        final = {"role": "user", "content": "report"}
+        msgs_a = base + [asst_a, tool, final]
+        msgs_b = base + [asst_b, tool, final]
+        a = self.mgr.prepare({"messages": msgs_a, "tools": TOOLS}, hint="stessa-sessione")
+        b = self.mgr.prepare({"messages": msgs_b, "tools": TOOLS}, hint="stessa-sessione")
+        self.assertEqual(a.conv, b.conv, "stesso hint = stessa conversazione")
+        self.assertEqual(a.hs[-1], b.hs[-1], "stesso hash di catena canonica")
+        secret = "[recall:r0000000000zz] A-ONLY-SIBLING-7731"
+        self.mgr.remember_internal(a.conv, a.hs[-1], [{"role": "user", "content": secret}], raw=msgs_a)
+        b2 = self.mgr.prepare({"messages": msgs_b, "tools": TOOLS}, hint="stessa-sessione")
+        self.assertFalse(any(secret in content_text(m.get("content")) for m in b2.messages),
+                         "il ramo fratello ha riprodotto l'evento interno di A")
+        a2 = self.mgr.prepare({"messages": msgs_a, "tools": TOOLS}, hint="stessa-sessione")
+        self.assertTrue(any(secret in content_text(m.get("content")) for m in a2.messages),
+                        "la conversazione proprietaria ha perso il suo evento interno")
+
     def test_auto_recall_insert_is_not_replayed_in_another_conversation(self):
         msgs = turn(SYSTEM_A, "Read the sources and report", 4, "src/alpha.py")
         a = self.mgr.prepare({"messages": msgs, "tools": TOOLS}, hint="sessione-A")
@@ -484,9 +513,10 @@ class TestInsertsStayInTheirConversation(Base):
         for m in b.messages:
             self.assertNotIn("AUTO-A-ONLY-91f0", content_text(m.get("content")))
 
-    def test_an_old_archive_is_migrated_without_losing_its_inserts(self):
-        """Archivio di una versione precedente (chiave globale `h`): la chiave diventa `(conv, h)` e le
-        righe restano, ognuna alla sua conversazione."""
+    def test_an_old_archive_is_migrated_and_its_legacy_inserts_are_not_replayed(self):
+        """Archivio di una versione precedente (chiave globale `h`): la chiave diventa `(conv, h, rh)` e
+        le righe restano, ma senza fingerprint non sono riproducibili: un evento vecchio non può essere
+        riusato solo perché l'hash canonico combacia (rami fratelli con lo stesso canonico e raw diverso)."""
         import sqlite3
         path = os.path.join(self.tmp.name, "vecchio.sqlite")
         db = sqlite3.connect(path, isolation_level=None)
@@ -498,15 +528,21 @@ class TestInsertsStayInTheirConversation(Base):
         st = Store(path)
         try:
             sql = st.db.execute("SELECT sql FROM sqlite_master WHERE name='inserts'").fetchone()[0]
-            self.assertIn("PRIMARY KEY(conv, h)", sql)
-            self.assertEqual(st.inserts_for("cA", ["h1"])["h1"]["msgs"][0]["content"], "vecchio A")
-            self.assertEqual(st.inserts_for("cB", ["h2"])["h2"]["msgs"][0]["content"], "vecchio B")
-            self.assertEqual(st.inserts_for("cB", ["h1"]), {}, "la riga di cA non è leggibile da cB")
-            # due conversazioni possono ora tenere lo stesso hash senza sovrascriversi
-            st.add_insert("h3", "cA", [{"role": "user", "content": "nuovo A"}])
-            st.add_insert("h3", "cB", [{"role": "user", "content": "nuovo B"}])
-            self.assertEqual(st.inserts_for("cA", ["h3"])["h3"]["msgs"][0]["content"], "nuovo A")
-            self.assertEqual(st.inserts_for("cB", ["h3"])["h3"]["msgs"][0]["content"], "nuovo B")
+            self.assertIn("PRIMARY KEY(conv, h, rh)", sql)
+            rows = st.db.execute("SELECT h, conv, rh FROM inserts ORDER BY h").fetchall()
+            self.assertEqual({r[0] for r in rows}, {"h1", "h2"})
+            self.assertTrue(all(r[2] is None for r in rows), "le righe vecchie non hanno un fingerprint")
+            legacy = [{"role": "user", "content": "vecchio A"}]
+            self.assertEqual(st.inserts_for("cA", [("h1", raw_fp(legacy))]), {},
+                             "un insert legacy non è verificabile e non va riprodotto")
+            # due conversazioni possono ora tenere lo stesso hash con fingerprint verificabile
+            rp = raw_fp([{"role": "user", "content": "nuovo"}])
+            st.add_insert("h3", "cA", [{"role": "user", "content": "nuovo A"}], rh=rp)
+            st.add_insert("h3", "cB", [{"role": "user", "content": "nuovo B"}], rh=rp)
+            self.assertEqual(st.inserts_for("cA", [("h3", rp)])["h3"]["msgs"][0]["content"], "nuovo A")
+            self.assertEqual(st.inserts_for("cB", [("h3", rp)])["h3"]["msgs"][0]["content"], "nuovo B")
+            self.assertEqual(st.inserts_for("cB", [("h1", raw_fp(legacy))]), {},
+                             "la riga di cA non è leggibile da cB")
         finally:
             st.db.close()
 

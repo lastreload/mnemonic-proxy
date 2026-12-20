@@ -754,7 +754,7 @@ class Proxy:
             if emit:
                 self._emit_delta(emit, stream_state, resp, {"content": notice})
         if internal and p.hs:
-            self.mgr.remember_internal(p.conv, p.hs[-1], internal, "".join(strip_c), "".join(strip_r))
+            self.mgr.remember_internal(p.conv, p.hs[-1], internal, "".join(strip_c), "".join(strip_r), raw=msgs_c)
         # Twin protocol v1: the marks of the answer just produced are applied NOW, at the index the message
         # will occupy in the client's history, so they work even when twin_strip_marks removes them from the
         # copy the client gets back. Idempotent: the next request's history scan finds them already applied.

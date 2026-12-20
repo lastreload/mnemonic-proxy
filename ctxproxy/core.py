@@ -534,6 +534,20 @@ def aid_for(idx: int, m: dict) -> str:
     return "a" + H("args", str(idx), args_text(m))[:12]
 
 
+def raw_fp(msgs: list) -> str:
+    """Fingerprint of the exact messages behind a chain hash.
+
+    The chain hash is computed on the canonical form, so two sibling branches can share it while their
+    raw reasoning/arguments differ. An internal event replayed under that hash must also be bound to
+    the exact prefix, otherwise the first branch's event would be replayed into the second.
+    """
+    try:
+        raw = json.dumps(msgs, ensure_ascii=False, separators=(",", ":"))
+    except (TypeError, ValueError):
+        raw = repr(msgs)
+    return H("raw", raw)[:16]
+
+
 def chain_ok(idx: str = "idx", rid: str = "rid") -> str:
     """Ambito del recall come frammento SQL, uno solo per tutti i percorsi (stessi parametri: un solo `?`).
 
@@ -964,7 +978,7 @@ CREATE TABLE IF NOT EXISTS masks(h TEXT PRIMARY KEY, conv TEXT, idx INT, rid TEX
 CREATE TABLE IF NOT EXISTS segments(conv TEXT, seg INT, cut_idx INT, cut_h TEXT, notes_msg TEXT, kind TEXT,
     created REAL, PRIMARY KEY(conv, seg));
 CREATE TABLE IF NOT EXISTS inserts(h TEXT, conv TEXT, msgs TEXT, strip_content TEXT,
-    strip_reasoning TEXT, created REAL, PRIMARY KEY(conv, h));
+    strip_reasoning TEXT, rh TEXT, created REAL, PRIMARY KEY(conv, h, rh));
 CREATE TABLE IF NOT EXISTS anchors(conv TEXT, seg INT, idx INT, phash TEXT, file TEXT, tokens INT, created REAL,
     PRIMARY KEY(conv, seg));
 CREATE TABLE IF NOT EXISTS pins(id INTEGER PRIMARY KEY AUTOINCREMENT, conv TEXT, idx INT, text TEXT, created REAL,
@@ -1054,8 +1068,8 @@ class Store:
         for name, ddl, cols, key in (
             ("inserts",
              "CREATE TABLE %s(h TEXT, conv TEXT, msgs TEXT, strip_content TEXT, strip_reasoning TEXT, "
-             "created REAL, PRIMARY KEY(conv, h))",
-             "h, conv, msgs, strip_content, strip_reasoning, created", "PRIMARY KEY(conv, h)"),
+             "rh TEXT, created REAL, PRIMARY KEY(conv, h, rh))",
+             "h, conv, msgs, strip_content, strip_reasoning, rh, created", "PRIMARY KEY(conv, h, rh)"),
             ("fileops",
              "CREATE TABLE %s(conv TEXT, idx INT, call_id TEXT, op TEXT, path TEXT, outcome TEXT, "
              "rid_args TEXT, rid_out TEXT, head TEXT, PRIMARY KEY(conv, idx, call_id, rid_args))",
@@ -1069,7 +1083,13 @@ class Store:
                     continue
                 self.db.execute("BEGIN")
                 self.db.execute(ddl % (name + "_new"))
-                self.db.execute("INSERT OR IGNORE INTO %s_new(%s) SELECT %s FROM %s" % (name, cols, cols, name))
+                if name == "inserts":
+                    # the pre-0.3.39 table has no rh: the copied rows keep NULL and are not replayable
+                    have_rh = any(r[1] == "rh" for r in self.db.execute("PRAGMA table_info(%s)" % name))
+                    sel = "h, conv, msgs, strip_content, strip_reasoning, " + ("rh" if have_rh else "NULL") + ", created"
+                else:
+                    sel = cols
+                self.db.execute("INSERT OR IGNORE INTO %s_new(%s) SELECT %s FROM %s" % (name, cols, sel, name))
                 self.db.execute("DROP TABLE %s" % name)
                 self.db.execute("ALTER TABLE %s_new RENAME TO %s" % (name, name))
                 self.db.execute("COMMIT")
@@ -1390,27 +1410,32 @@ class Store:
                             "VALUES(?,?,?,?,?,?,?)",
                             (conv, seg, cut_idx, cut_h, notes_msg, kind, time.time()))
 
-    def inserts_for(self, conv: str, hs: list[str], *, twin: bool = False) -> dict[str, dict]:
+    def inserts_for(self, conv: str, items: list[tuple[str, str]], *, twin: bool = False) -> dict[str, dict]:
         """Eventi interni da reinserire, SOLO di questa conversazione: l'hash della catena non la
         contiene, e due sessioni con lo stesso prefisso condividono quegli hash (vedi
         `_migrate_keys`).
+
+        `items` è (hash della catena, fingerprint del prefisso esatto): la riga viene riletta solo se
+        entrambe combaciano. Una riga legacy senza `rh` (o con un altro ramo che condivide l'hash
+        canonico) non è verificabile e non viene riprodotta.
 
         Protocol ON (twin): gli insert vivono nella namespace "twin:<conv>:" della conversazione gemella
         (`_twin_conv`), non in quella del messaggio; il prefisso è aggiunto qui.
         """
         prefix = ("twin:" + conv + ":") if (twin and conv) else ""
+        wanted = {(prefix + h, rp) for h, rp in items}
         with self.lock:
-            rows = self._in("SELECT h, msgs, strip_content, strip_reasoning FROM inserts WHERE conv=? AND h IN (?)",
-                            [prefix + h for h in hs], (conv,))
+            rows = self._in("SELECT h, msgs, strip_content, strip_reasoning, rh FROM inserts "
+                            "WHERE conv=? AND h IN (?)", [prefix + h for h, _ in items], (conv,))
         return {h[len(prefix):]: {"msgs": json.loads(m), "strip_content": sc or "", "strip_reasoning": sr or ""}
-                for h, m, sc, sr in rows}
+                for h, m, sc, sr, rp in rows if (h, rp) in wanted}
 
-    def add_insert(self, h, conv, msgs, strip_content="", strip_reasoning="", *, scoped=False) -> None:
+    def add_insert(self, h, conv, msgs, strip_content="", strip_reasoning="", rh=None, *, scoped=False) -> None:
         if scoped:
             h = "twin:" + conv + ":" + h
         with self.lock:
-            self.db.execute("INSERT OR REPLACE INTO inserts VALUES(?,?,?,?,?,?)",
-                            (h, conv, json.dumps(msgs, ensure_ascii=False), strip_content, strip_reasoning,
+            self.db.execute("INSERT OR REPLACE INTO inserts VALUES(?,?,?,?,?,?,?)",
+                            (h, conv, json.dumps(msgs, ensure_ascii=False), strip_content, strip_reasoning, rh,
                              time.time()))
 
     def has_conv(self, conv: str) -> bool:
@@ -1983,9 +2008,12 @@ class Manager:
         # gli eventi interni da reinserire sono SOLO di questa conversazione (vedi inserts_for): la
         # chiave non contiene la conversazione e due sessioni con lo stesso prefisso si sarebbero
         # ripetute a vicenda. In twin mode la namespace è quella della conversazione gemella.
-        inserts = self.store.inserts_for(self._twin_conv if self.twin else conv,
-                                        hs[start:] + [h + AUTO_SUFFIX for h in hs[start:]],
-                                        twin=self.twin)
+        fp_by_h = {h: raw_fp(msgs[:i + 1]) for i, h in enumerate(hs) if i < len(msgs)}
+        inserts = self.store.inserts_for(
+            self._twin_conv if self.twin else conv,
+            [(h, fp_by_h[h]) for h in hs[start:] if h in fp_by_h]
+            + [(h + AUTO_SUFFIX, fp_by_h[h]) for h in hs[start:] if h in fp_by_h],
+            twin=self.twin)
         if twin_state is None:
             twin_state = self._twin_state        # set once per request by prepare, after the final estimate
         marks = {}
@@ -2819,7 +2847,8 @@ class Manager:
         if trig is None:
             return None
         key = hs[i] + AUTO_SUFFIX
-        if self.store.inserts_for(self._twin_conv if self.twin else conv, [key], twin=self.twin):
+        if self.store.inserts_for(self._twin_conv if self.twin else conv,
+                                  [(key, raw_fp(msgs[:i + 1]))], twin=self.twin):
             return None                     # già deciso a una richiesta precedente: build() lo reinserisce
         user, terms = self._auto_query(msgs, i)
         hidden = self._hidden_rids(msgs, hs, start)
@@ -2841,7 +2870,7 @@ class Manager:
             text, chosen = self.auto_hint(cands, terms)
             used = self.tc.count(text) if chosen else 0
             self.store.add_insert(key, conv, [{"role": "user", "content": text}] if chosen else [],
-                                  scoped=bool(self.twin))
+                                  rh=raw_fp(msgs[:i + 1]), scoped=bool(self.twin))
             return self.journal.log("auto_recall", conv=conv, trigger=trig, index=i, terms=terms, mode="hint",
                                     candidates=len(cands), hidden=len(hidden), injected=len(chosen), tokens=used,
                                     pieces=chosen, budget=budget, ms=round((time.time() - t0) * 1000, 1),
@@ -2891,7 +2920,7 @@ class Manager:
             chosen.append({"rid": rid, "idx": idx, "role": role, "score": round(score, 2), "tokens": t,
                            "matched": matched[:8]})
         msgs_ins = [{"role": "user", "content": head + "".join(blocks)}] if chosen else []
-        self.store.add_insert(key, conv, msgs_ins, scoped=bool(self.twin))
+        self.store.add_insert(key, conv, msgs_ins, rh=raw_fp(msgs[:i + 1]), scoped=bool(self.twin))
         return self.journal.log("auto_recall", conv=conv, trigger=trig, index=i, terms=terms,
                                 candidates=len(cands), hidden=len(hidden), injected=len(chosen),
                                 tokens=used if chosen else 0, pieces=chosen, budget=budget,
@@ -4245,10 +4274,13 @@ class Manager:
         return "\n".join(out)
 
     def remember_internal(self, conv: str, h_last: str, msgs: list, strip_content: str = "",
-                          strip_reasoning: str = "") -> None:
+                          strip_reasoning: str = "", raw: list | None = None) -> None:
         """Eventi interni (chiamata recall + risultato) inseriti dopo l'ultimo messaggio client, chiavati dal suo
-        hash: alla richiesta successiva vengono reinseriti identici, così il prefisso fisico resta stabile."""
-        self.store.add_insert(h_last, conv, msgs, strip_content, strip_reasoning, scoped=bool(self.twin))
+        hash e dal prefisso esatto: alla richiesta successiva vengono reinseriti identici, così il prefisso
+        fisico resta stabile. Senza `raw` la riga non è verificabile e non viene riprodotta."""
+        rh = raw_fp(raw) if raw is not None else None
+        self.store.add_insert(h_last, conv, msgs, strip_content, strip_reasoning, rh=rh,
+                              scoped=bool(self.twin))
 
     # ---------- ancora di masking ----------
     @staticmethod
