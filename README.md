@@ -136,6 +136,7 @@ the same history.
 | opencode | `http://127.0.0.1:8096/v1` (`openai-compatible` provider) | `"compaction": {"auto": false}` | [opencode](docs/agents.md#opencode-chat-completions) |
 | pi, omp | `http://127.0.0.1:8096/v1` (`openai-completions`) | `"compaction": {"enabled": false}` | [pi](docs/agents.md#pi-hermes-continue--chat-completions) |
 | Hermes Agent | `http://127.0.0.1:8096/v1` (custom provider) | `compression.enabled: false` | [Hermes](docs/hermes-agent.md) |
+| OpenClaw | `http://127.0.0.1:8096/v1` (custom provider, `openai-completions`) | `agents.defaults.compaction.enabled: false` + `agents.defaults.contextPruning.mode: "off"` | [OpenClaw](docs/agents.md#openclaw-openai-compatibles) |
 | DeepSeek Harness (`dsh`) | `baseURL: http://127.0.0.1:8096/v1` (`openai-completions`) | `compaction-basic`, `tool-result-pruner`: `disabled: true` | [DeepSeek Harness](docs/agents.md#deepseek-harness-chat-completions) |
 | Continue, other Chat Completions clients | `http://127.0.0.1:8096/v1` | the client's own context compaction | [Chat Completions](docs/agents.md#pi-hermes-continue--chat-completions) |
 
