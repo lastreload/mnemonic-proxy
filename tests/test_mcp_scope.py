@@ -63,6 +63,38 @@ class TestMcpConversationScope(unittest.TestCase):
         self.assertNotIn("ALPHA", out)
         self.assertNotIn("BETA", out)
 
+    def test_explicit_conversation_does_not_return_another_conversation_row(self):
+        st = Store(self.path)
+        try:
+            st.archive_many([
+                ("rCanon", "cA", 0, "assistant-tool-args", None, "A-ONLY-ARG-SECRET", 20, 1000),
+                ("rPriv", "cB", 0, "assistant-tool-args", None, "B-ONLY-ARG", 20, 2000),
+            ])
+            st.add_chain("cA", ["rCanon"])
+            st.add_chain("cB", ["rPriv"])
+        finally:
+            st.db.close()
+        out = Archive(self.path).recall({"conversation": "cB", "id": "rCanon"})
+        self.assertIn("not found", out)
+        self.assertNotIn("A-ONLY-ARG-SECRET", out)
+
+    def test_deduped_second_conversation_still_requires_an_explicit_one(self):
+        st = Store(self.path)
+        try:
+            st.archive_many([
+                ("rShared", "cA", 0, "user", None, "shared prefix ALPHA", 20, 1000),
+                ("rASecret", "cA", 1, "user", None, "A-ONLY-SECRET", 20, 1001),
+                ("rShared", "cB", 0, "user", None, "shared prefix ALPHA", 20, 2000),
+            ])
+            st.add_chain("cA", ["hA0", "hA1"])
+            st.add_chain("cB", ["hB0"])
+        finally:
+            st.db.close()
+        out = Archive(self.path).recall({"id": "rShared", "mode": "neighbors"})
+        self.assertIn("conversation is required", out)
+        self.assertNotIn("A-ONLY-SECRET", out)
+        self.assertNotIn("ALPHA", out)
+
     def test_shared_id_does_not_infer_the_first_owner(self):
         st = Store(self.path)
         try:

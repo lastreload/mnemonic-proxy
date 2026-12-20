@@ -2930,7 +2930,7 @@ class Manager:
             if m.get("role") == "assistant":
                 ci = call_info(m)
                 for k in ci:
-                    ci[k]["idx"], ci[k]["rid_args"] = i, aid_for(i, m)
+                    ci[k]["idx"], ci[k]["rid_args"] = i, self.args_id(conv, i, m)
                 calls.update(ci)
             elif m.get("role") == "tool":
                 info = calls.get(m.get("tool_call_id"))

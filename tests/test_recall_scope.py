@@ -692,5 +692,34 @@ class TestArgumentsIdRawText(unittest.TestCase):
         self.assertIn("secret", content_text(st.get(bid, "cB")[5]))
         st.db.close()
 
+
+class TestFileOpsUseTheResolvedArgumentsId(Base):
+    """Il registro file deve usare lo stesso id degli argomenti del messaggio: il proprietario
+    canonico e la conversazione con testo diverso (id privato) non devono viveri separati."""
+
+    def _read(self, path, raw_args, body):
+        cid = "call_secret"
+        return [{"role": "assistant", "content": "", "reasoning_content": "read %s" % path,
+                 "tool_calls": [{"id": cid, "type": "function",
+                                 "function": {"name": "read", "arguments": raw_args}}]},
+                {"role": "tool", "tool_call_id": cid, "content": body}]
+
+    def test_sibling_file_timeline_uses_the_private_arguments_id(self):
+        a = [SYSTEM_A, {"role": "user", "content": "a"}] + self._read(
+            "/tmp/x.py", '{"path":"/tmp/x.py","secret":"A-ONLY-SECRET","secret":""}',
+            "A-ONLY-OUTPUT\n")
+        b = [SYSTEM_B, {"role": "user", "content": "b"}] + self._read(
+            "/tmp/x.py", '{"path":"/tmp/x.py","secret":""}', "B-ONLY-OUTPUT\n")
+        pa, _ = self.prepared(a)
+        pb, _ = self.prepared(b)
+        rows = self.store.db.execute(
+            "SELECT rid_args, rid_out FROM fileops WHERE conv=? AND path=?",
+            (pb.conv, "/tmp/x.py")).fetchall()
+        self.assertEqual(len(rows), 1)
+        private = self.mgr.args_id(pb.conv, 2, b[2])
+        self.assertEqual(rows[0][0], private, "il registro file deve usare l'id privato di B")
+        self.assertNotEqual(rows[0][0], aid_for(2, b[2]), "non deve usare l'id canonico di A")
+        self.assertNotIn("A-ONLY-SECRET", content_text(self.store.get(private, pb.conv)[5]))
+
 if __name__ == "__main__":
     unittest.main()

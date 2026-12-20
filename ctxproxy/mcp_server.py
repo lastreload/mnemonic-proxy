@@ -162,7 +162,16 @@ class Archive:
             # not name -- and with several of them it also drops the branch filter. Ask for it. An id
             # alone is not enough either: a block can be shared/deduplicated, so the id would select
             # its first owner and expose that conversation's neighbours.
-            n = self.store.db.execute("SELECT count(DISTINCT conv) FROM archive").fetchone()[0]
+            # The archive deduplicates identical rows under their first owner, so counting only
+            # `archive` can hide a second conversation that shares the block. Count the conversations
+            # that hold the block through the chain/insert state as well; if more than one has it,
+            # the id (or the newest conversation) is ambiguous and the caller must name the conversation.
+            try:
+                n = self.store.db.execute(
+                    "SELECT count(DISTINCT conv) FROM ("
+                    "SELECT conv FROM archive UNION SELECT conv FROM chains)").fetchone()[0]
+            except sqlite3.OperationalError:
+                n = self.store.db.execute("SELECT count(DISTINCT conv) FROM archive").fetchone()[0]
             if n > 1:
                 if rid:
                     return ("conversation is required: the archive holds %d conversations. Pass `conversation` "
@@ -179,6 +188,10 @@ class Archive:
                 conv = self.latest_conv()
         if not conv:
             return "empty archive"
+        if rid and self.store.get(rid, conv) is None:
+            # The id is not in the named conversation: a deduplicated row owned by another
+            # conversation must not be returned under the caller's conversation.
+            return "recall: id %s not found in conversation %s" % (rid, conv)
         with self.lock:
             out = self.r2.recall(conv, args, None, [])
         return "[conversation %s]\n%s" % (conv, out)
