@@ -179,6 +179,7 @@ class TestForget(unittest.TestCase):
         rid = aid_for(2, msg('{"x":0}'))
         self.assertEqual(rid, aid_for(2, msg('{"x":"C-only-secret","x":0}')))
         store = Store(str(self.data / "archive.sqlite"))
+        self.addCleanup(store.db.close)
         store.archive_many([(rid, "cA", 2, "assistant-tool-args", None, '{"x":0}', 10, 1.0),
                             (rid, "cB", 2, "assistant-tool-args", None, '{"x":0}', 10, 1.0)], twin=True)
         st, out, err = command(self.data, "--conv", "cA")
@@ -200,6 +201,7 @@ class TestForget(unittest.TestCase):
                 {"id": "c", "type": "function", "function": {"name": "f", "arguments": raw}}]}
         rid = aid_for(2, msg('{"x":0}'))
         store = Store(str(self.data / "archive.sqlite"))
+        self.addCleanup(store.db.close)
         store.archive_many([(rid, "cA", 2, "assistant-tool-args", None, "B-shared-text", 10, 1.0),
                             (rid, "cB", 2, "assistant-tool-args", None, "B-shared-text", 10, 1.0)], twin=True)
         store.add_chain("cB", ["hB"])
