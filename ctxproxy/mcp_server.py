@@ -146,6 +146,15 @@ class Archive:
         self.r2.sx = Structure(self.store)
         self.lock = threading.Lock()
 
+    def close(self):
+        try:
+            self.store.db.close()
+        except Exception:
+            pass
+
+    def __del__(self):
+        self.close()
+
     # ---------------------------------------------------------------- strumenti
     def _conversation_ids(self, db) -> set:
         """Every conversation that can hold a block: archive rows, chains, internal inserts, twin

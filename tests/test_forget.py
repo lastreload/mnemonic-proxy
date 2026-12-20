@@ -57,6 +57,7 @@ class TestForget(unittest.TestCase):
         self.config = self.root / "config.json"
         self.config.write_text(json.dumps({"slot_dir": str(self.slot), "kv_archive_dir": str(self.archive)}))
         store = Store(str(self.data / "archive.sqlite"))
+        self.addCleanup(store.db.close)
         db = store.db
         for c in ("c1", "c10"):
             store.archive_many([("rid" + c, c, 0, "tool", "bash", "secretword" + c, 7, 10.0)])
