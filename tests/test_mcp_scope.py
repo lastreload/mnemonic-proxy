@@ -9,7 +9,7 @@ import os
 import tempfile
 import unittest
 
-from ctxproxy.core import Store
+from ctxproxy.core import Store, aid_for
 from ctxproxy.mcp_server import Archive
 
 
@@ -136,6 +136,22 @@ class TestMcpConversationScope(unittest.TestCase):
         finally:
             st.db.close()
         out = Archive(self.path).recall({"id": "rShared", "mode": "neighbors"})
+        self.assertIn("conversation is required", out)
+        self.assertNotIn("A-ONLY-SECRET", out)
+        listed = json.loads(Archive(self.path).conversations({}))
+        self.assertIn("cB", [c["conversation"] for c in listed["conversations"]])
+
+    def test_second_conversation_only_in_settings_key_is_guarded(self):
+        # An upgraded archive can record a second conversation only in kv settings (no chain, insert
+        # or archive row); the guard must still see it and refuse an id-only lookup.
+        st = Store(self.path)
+        try:
+            rid = aid_for(2, {"x": 0})
+            st.archive_many([(rid, "cA", 2, "user", None, "A-ONLY-SECRET", 10, 1.0)], twin=False)
+            st.db.execute("INSERT INTO kv(k,v) VALUES('prompt-language:cB','en')")
+        finally:
+            st.db.close()
+        out = Archive(self.path).recall({"id": rid, "mode": "neighbors"})
         self.assertIn("conversation is required", out)
         self.assertNotIn("A-ONLY-SECRET", out)
         listed = json.loads(Archive(self.path).conversations({}))

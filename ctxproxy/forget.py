@@ -192,7 +192,7 @@ def plan(db, data, conv, slot, arc, live_roots):
             kept = {k: v for k, v in obj.items() if not state_name(k, conv)}
             if len(kept) != len(obj):
                 rewrites[owners] = json.dumps(kept, ensure_ascii=False, indent=0).encode("utf-8")
-    if not (sum(rows.values()) or keys or any(p not in garbage for p in files) or jrows or rewrites):
+    if not (sum(rows.values()) or keys or member_keys or any(p not in garbage for p in files) or jrows or rewrites):
         raise ValueError("conversation not found: %s" % conv)
     return dict(rows=rows, keys=keys, member_keys=member_keys, dropped=dropped, files=files,
                 manifests=manifests, garbage=garbage, journal=journal, journal_rows=jrows,

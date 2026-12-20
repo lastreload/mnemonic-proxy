@@ -21,6 +21,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import re
 import sqlite3
 import sys
 import threading
@@ -146,18 +147,25 @@ class Archive:
         self.lock = threading.Lock()
 
     # ---------------------------------------------------------------- strumenti
-    @staticmethod
-    def _conversation_ids(db) -> str:
-        """Every conversation that can hold a block: archive rows, chains, internal inserts and twin
-        membership keys. An upgraded/deduplicated archive can have a second conversation only in kv
-        (no chain, no insert, no archive row of its own); counting only the first three hides it and
-        falls back to the first owner for an id-only lookup."""
-        return """
-            SELECT conv FROM archive
-            UNION SELECT conv FROM chains
-            UNION SELECT conv FROM inserts
-            UNION SELECT substr(k, 13, instr(substr(k, 13), ':') - 1) FROM kv WHERE k LIKE 'twin-member:%'
-        """
+    def _conversation_ids(self, db) -> set:
+        """Every conversation that can hold a block: archive rows, chains, internal inserts, twin
+        membership keys and per-conversation kv settings keys. An upgraded/deduplicated archive can
+        have a second conversation only in kv (no chain, no insert, no archive row of its own);
+        counting only the first three hides it and falls back to the first owner for an id-only
+        lookup. Settings keys end with `:<conversation>`; twin-member keys are
+        `twin-member:<conversation>:<rid>`. Conversation ids are proxy-generated and start with 'c'."""
+        ids = {r[0] for r in db.execute(
+            "SELECT conv FROM archive UNION SELECT conv FROM chains UNION SELECT conv FROM inserts")}
+        for k, _ in db.execute("SELECT k, v FROM kv"):
+            if k.startswith("twin-member:"):
+                ids.add(k[len("twin-member:"):].split(":", 1)[0])
+            elif ":" in k:
+                cand = k.rsplit(":", 1)[1]
+                if self._CONV_ID_RE.match(cand):
+                    ids.add(cand)
+        return ids
+
+    _CONV_ID_RE = re.compile(r"^c[0-9a-fA-F-]{1,64}$")
 
     def latest_conv(self) -> str | None:
         with self.store.lock:
@@ -180,10 +188,7 @@ class Archive:
             # that hold the block through the chain/insert state as well; if more than one has it,
             # the id (or the newest conversation) is ambiguous and the caller must name the conversation.
             try:
-                n = self.store.db.execute(
-                    "SELECT count(DISTINCT conv) FROM (__CONV_IDS__)"
-                    .replace("__CONV_IDS__", self._conversation_ids(self.store.db))
-                ).fetchone()[0]
+                n = len(self._conversation_ids(self.store.db))
             except sqlite3.OperationalError:
                 n = self.store.db.execute("SELECT count(DISTINCT conv) FROM archive").fetchone()[0]
             if n > 1:
@@ -214,13 +219,16 @@ class Archive:
         limit = max(1, min(int((args or {}).get("limit") or 20), 500))
         q = str((args or {}).get("query") or "").strip().lower()
         with self.store.lock:
+            ids = self._conversation_ids(self.store.db)
+            self.store.db.execute("CREATE TEMP TABLE IF NOT EXISTS _mcp_convs(conv TEXT PRIMARY KEY)")
+            self.store.db.execute("DELETE FROM _mcp_convs")
+            self.store.db.executemany("INSERT OR IGNORE INTO _mcp_convs(conv) VALUES(?)", [(c,) for c in ids])
             rows = self.store.db.execute(
                 "SELECT a.conv, count(ar.rid), coalesce(sum(ar.tokens), 0), min(ar.created), max(ar.created), "
                 "(SELECT content FROM archive b WHERE b.conv=a.conv AND b.role='user' ORDER BY idx LIMIT 1) "
-                "FROM (__CONV_IDS__) a "
+                "FROM _mcp_convs a "
                 "LEFT JOIN archive ar ON ar.conv = a.conv "
-                "GROUP BY a.conv ORDER BY max(ar.created) DESC".replace(
-                    "__CONV_IDS__", self._conversation_ids(self.store.db))).fetchall()
+                "GROUP BY a.conv ORDER BY max(ar.created) DESC").fetchall()
             segs = dict(self.store.db.execute("SELECT conv, count(*) FROM segments GROUP BY conv").fetchall())
         out = []
         for conv, n, tok, t0, t1, first in rows:
