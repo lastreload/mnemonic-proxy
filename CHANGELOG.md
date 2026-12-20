@@ -54,7 +54,9 @@
   member (so forgetting the second owner of a shared row cannot leave a key that a reused id would follow).
   A retry for a conversation left with only an orphan membership key finds it through that key and cleans it
   instead of raising "conversation not found". It also prunes membership keys whose rid no longer exists
-  (an older partial forget can leave one behind), so a reused id cannot resolve a row through them.
+  (an older partial forget can leave one behind), so a reused id cannot resolve a row through them. Archiving
+  a rid that did not exist before drops stale membership keys for that rid before granting the new ones, so a
+  reused canonical id cannot be resolved through a key left by another conversation.
 - **Segmented twin hidden index resolves ids per conversation.** The segmented twin rebuilds the tail over
   the full history with a cut, so a hidden argument block belongs to the index. When the canonical arguments
   row is owned by another conversation (same canonical JSON, different raw text), the index now publishes

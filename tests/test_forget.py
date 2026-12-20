@@ -229,6 +229,29 @@ class TestForget(unittest.TestCase):
         finally:
             st.db.close()
 
+    def test_reuse_with_new_text_invalidates_a_stale_membership_key(self):
+        # Older partial state: A's row deleted, B's key remains. C archives the same rid with new
+        # text; B must not resolve C's row through the stale key.
+        st = Store(str(self.data / "archive.sqlite"))
+        try:
+            rid = aid_for(2, {"x": 0})
+            st.archive_many([(rid, "cA", 2, "user", None, "A-ONLY-SECRET", 10, 1.0),
+                             (rid, "cB", 2, "user", None, "A-ONLY-SECRET", 10, 1.0)], twin=True)
+            st.db.execute("DELETE FROM archive WHERE rid=?", (rid,))
+            st.archive_many([(rid, "cC", 2, "user", None, "C-ONLY-SECRET", 10, 1.0)], twin=False)
+        finally:
+            st.db.close()
+        st = Store(str(self.data / "archive.sqlite"))
+        try:
+            m = Manager(Config(), st, TokenCounter(3.5), Journal(None))
+            m.twin = "v1"
+            m._twin_pin("cB", 5, {"id": rid})
+            pins = st.pins("cB")
+            text = pins[0][2] if pins else ""
+            self.assertNotIn("C-ONLY-SECRET", text)
+        finally:
+            st.db.close()
+
     def test_unknown_id_no_changes(self):
         before = hashes(self.root)
         st, _, err = self.run_forget("--conv", "unknown")

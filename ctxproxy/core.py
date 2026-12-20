@@ -1125,6 +1125,16 @@ class Store:
 
     def archive_many(self, rows: list[tuple], *, twin=False) -> None:
         with self.lock:
+            if rows:
+                # A rid that did not exist before the batch is new: drop membership keys left by an
+                # older partial state (a deleted first owner without its keys), so they cannot resolve
+                # the new row for a different conversation.
+                existing = {r[0] for r in self.db.execute(
+                    "SELECT rid FROM archive WHERE rid IN (%s)" % ",".join("?" * len(rows)),
+                    [r[0] for r in rows])}
+                for rid, *_ in rows:
+                    if rid not in existing:
+                        self.db.execute("DELETE FROM kv WHERE k LIKE 'twin-member:%:' || ?", (rid,))
             self.db.executemany("INSERT OR IGNORE INTO archive VALUES(?,?,?,?,?,?,?,?)", rows)
             if twin:
                 # Grant membership only from content actually submitted by this conversation. The global
