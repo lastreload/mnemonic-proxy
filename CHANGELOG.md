@@ -66,6 +66,18 @@
   agent session continues and sends the same conversation id/hint, the next request re-archives the history.
   Close/reset that session (or start a new one) before forgetting; the warning is printed after a successful
   deletion and `docs/manual-forget.md` explains it.
+- **Exact-match preload, off by default (`auto_recall_exact`).** When a user message names an identifier
+  (key, path, variable) literally and that identifier lives in the hidden archive of the conversation but
+  not in the physical prompt, the relevant verbatim text is appended to the prompt, without waiting for the
+  model to call `recall`. Several identifiers per request share the budget (at most a bounded number of
+  identifiers are looked up per request); key names come before file paths; an identifier with several
+  distinct versions gets a compact history whose oldest and newest versions are verbatim and whose middle is
+  abbreviated. The appended message always stays inside the room left in the window. Re-presented text carries
+  the same control-frame relabelling `auto_recall` applies (#61). With the option off nothing changes. Measured
+  with a model: a large gain on questions that name hidden identifiers literally (+0.649 exact answers on the
+  development set, +0.593 on a held-out set, `recall` calls almost halved when the tool is offered), and an
+  exact tie on AgentLongBench at +6.8% wall time — hence off by default. See [Benchmarks](docs/benchmarks.md)
+  for the numbers and the limits.
 
 ## 0.3.40 — 2026-12-18
 
