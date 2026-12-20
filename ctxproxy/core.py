@@ -2719,15 +2719,22 @@ class Manager:
                 "expected_reused": max(0, int(pest) - int(lost))}
 
     # ---------- richiamo automatico (ricerca §6-8) ----------
-    def _hidden_rids(self, msgs, hs, start) -> set:
+    def _hidden_rids(self, msgs, hs, start, conv: str | None = None) -> set:
         """id d'archivio dei pezzi della storia corrente che NON sono nel prompt fisico: uscite/ragionamenti/argomenti
-        nascosti (tabella masks per questa catena) e messaggi prima del taglio di segmento."""
+        nascosti (tabella masks per questa catena) e messaggi prima del taglio di segmento.
+
+        Con un taglio di segmento (start > 0) anche l'id risolto della conversazione corrente entra: l'argomento
+        può avere un id privato (la riga canonica è di un'altra conversazione con testo originale diverso) e
+        l'indice del twin deve pubblicare quello, non l'id canonico di un'altra conversazione.
+        """
+        conv = conv or self._twin_conv
         masks = self._masks_for(hs + [h + THINK_SUFFIX for h in hs] + [h + ARGS_SUFFIX for h in hs])
         out = {rid for rid, _ in masks.values()}
         if self.twin:
-            marks = self.store.twin_marks(self._twin_conv)
+            marks = self.store.twin_marks(conv)
             out.update(rid_for(i, m) for i, m in enumerate(msgs)
                        if m.get("role") == "tool" and rid_for(i, m) in marks)
+        segmented = start > 0
         for i in range(1, min(start, len(msgs))):
             m = msgs[i]
             out.add(rid_for(i, m))
@@ -2736,6 +2743,8 @@ class Manager:
                     out.add(tid_for(i, m))
                 if m.get("tool_calls"):
                     out.add(aid_for(i, m))
+                    if segmented:
+                        out.add(self.args_id(conv, i, m))
         return out
 
     def _auto_query(self, msgs, trigger_idx) -> tuple[str, list[str]]:
@@ -3713,13 +3722,17 @@ class Manager:
         if not self.twin:
             return ""
         est = getattr(est, "stable", est)
-        hidden = self._hidden_rids(msgs, hs, start)
+        hidden = self._hidden_rids(msgs, hs, start, conv)
         marks = self.store.twin_marks(conv)
         # The token count of a hidden block must be the SAME number in the index and in its <|mem|>
         # placeholder: both come from the masks table when there is a mask row for it.
         all_masks = self._masks_for(hs + [h + THINK_SUFFIX for h in hs] + [h + ARGS_SUFFIX for h in hs])
         tok_by_rid = {rid: n for rid, n in all_masks.values()}
-        blocks = self._twin_blocks(msgs, hidden, marks, tok_by_rid)
+        # The segmented twin rebuilds the tail over the full history with a cut: there the hidden index
+        # includes pre-cut argument blocks and must use the conversation-resolved id, never a canonical id
+        # owned by another conversation. Without a cut the released index is unchanged.
+        resolved = start > 0 or bool(self.store.segments(conv))
+        blocks = self._twin_blocks(conv, msgs, hidden, marks, tok_by_rid, resolved)
         cap = max(0, int(getattr(self.cfg, "twin_index_max_tokens", 0) or 0))
         candidates = [(j, twinp.index_line(b["id"], b["kind"], b["tok"], b["prov"], b["keys"], b["superseded"]))
                       for j, b in enumerate(blocks)]
@@ -3749,7 +3762,8 @@ class Manager:
                          tokens=self._twin_tokens(out), block_hash=H(out)[:16])
         return out
 
-    def _twin_blocks(self, msgs: list, hidden: set, marks: dict, tok_by_rid: dict | None = None) -> list:
+    def _twin_blocks(self, conv: str, msgs: list, hidden: set, marks: dict,
+                     tok_by_rid: dict | None = None, resolved: bool = False) -> list:
         """Descriptor of every hidden block of the current history, most recent first.
 
         One row per archive id that is NOT in the physical prompt: a masked tool output, a masked reasoning or
@@ -3771,7 +3785,10 @@ class Manager:
                 if m.get("reasoning_content"):
                     cands.append((tid_for(i, m), "think", "assistant", m["reasoning_content"]))
                 if m.get("tool_calls"):
-                    cands.append((aid_for(i, m), "args", "assistant", args_text(m)))
+                    # With a segment cut the arguments may own a private id (the canonical row is another
+                    # conversation's raw text); without one the released canonical id is kept.
+                    cands.append((self.args_id(conv, i, m) if resolved else aid_for(i, m),
+                                  "args", "assistant", args_text(m)))
             for rid, kind, r, text in cands:
                 if rid not in hidden:
                     continue
