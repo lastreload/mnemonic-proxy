@@ -2,8 +2,8 @@
 
 Archived content stays verbatim; the model writes handoff notes at segment switches. No vector database is required.
 
-1. **Hide — mask, don't summarize.** Old tool outputs and reasoning leave the prompt in stable blocks and become
-   one-line receipts with an id. The prefix stays byte-identical between blocks, so the engine's KV cache keeps
+1. **Hide — mask, don't summarize.** Old tool outputs (and old reasoning, with `mask_reasoning`) leave the prompt in
+   stable blocks and become one-line receipts with an id. The prefix stays byte-identical between blocks, so the engine's KV cache keeps
    working. A receipt says what the call did and how it ended, how big the output was (lines and bytes), the exit
    code when there is one, the error type and the **first** error line — everything read off the archived bytes, no
    model involved, so the same output always produces the same receipt:
