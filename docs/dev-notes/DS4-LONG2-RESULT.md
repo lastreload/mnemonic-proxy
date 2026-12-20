@@ -1,6 +1,6 @@
-# RESULT2 — mnemonic-proxy vs pi da solo, test 2: sessione lunga "salepren" (card t_4ea4c28c)
+# RESULT2 — mnemonic-proxy vs pi da solo, test 2: sessione lunga "salepren" (card t_redacted)
 
-Data: 12/10/2026, AI395. Corse: B (pi da solo) 03:09–07:09, A (pi → mnemonic-proxy 0.3.2) 07:10–11:00.
+Data: 12/10/2026, una macchina Ryzen AI Max+ 395. Corse: B (pi da solo) 03:09–07:09, A (pi → mnemonic-proxy 0.3.2) 07:10–11:00.
 n=1 per lato. Nessuna review LLM: tutti i voti vengono da test e regex scritti prima delle corse.
 
 ## Impianto
@@ -9,12 +9,12 @@ n=1 per lato. Nessuna review LLM: tutti i voti vengono da test e regex scritti p
   locali. **Il supporto ROCm per Qwen3.8 NON è ufficiale**: upstream fc80bd6 non avvia Qwen3.8 su ROCm.
 - Modello: `<ds4>/ds4-qwen-rocm/gguf/Qwen3.8-Flash-Next-Q2.gguf`. Senza MTP, `--ctx 32768`, `-t 12`, `nice 19`,
   `ionice -c3`, `--kv-disk-dir <ds4>/long-kv2 --kv-disk-space-mb 12288`, KV svuotata prima di ogni corsa.
-  Sono gli stessi flag della corsa A di t_cc27eaa0, a parte la cartella KV.
+  Sono gli stessi flag della corsa A di t_redacted, a parte la cartella KV.
 - Parametri visti nel trace di ds4, uguali in A e in B: temperature 1.0, top_p 1.0, min_p 0.05, seed 0,
   reasoning_effort medium, max_tokens 4096. ds4 non espone altro seme per richiesta.
 - pi 1.0.3.
   - B (`pi-agent-direct`): contextWindow 32768, compattazione nativa con `reserveTokens 8192`,
-    `keepRecentTokens 8000` (gli stessi valori di run-B di t_cc27eaa0).
+    `keepRecentTokens 8000` (gli stessi valori di run-B di t_redacted).
   - A (`pi-agent-proxy`): compattazione di pi spenta, pi vede 131072. Il proxy legge 32768 da ds4 e
     scala le soglie ×0,25.
   - maxTokens 4096 in entrambe.
@@ -191,4 +191,4 @@ Non provato:
 
 `<cache>/salepren-hidden/`: test, risposte (pre e post correzione), riferimento, mutanti.
 
-Copia su MVLINNA: `<promo>/ds4-long/RESULT2.md` e `ds4-long/salepren-task/`.
+Copia su una macchina solo CPU: `<promo>/ds4-long/RESULT2.md` e `ds4-long/salepren-task/`.

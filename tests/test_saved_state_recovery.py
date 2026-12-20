@@ -323,7 +323,7 @@ class EndpointTest(unittest.TestCase):
             rt.up.slot("save", "a.bin")
         import ctxproxy.server as server_module
         real = server_module.is_loopback
-        server_module.is_loopback = lambda host: False     # as if the peer were 10.77.77.2
+        server_module.is_loopback = lambda host: False     # as if the peer were 192.0.2.2
         self.addCleanup(setattr, server_module, "is_loopback", real)
         url = serve(self, rt.proxy)
         with self.assertRaises(urllib.error.HTTPError) as cm:
@@ -333,7 +333,7 @@ class EndpointTest(unittest.TestCase):
 
     def test_loopback_rule(self):
         for host, ok in (("127.0.0.1", True), ("::1", True), ("::ffff:127.0.0.1", True),
-                         ("10.77.77.2", False), ("192.168.1.5", False), ("0.0.0.0", False)):
+                         ("192.0.2.2", False), ("192.168.1.5", False), ("0.0.0.0", False)):
             with self.subTest(host=host):
                 self.assertIs(is_loopback(host), ok)
 

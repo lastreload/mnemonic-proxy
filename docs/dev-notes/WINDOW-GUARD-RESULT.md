@@ -1,11 +1,11 @@
 # WINDOW-GUARD-RESULT — mnemonic-proxy 0.3.3, guardia di finestra
 
-Data: 14/10/2026. Branch `fix/window-guard` da `main a9eba25`, in `/mnt/mneme-nvme/proxy-ideas/gemelli/proxy-guard`
-(PC4070TI) e in `…/workspaces/t_b0eba5e1/proxy-guard` (MVLINNA). Commit come Maurizio Verde, **nessun push**.
+Data: 14/10/2026. Branch `fix/window-guard` da `main a9eba25`, in `<local path>`
+(una macchina con 12 GB di RTX 4070 Ti) e in `…/workspaces/t_redacted/proxy-guard` (una macchina solo CPU). Commit come Maurizio Verde, **nessun push**.
 Tutto su CPU, senza lock GPU; la produzione :8095/:8096 non è stata toccata. **Nota:** i due giri dello smoke G3
-(sezione 3.5, motore finto, nice 19/ionice idle, ~18:05–18:21) sono girati su PC4070TI, cioè durante il blocco GPU
+(sezione 3.5, motore finto, nice 19/ionice idle, ~18:05–18:21) sono girati su una macchina con 12 GB di RTX 4070 Ti, cioè durante il blocco GPU
 del coordinatore iniziato alle 18:10: possono aver disturbato le misure di velocità di `runs/par` in quella
-finestra. Dopo le 18:21 tutto il lavoro CPU (suite, prova a tappeto finale) è girato su MVLINNA.
+finestra. Dopo le 18:21 tutto il lavoro CPU (suite, prova a tappeto finale) è girato su una macchina solo CPU.
 
 ## 1. Invarianti (G1)
 
@@ -88,14 +88,14 @@ copione stesso: con il motore finto il copione non cambia.
 ## 3. Numeri dei test
 
 1. **Suite completa**: verde su Python 3.10 (309 test, 8 saltati) e 3.14 (335 test, 7 saltati: con 3.14 girano
-   anche i test con tokenizer). MVLINNA, ultimo giro dopo tutte le modifiche.
-2. **Prova a tappeto** (`tests/sweep_window_guard.py`, seed 1000–2999), PC4070TI, solo CPU, tokenizer esatto del
+   anche i test con tokenizer). una macchina solo CPU, ultimo giro dopo tutte le modifiche.
+2. **Prova a tappeto** (`tests/sweep_window_guard.py`, seed 1000–2999), una macchina con 12 GB di RTX 4070 Ti, solo CPU, tokenizer esatto del
    pack, motore finto severo:
    - **2.000 scenari, 27.411 richieste, 0 sforamenti**, 0 eccezioni, 0 rifiuti, 0 risposte sotto il pavimento;
    - 2.158 riduzioni di max_tokens, 2.145 rimozioni, 216 giri finali, 627 cap del budget, 830 note accorciate;
    - per finestra, 0 sforamenti ovunque (8K 7.109 richieste, 16K 5.462, 24K 4.965, 32K 5.013, 128K 4.862);
    - controllo, stessi scenari con guardia spenta (300): **1.021 sforamenti su 3.867**;
-   - ripetuta su MVLINNA con il codice finale (giro finale senza strumenti anche per limite di giri), stessi seed:
+   - ripetuta su una macchina solo CPU con il codice finale (giro finale senza strumenti anche per limite di giri), stessi seed:
      **27.411 richieste, 0 sforamenti**, 0 eccezioni, 0 recall vuote, 181 giri finali (`sweep-final-exact.json`).
 3. **Rigioco dei casi falliti**, motore finto severo con copione delle recall vere:
 
@@ -128,7 +128,7 @@ copione stesso: con il motore finto il copione non cambia.
 
 ## 4. Banco G3
 
-Modifiche in `/mnt/mneme-nvme/proxy-ideas/gemelli/guard-out/scripts/`. Gli script condivisi del banco non sono
+Modifiche in `<local path>`. Gli script condivisi del banco non sono
 toccati: `run_alb_guard.py` è una copia di `run_alb.py`.
 
 - **B**:

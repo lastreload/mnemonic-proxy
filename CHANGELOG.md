@@ -694,7 +694,7 @@
 
 - **The prompt head is measurable: one journal line with the names and the weight of the tool definitions.** The
   head — template scaffolding + tool definitions + system prompt — is the largest single occupant of an
-  interactive prompt (19 166 tokens median, 24.8 % of the prompt in the measurement of card `t_d1134087`), yet it
+  interactive prompt (19 166 tokens median, 24.8 % of the prompt in the measurement of card `t_redacted`), yet it
   was **recorded nowhere**: the `request` event carries aggregate counters only and the archive holds messages,
   not tools. Consequence: the two levers that act on the head (`tooldefs_desc_max`/`tooldefs_param_max` and
   `tools_paging`) could not be measured even after the fact, and a production journal with `tools_paging` on but
@@ -1154,7 +1154,7 @@ release, alternating order): recall rounds 69 → 33, recall calls 77 → 40, en
   truncation watch, same journal and prompts).
 - Fake engine: flavors `ollama` and `lmstudio` (context endpoints, model loaded on demand, silent truncation like
   the real ones). Tests: `tests/test_engine_window.py`.
-- Real run on AI395 (Ollama 0.40.6, LM Studio llmster 0.0.25, Qwen3-4B-Instruct-2507 Q4_K_M):
+- Real run on a Ryzen AI Max+ 395 machine (Ollama 0.40.6, LM Studio llmster 0.0.25, Qwen3-4B-Instruct-2507 Q4_K_M):
   `docs/dev-notes/ENGINE-WINDOW-038-RESULT.md`.
 
 ## 0.3.7 — not released separately (in 0.3.8)
@@ -1183,7 +1183,7 @@ release, alternating order): recall rounds 69 → 33, recall calls 77 → 40, en
   - Default path unchanged: Strata, ds4, single-model llama.cpp and generic engines behave exactly as before.
   - Real run on CPU (llama.cpp b11723, two tiny models with n_ctx 32768 / 16384, one broken): A → B → A → unload A
     → A, 0 requests over the window, A's file restored only on A. Report: `docs/dev-notes/ROUTER-MODE-RESULT.md`.
-  - Real run on AI395 (Vulkan, Qwen3.6-35B-A3B 64K + Gemma 4 E2B 32K, `--models-max 1`): 23/23 requests served, 0
+  - Real run on a Ryzen AI Max+ 395 machine (Vulkan, Qwen3.6-35B-A3B 64K + Gemma 4 E2B 32K, `--models-max 1`): 23/23 requests served, 0
     over the window, 19/19 valid tool calls; main 0.3.6 on the same router: 500 on `/tokenize` or 400 from the engine
     (41134 tokens > 32768). Three issues found there, fixed below.
   - **streaming while a model loads**: before, the client got the SSE headers and then nothing for the whole load
@@ -1194,7 +1194,7 @@ release, alternating order): recall rounds 69 → 33, recall calls 77 → 40, en
     `router_client_gone`, the lock is released when the load ends. Non-stream: unchanged (README: the client's
     timeout must exceed the load time).
   - **disk estimate per model before an autosave**: `tokens × bytes/token` of the last save of the same model
-    (`bytes / n_saved`, ×1.25), 20000 until the model has saved once (measured on AI395: qwen 37–73 KB/token, not
+    (`bytes / n_saved`, ×1.25), 20000 until the model has saved once (measured on a Ryzen AI Max+ 395 machine: qwen 37–73 KB/token, not
     constant with the length; gemma 7.6–9 KB/token; 20000 was too low for qwen). It is an estimate: a longer prompt
     can need more per token than the last save (`autosave_min_free_gb` stays as the margin). The `autosave` event
     carries `est_bytes`, `est_bpt`, `est_from` in router mode only. Single-model engines: unchanged (same 20000,
@@ -1202,7 +1202,7 @@ release, alternating order): recall rounds 69 → 33, recall calls 77 → 40, en
   - **own journal reasons**: state lost through a model change is `router_model_change`, through an unload/reload
     `router_unload` (was `strata_restart` / `unloaded`); an autorestore in router mode carries the same reason.
     Non-router paths: unchanged.
-  - Second run on AI395 with these fixes (a9bfb87): stream to qwen not loaded (cold, 73 s load) with client read
+  - Second run on a Ryzen AI Max+ 395 machine with these fixes (a9bfb87): stream to qwen not loaded (cold, 73 s load) with client read
     timeouts of 60 s and 300 s: both got `: loading model qwen` every 10 s (7 comments, first at 10 s) and the answer
     at 74 s; client gone at 20 s: `router_client_gone`, nothing generated; restore from the same model after an
     unload (`autorestore`, reason `router_unload`, 23689 tokens, 155 ms; next answer correct, 23689 cached tokens);

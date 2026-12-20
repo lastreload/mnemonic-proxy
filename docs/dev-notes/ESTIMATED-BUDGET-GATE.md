@@ -1,7 +1,7 @@
 # Estimated-budget gate: scalar CPU reproduction
 
 This is a diagnosis, not a completed accuracy comparison or a full model replay.
-The fixture in `tests/data/budget_gate_0938.json` contains observed counters from
+The fixture in `tests<local path>` contains observed counters from
 AgentLongBench qid `24_i3_j16_a_0938`, visit 1-B, sequence 50, plus source hashes.
 It does not contain the outgoing prompt. The test injects the recorded estimate
 into the real `WindowGuard`; it does not pretend to retokenize the prompt.

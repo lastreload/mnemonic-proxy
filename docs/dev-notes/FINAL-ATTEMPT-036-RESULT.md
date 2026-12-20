@@ -1,9 +1,9 @@
 # 0.3.6 — il tentativo finale non resta vuoto se il modello richiama `recall`
 
-Risultato della card `t_5ac9f0b4` (brief `BRIEF-FINAL-ATTEMPT-036.md`). Ramo `fix/final-attempt-never-empty` da
-`b8d4920` (0.3.5, PR #10). Solo CPU: prove unitarie su MVLINNA, sweep su AI395 (`~/mp035-verify/`, unità
+Risultato della card `t_redacted` (brief `BRIEF-FINAL-ATTEMPT-036.md`). Ramo `fix/final-attempt-never-empty` da
+`b8d4920` (0.3.5, PR #10). Solo CPU: prove unitarie su una macchina solo CPU, sweep su una macchina Ryzen AI Max+ 395 (`<local path>`, unità
 `systemd-run --user` con `MemoryMax=40G`, `Nice=19`, `IOSchedulingClass=idle`, 12 processi, 92 GB disponibili alla
-partenza, picco 23 GB). PC4070TI solo in lettura (giornali dei due casi copiati); `alb-bench-v2` e il suo venv non
+partenza, picco 23 GB). una macchina con 12 GB di RTX 4070 Ti solo in lettura (giornali dei due casi copiati); `alb-bench-v2` e il suo venv non
 toccati. Nessuna GPU.
 
 ## 1. Il difetto
@@ -46,9 +46,9 @@ Lo spazio non era il problema: dopo il tentativo restavano 7.717 e 10.090 token 
 - **Costo da sapere.** Col ragionamento spento il template toglie dalla testa di sistema l'istruzione di ragionamento
   (`render.py`, riga `instr`): il prompt è 36 token più corto (tokenizer esatto, prova unitaria) ma la cache dei
   prefissi del motore si perde da lì, quindi quella sola chiamata rilegge tutto il prompt (a 64K ~25K token, ~28 s a
-  ~900 tok/s su PC4070TI). Succede solo all'ultimo tentativo.
+  ~900 tok/s su una macchina con 12 GB di RTX 4070 Ti). Succede solo all'ultimo tentativo.
 
-## 3. Sweep a tappeto (AI395, 2.000 conversazioni, semi 1000–2999, tokenizer esatto in tutte, 12 processi)
+## 3. Sweep a tappeto (una macchina Ryzen AI Max+ 395, 2.000 conversazioni, semi 1000–2999, tokenizer esatto in tutte, 12 processi)
 
 Stesso script (`tests/sweep_window_guard.py` 0.3.6) su `b8d4920` e su 0.3.6. `SWEEP_MODE` dice cosa fa il modello
 finto quando `recall` NON è offerto: `nothink` = chiama sempre `recall` col ragionamento acceso, risponde col

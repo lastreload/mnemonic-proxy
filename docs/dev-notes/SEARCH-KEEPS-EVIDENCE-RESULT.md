@@ -1,11 +1,11 @@
 # 0.3.5 — la ricerca non consuma le prove già acquisite (correzione 2)
 
-Risultato della card `t_b408e1d2`. Ramo `fix/search-keeps-evidence` da `main` `9a33f6c` (0.3.4). Solo CPU: prove
-unitarie su MVLINNA, banco a tappeto e rigiochi su AI395 (`~/mp035-verify/`, `nice 19`, `ionice -c3`, scope con
+Risultato della card `t_redacted`. Ramo `fix/search-keeps-evidence` da `main` `9a33f6c` (0.3.4). Solo CPU: prove
+unitarie su una macchina solo CPU, banco a tappeto e rigiochi su una macchina Ryzen AI Max+ 395 (`<local path>`, `nice 19`, `ionice -c3`, scope con
 `MemoryMax=40G`, RAM disponibile 90 GB alla partenza; per circa 3 minuti i rigiochi sono girati insieme allo sweep
-0.3.4, quindi ~15 processi invece di 12). PC4070TI solo in lettura (tokenizer del pack, giornali e
+0.3.4, quindi ~15 processi invece di 12). una macchina con 12 GB di RTX 4070 Ti solo in lettura (tokenizer del pack, giornali e
 archivi dei casi, script del banco). Nessuna GPU, nessun modello caricato. Progetto: `SINTESI-CORREZIONE2.md`
-(vincolante), pareri Sol e Argon.
+(vincolante), pareri di due revisori.
 
 ## 1. Cosa è cambiato
 
@@ -24,7 +24,7 @@ archivi dei casi, script del banco). Nessuna GPU, nessun modello caricato. Proge
 
 Versione 0.3.5 (`pyproject.toml`, `ctxproxy/__init__.py`), CHANGELOG sotto 0.3.5.
 
-## 2. Banco a tappeto: prima/dopo (AI395, 2.000 conversazioni, tokenizer esatto in tutte)
+## 2. Banco a tappeto: prima/dopo (una macchina Ryzen AI Max+ 395, 2.000 conversazioni, tokenizer esatto in tutte)
 
 Stesso banco 0.3.5 (`tests/sweep_window_guard.py`, semi 1000–2999, 12 processi) su `9a33f6c` e sul ramo. Novità del
 banco: ~30% delle chiamate chiede un id vero visto nel prompt (intero, una pagina, id+query) o ripete una chiamata
@@ -55,7 +55,7 @@ esercita mai il gruppo più nuovo né C2 (0 eventi): quei percorsi sono provati 
 
 ## 3. Rigioco CPU dei 5 casi 16K
 
-Banco originale del fumo `smoke16k` (G = D con guardia), rieseguito su AI395 con il motore finto severo
+Banco originale del fumo `smoke16k` (G = D con guardia), rieseguito su una macchina Ryzen AI Max+ 395 con il motore finto severo
 `fake_engine_alb_script.py` e le recall registrate del modello vero (`replay-script-all.json`), stessa storia ALB,
 stessa config `proxy-cfg-D.json` (`response_floor` 4096, `max_tokens` 4096, budget di ragionamento 3072), W = 16.384;
 un passaggio con `venv-034` (main `9a33f6c`) e uno con `venv-035` (ramo). Due modifiche dichiarate al motore finto
@@ -111,9 +111,9 @@ solo quello delle chiamate miste, comportamento conservato). Sulla 0.3.5 tutti v
 Aggiornati (perché codificavano il vecchio comportamento):
 
 - `test_window_guard.test_long_loop_results_never_empty`: chiedeva ≥ 4 risultati da 4K token in 16K; la 0.3.3/0.3.4
-  ci arrivava solo togliendo i risultati dei giri precedenti (Argon §5.1.3). Ora: ≥ 2 risultati non vuoti, nessuna
+  ci arrivava solo togliendo i risultati dei giri precedenti (una revisione §5.1.3). Ora: ≥ 2 risultati non vuoti, nessuna
   non-copia tolta in ricerca, nessuna emergenza, finale per spazio.
-- `TestQuestionIdents` (Argon §5.1.3): `test_receipts_the_question_is_about_are_removed_last` diventa
+- `TestQuestionIdents` (una revisione §5.1.3): `test_receipts_the_question_is_about_are_removed_last` diventa
   `test_search_round_never_removes_a_result` (al giro di ricerca si toglie solo ragionamento, poi finale con tutti i
   risultati); l'ordine "senza identificativi prima" si prova nella finale d'emergenza
   (`test_final_emergency_removes_the_unrelated_result_before_the_question_s`, dopo il gruppo più nuovo);
@@ -126,7 +126,7 @@ Aggiornati (perché codificavano il vecchio comportamento):
 - `test_default_identity`: il test a 128K con conteggio **esatto** (tokenizer passato al `TokenCounter`) e **tre recall
   vere** (query, id+query, id): richieste identiche byte per byte con guardia accesa e spenta. Il vecchio test a 128K
   resta (stima, nessuna recall).
-- `test_recall_small_window` (caso dal vivo ds4 8K, t_5de89914): la sequenza registrata (pagina, pagina,
+- `test_recall_small_window` (caso dal vivo ds4 8K, t_redacted): la sequenza registrata (pagina, pagina,
   id+offset+query, pagina) arrivava alla 3a riga ERROR solo togliendo le pagine già lette. Con la 0.3.5, dopo due
   pagine da ~1K P ≈ 5,0K e un altro giro richiede P ≤ ~4,75K: la ricerca chiude, le due pagine restano e la risposta ha
   F = 2.048. Ora due test: con `id + query ERROR` la riga arriva (8K); la sequenza registrata tiene le pagine e chiude
@@ -162,10 +162,10 @@ senza tomllib, Strata non importabile, file pi mancante); Python 3.10 (senza `to
 | una risposta sbagliata o un rifiuto che guadagna punti con la normalizzazione | **non verificato qui**: è il normalizzatore del banco ALB, fuori dal proxy |
 | differenze a 128K fra guardia accesa e spenta (conteggio esatto, recall reali) | **superato**: richieste identiche byte per byte, 3 recall vere, tokenizer esatto |
 
-## 7. Niente risposta vuota quando nel giro finale il modello chiama comunque `recall` (card `t_720646cc`)
+## 7. Niente risposta vuota quando nel giro finale il modello chiama comunque `recall` (card `t_redacted`)
 
 ### Il difetto
-Pilota GPU `t_caa8225d` (configurazione D, 32K), 2 domande su 8 con risposta **vuota** (`finish_reason=stop`):
+Pilota GPU `t_redacted` (configurazione D, 32K), 2 domande su 8 con risposta **vuota** (`finish_reason=stop`):
 nel giro finale il proxy non offre i suoi strumenti, ma Flash Next ha visto `recall` nella conversazione e lo chiama
 lo stesso; il proxy scartava la chiamata (`recall_dropped final=true`) e restituiva il messaggio senza contenuto.
 
@@ -174,7 +174,7 @@ lo stesso; il proxy scartava la chiamata (`recall_dropped final=true`) e restitu
 - `49_i7_b`: 4 ricerche, `reason=round_limit` al giro 4 (prompt 5.806), poi uguale.
 
 La 0.3.5 (finale diretta al limite dei giri, chiusure per spazio più frequenti) ha reso il caso più comune. Giornali
-copiati in sola lettura da PC4070TI: `out/correzione2/pilot-c2-final-recall/`.
+copiati in sola lettura da una macchina con 12 GB di RTX 4070 Ti: `out/correzione2/pilot-c2-final-recall/`.
 
 ### La correzione (`Proxy._final_retry`, `server.py`)
 Quando un giro **finale** (guardia accesa) restituisce solo chiamate a strumenti interni, senza contenuto e senza
@@ -199,7 +199,7 @@ chiamate del client:
    va in `strip_c`/`strip_r` come per gli altri giri interni. Chiamate miste, contenuto visibile, finale che risponde
    normalmente: percorso invariato (nessun evento); identità byte per byte a 128K invariata (`test_default_identity`).
 
-### Numeri: banco a tappeto prima/dopo (AI395, 2.000 conversazioni, semi 1000-2999, tokenizer esatto, 12 processi)
+### Numeri: banco a tappeto prima/dopo (una macchina Ryzen AI Max+ 395, 2.000 conversazioni, semi 1000-2999, tokenizer esatto, 12 processi)
 Stesso banco su `d463f85` e sul nuovo commit. Novità del banco: con probabilità `SWEEP_RESIDUAL` (0,3) il modello finto
 chiama `recall` anche quando non è offerto (nel giro finale e di nuovo nel tentativo); fallisce su una **risposta
 vuota evitabile** (né contenuto né chiamate, mentre il tentativo non era impossibile - `used=false` - e il modello non

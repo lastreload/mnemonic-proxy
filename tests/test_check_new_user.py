@@ -1,6 +1,6 @@
 """`check` after the 0.3.23 "new user" trial: a missing --config, the example URLs, the engine-aware hints.
 
-Four frictions of `/home/mverde/projects/.../readme-newuser/RESULT.md`, each with its own class:
+Four frictions of `<local path>`, each with its own class:
 
   A1  `check --config config.json` on a file that does not exist used to stop at the first line and advise
       "fix the JSON file". It must say what to do (create it, or drop --config) AND go on to check the engine.

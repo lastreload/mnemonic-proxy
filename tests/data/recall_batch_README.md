@@ -5,7 +5,7 @@ wrong first pick, the correct round-18 record, and the correct round-24 record f
 AgentLongBench pilot (`64k/28_i18_j24_a_0726`, B). It was exported over read-only SSH with
 `sqlite3.connect('file:<path>?mode=ro', uri=True)` from:
 
-`/mnt/mneme-nvme/proxy-ideas/alb-bench-v2/runs/paging-ab-t_7b1cb844/gpu/pilot/B/D/kf-c/64k/28_i18_j24_a_0726/proxy/archive.sqlite`
+`<local path>`
 
 The tests use `ctxproxy.fake_engine.FakeEngine`, never an inference engine. Numeric JSON has high
 token density; the CI fixture uses an explicit deterministic chars-per-token counter, not a claim

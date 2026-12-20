@@ -774,7 +774,7 @@ class Recall2:
             out.append(line + snippet)
             used += t
             if meta is not None and entry is not None:
-                # 0.3.5: recorded only once the line is really in the result (Sol: it used to precede the check)
+                # 0.3.5: recorded only once the line is really in the result (a review: it used to precede the check)
                 meta.append(entry)
         if skipped:
             out.append(self.L("[%d letture senza %r omesse]", "[%d reads without %r omitted]") % (skipped, q))

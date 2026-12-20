@@ -1,10 +1,10 @@
-# Prova "utente nuovo" del README di mnemonic-proxy — container podman su AI395
+# Prova "utente nuovo" del README di mnemonic-proxy — container podman su una macchina Ryzen AI Max+ 395
 
-Data: 2 novembre 2026 · Esecutore: worker Kanban `t_bd7fad4e` · Nessuna modifica al repository, nessuna PR.
+Data: 2 novembre 2026 · Esecutore: worker Kanban `t_redacted` · Nessuna modifica al repository, nessuna PR.
 
 ## 1. Come è stata fatta la prova
 
-- Macchina: AI395, podman 5.7.0 senza root. RAM al momento dell'avvio e durante tutta la prova:
+- Macchina: una macchina Ryzen AI Max+ 395, podman 5.7.0 senza root. RAM al momento dell'avvio e durante tutta la prova:
   122 GB totali, **79 GB disponibili** (14 GB "liberi" + 75 GB di cache riutilizzabile), sempre molto sopra
   i 15 GB richiesti dalla card. Nessun servizio di Maurizio toccato (`llama-swap`, `llama-server :10005`,
   `ds4-glm-full`, ComfyUI tutti lasciati in esecuzione), nessuna GPU, nessun modello scaricato.
@@ -17,7 +17,7 @@ Data: 2 novembre 2026 · Esecutore: worker Kanban `t_bd7fad4e` · Nessuna modifi
 - Motore: **sempre il motore finto del pacchetto** (`python3 -m ctxproxy.fake_engine`, flavor `strata` e `llama`).
   Nessun modello, nessun peso, nessuna GPU.
 - Log integrali: `container1.log`, `container1b.log`, `container2.log`, `container3.log` in questa cartella
-  (copia su AI395: `/mnt/storage/home-mverde/readme-tests/2026-11-02/`). Script eseguiti: `nu1.sh`, `nu1b.sh`,
+  (copia su una macchina Ryzen AI Max+ 395: `<local path>`). Script eseguiti: `nu1.sh`, `nu1b.sh`,
   `nu2.sh`, `nu3.sh`.
 - Versione del README seguita: ramo `main`, commit `369f5b1` (1792 righe). Versione su PyPI al momento della prova: **0.3.22**.
 - Container rimossi a fine prova (`--rm`, verificato con `podman ps`); nessuna immagine di sistema cancellata.
@@ -242,7 +242,7 @@ ma qualcosa di facoltativo è spento), `NOT READY` (exit 1: va corretto)".
 Nel container (e su molti sistemi desktop) la variabile è **vuota**: chi copia il percorso tale e quale finisce
 su `/opencode/opencode.json`, dove non ha permessi, e il file non viene letto da opencode.
 
-**Proposta**: scrivere `~/.config/opencode/opencode.json` (oppure `${XDG_CONFIG_HOME:-~/.config}/opencode/...`).
+**Proposta**: scrivere `<local path>` (oppure `${XDG_CONFIG_HOME:-<local path>}/opencode/...`).
 
 ### A8 — MINORE: la riga "auto config" di `check` diventa illeggibile sulle cartelle esistenti
 

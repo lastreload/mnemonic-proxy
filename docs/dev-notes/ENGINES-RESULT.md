@@ -1,6 +1,6 @@
 # ENGINES-RESULT — il proxy davanti a motori diversi da Strata, e l'archivio via MCP
 
-Card t_0ebd2f7a, branch feature/engines. Misure del 2026-10-05.
+Card t_redacted, branch feature/engines. Misure del 2026-10-05.
 
 ## Che cosa è cambiato
 
@@ -90,9 +90,9 @@ lettura (chmod 444), sha256 identico prima e dopo tutte le prove.
 | Codex CLI 0.160.0 | `codex mcp add` (in CODEX_HOME temporaneo) e `-c mcp_servers...` | `codex exec`: `ctxarchive/recall` chiamato, stessa risposta (5.4, id del pezzo, messaggio 83) |
 | Hermes | `hermes mcp add` in HERMES_HOME temporaneo | `hermes mcp test`: connesso in 802 ms, 3 strumenti |
 
-Configurazioni utente (`~/.codex/config.toml`, `~/.hermes/config.yaml`, Claude Desktop) non toccate.
+Configurazioni utente (`<local path>`, `<local path>`, Claude Desktop) non toccate.
 Claude Desktop / Cowork: la configurazione dei server MCP locali è `mcpServers` in
-`~/.config/Claude/claude_desktop_config.json` (oggi senza server); non provato in questa card.
+`<local path>` (oggi senza server); non provato in questa card.
 
 ## Limiti e cose da sapere
 

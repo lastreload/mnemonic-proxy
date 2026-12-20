@@ -1,4 +1,4 @@
-"""Effetto del template di Strata sulla cache a ogni nuovo messaggio utente (commento 1 della card t_00c5aef6).
+"""Effetto del template di Strata sulla cache a ogni nuovo messaggio utente (commento 1 della card t_redacted).
 
 Il template (chat_template.jinja, riga 119) tiene il ragionamento degli assistenti PRIMA dell'ultimo messaggio utente
 solo se `preserve_thinking` è indefinito o vero. Con `preserve_thinking=false` a ogni nuovo messaggio utente il testo

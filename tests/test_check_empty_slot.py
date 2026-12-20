@@ -83,7 +83,7 @@ class TestEmptySlotLive(unittest.TestCase):
         self.assertFalse(self.fake.requests[0]["chat_template_kwargs"]["enable_thinking"])
 
     def test_restored_slot_reported_empty_is_still_backed_up(self):
-        # Strata 0.2.x on PC4070TI: right after /slots/0?action=restore, GET /slots says n_prompt_tokens 0,
+        # Strata 0.2.x on a 12 GB RTX 4070 Ti machine: right after /slots/0?action=restore, GET /slots says n_prompt_tokens 0,
         # yet the slot holds the restored session and a save succeeds.  The check must not trust that 0.
         self.fake.live = "Restored conversation"
         before = self.fake.live

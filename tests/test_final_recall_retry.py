@@ -3,7 +3,7 @@
 
 In the final round (search closed for space or for the round limit) the proxy does not offer its tools, but the model
 has seen `recall` used in the conversation and may call it anyway. Before, the call was dropped and the client got an
-EMPTY answer (finish_reason=stop; ALB pilot t_caa8225d, 13_i3_b and 49_i7_b). Now: one new final attempt, with the
+EMPTY answer (finish_reason=stop; ALB pilot t_redacted, 13_i3_b and 49_i7_b). Now: one new final attempt, with the
 calls answered by the closing notice (nothing searched), if it fits with F.
 
 0.3.6: Flash Next called recall again in that attempt too (AgentLongBench confirmation run at 64K, 14_r11_a_0175_neg

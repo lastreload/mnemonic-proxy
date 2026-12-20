@@ -232,7 +232,7 @@ class TestTruncation(Base):
         self.assertEqual(self.events("engine_truncated"), [])
 
     def test_ratio(self):
-        self.assertTrue(TruncWatch.cut(13005, 3020))      # measured on AI395 (Ollama 4096)
+        self.assertTrue(TruncWatch.cut(13005, 3020))      # measured on a Ryzen AI Max+ 395 machine (Ollama 4096)
         self.assertFalse(TruncWatch.cut(31319, 33354))    # whole prompt, estimate 6.5% low
         self.assertFalse(TruncWatch.cut(500, 10), "too small to judge")
 
