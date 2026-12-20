@@ -190,7 +190,7 @@ MNEMONIC_PROXY_KEY=local dsh --profile headless --session-id session-… "…"  
 
 ### DeepSeek Harness, measured
 
-`dsh --profile headless --json` on AI395 (Radeon 8060S, Vulkan), Unsloth 2026.11.3 with Qwen3.6-35B-A3B
+`dsh --profile headless --json` on a Ryzen AI Max+ 395 machine (Radeon 8060S, Vulkan), Unsloth 2026.11.3 with Qwen3.6-35B-A3B
 `UD-Q4_K_XL` and `--context-length 65536`, mnemonic-proxy 0.3.25 from PyPI. Task: read 12 files of about 3,000
 tokens each one per tool call, add up the numbers in each, give the grand total; then, in the same session
 (`--session-id`), give the code written on line 71 of the first file without reading it again.

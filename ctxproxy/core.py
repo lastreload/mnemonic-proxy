@@ -69,7 +69,7 @@ THINK_PLACEHOLDER = "[ragionamento omesso: {n} token \u2014 recall:{rid}]"
 OUT_PLACEHOLDER = ("[gestore del contesto: uscita di {origin} nascosta per spazio ({n} token). Inizio: \u00ab{head}\u00bb. "
                    "Testo esatto: {rn} id={rid}. Per lo stato ATTUALE rileggi il file o riesegui il comando.]")
 OUT_PREFIX = "[gestore del contesto: uscita di "
-# Ricevuta tipizzata (card t_00c5aef6, ricerca §5 e §19; delimitatore fuori vocabolario come da RICERCA-3): al posto
+# Ricevuta tipizzata (card t_redacted, ricerca §5 e §19; delimitatore fuori vocabolario come da RICERCA-3): al posto
 # dell'«Inizio» una ricevuta secondo il tipo (scrittura/modifica, shell ok/errore, test, lettura). Solo nel RISULTATO
 # dello strumento. Il delimitatore ⟪ctx-archive …⟫ non compare nel codice vero: la guardia in uscita (server.py) blocca
 # le chiamate con effetti che lo contengono.
@@ -273,7 +273,7 @@ class Config:
     tooldefs_desc_max: int = 0      # caratteri massimi della description di uno strumento
     tooldefs_param_max: int = 0     # caratteri massimi della description di ogni parametro (anche annidati)
     tooldefs_keep: tuple = (RECALL_NAME, LEGACY_RECALL_NAME, "read", "bash", "edit", "write", "grep", "find", "ls")  # usati sempre, corti
-    # strumenti su richiesta (card t_00c5aef6, paging.py): nel prompt solo tools_core + recall + tools;
+    # strumenti su richiesta (card t_redacted, paging.py): nel prompt solo tools_core + recall + tools;
     # gli altri si caricano con lo strumento tools (definizione nel risultato, in coda: il prefisso non cambia)
     tools_paging: bool = False
     # Modo di compatibilità OPT-IN per i motori la cui grammatica/parser nativi delle chiamate enumerano SOLO
@@ -301,12 +301,12 @@ class Config:
     tools_paging_native_split_template_sha256: str = ""
     # Nomi di base dei client documentati: pi / opencode / Claude Code (read bash edit write grep find ls) e
     # Hermes (read_file write_file patch search_files terminal). Senza i nomi di Hermes il pager mandava in
-    # catalogo TUTTO il suo elenco e in testa restavano solo recall e tools (card t_3ebcb103). Un nome che il
+    # catalogo TUTTO il suo elenco e in testa restavano solo recall e tools (card t_redacted). Un nome che il
     # client non ha non cambia niente: la divisione degli altri client resta identica.
     tools_core: tuple = ("read", "bash", "edit", "write", "grep", "find", "ls",
                          "read_file", "write_file", "patch", "search_files", "terminal")
     tools_load_max: int = 5
-    # testa misurabile (card t_49579af0, toolheads.py): una riga di giornale `tool_heads` per conversazione e per
+    # testa misurabile (card t_redacted, toolheads.py): una riga di giornale `tool_heads` per conversazione e per
     # cambio dell'elenco strumenti, con nomi e peso delle definizioni. SOLO nomi e numeri: nessun testo.
     journal_tool_heads: bool = True
     # ricevute tipizzate al posto dell'«Inizio» nei segnaposti delle uscite nascoste
@@ -3985,7 +3985,7 @@ class Manager:
             text = r[5] or ""
             q = str(args.get("query") or "").strip()
             if q:
-                # 0.3.0 (t_5de89914): id + query = solo le righe di QUESTO testo che contengono la query (con una
+                # 0.3.0 (t_redacted): id + query = solo le righe di QUESTO testo che contengono la query (con una
                 # riga di contesto), non il pezzo dall'inizio. A finestra piccola il pezzo dall'offset non arrivava
                 # mai alla riga cercata.
                 return self._recall_lines(rid, r, text, q, meta, head_fn)

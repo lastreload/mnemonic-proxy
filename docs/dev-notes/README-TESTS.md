@@ -78,7 +78,7 @@ Python 3.10 e 3.14.
 usa nulla del repository, installa il pacchetto come dice il README e percorre la prima
 schermata e T0. Va lanciato in un contenitore pulito.
 
-## Verifica fatta su AI395
+## Verifica fatta su una macchina Ryzen AI Max+ 395
 
 Matrice in contenitori `python:*-slim` rootless (podman, 6 GB, 8 CPU, nessuna GPU, nessun
 modello): `python:3.10-slim` e `python:3.14-slim` × `pip` e `uvx` × pacchetto PyPI 0.3.20 e

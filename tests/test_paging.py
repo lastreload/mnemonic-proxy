@@ -1,4 +1,4 @@
-"""Test della card t_00c5aef6: strumenti su richiesta, ricevute tipizzate, richiamo automatico bm25, token di cache
+"""Test della card t_redacted: strumenti su richiesta, ricevute tipizzate, richiamo automatico bm25, token di cache
 invalidati, rapporto S/Δ dei blocchi.
 
     python3 -m unittest -v tests.test_paging

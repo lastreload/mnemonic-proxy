@@ -49,7 +49,7 @@ lo strumento shell del client e poi risponde col risultato):
   `messages` (ambiente, `<total_tokens>`): in testa si uniscono al system, dopo diventano un messaggio
   utente "[system]\n…" (test aggiunto).
 - **Codex 0.160.0** (`codex exec --skip-git-repo-check --json "stampa un saluto con la shell"`,
-  `CODEX_HOME` temporaneo, `~/.codex` non toccato): reasoning + function_call `exec_command` -> Codex
+  `CODEX_HOME` temporaneo, `<local path>` non toccato): reasoning + function_call `exec_command` -> Codex
   esegue `/bin/bash -lc 'echo ciao-dal-proxy'` -> function_call_output -> messaggio finale, rc 0.
   Conversazione legata a `prompt_cache_key` (conv `c-…`), secondo giro `reused` 8.473/8.613.
   ("Failed to create stream fd: Operation not permitted" nell'uscita è la sandbox di Codex nella cartella

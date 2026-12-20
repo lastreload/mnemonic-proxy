@@ -598,7 +598,7 @@ function renderStatus(d) {
   const tt = m.totals || {};
   setText($("fTot"), tt.requests != null ? `${full(tt.requests)} ${T("reqWord")}` : "—");
   setText($("fTr"), tt.prompt_tokens ? pct(tt.reused, tt.prompt_tokens) : "—");
-  {   // token di cache invalidati dal proxy (card t_00c5aef6): ultima richiesta + somma + mini grafico
+  {   // token di cache invalidati dal proxy (card t_redacted): ultima richiesta + somma + mini grafico
     const iv = S.points.filter(p => (!S.conv || p.conv === S.conv) && !p.round && p.inval != null);
     const last = iv.length ? iv[iv.length - 1] : null;
     setText($("fInv"), last ? (last.inval ? `${full(last.inval)} (${last.inval_cause})` : "0") : "—");

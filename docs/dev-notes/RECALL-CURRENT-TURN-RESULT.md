@@ -22,7 +22,7 @@ result, not a human turn), so the reconstruction uses the same definition as the
 
 ## Sources
 
-136 journals: the 0.3.23 production journal (PC4070TI, `/mnt/mneme-nvme/mnemonic-proxy-039/data`, copied with
+136 journals: the 0.3.23 production journal (una macchina con 12 GB di RTX 4070 Ti, `<local path>`, copied with
 `scp`), 31 syntaxis measurement sessions and the 104 journals of the AgentLongBench bench run
 (`main-run-0319`). `receipts-ab/raw/` holds no proxy journal (320 `.jsonl` files, all driver-side `calls.jsonl` /
 `engine_calls.jsonl`), so it is not measurable.

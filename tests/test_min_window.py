@@ -1,6 +1,6 @@
 """0.3.0 — minimum engine window: below 16K the proxy refuses to start and `check` says NOT READY.
 
-Decision 2026-10-06 (card t_12ae7948): minimum 16384, recommended >= 32768; 8K stays excluded until it has been
+Decision 2026-10-06 (card t_redacted): minimum 16384, recommended >= 32768; 8K stays excluded until it has been
 proven on more runs. Only MNEMONIC_PROXY_ALLOW_SMALL_WINDOW=1 (development) lets a smaller window through.
 
     python3 -m unittest -v tests.test_min_window

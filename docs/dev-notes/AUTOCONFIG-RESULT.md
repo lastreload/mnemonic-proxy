@@ -54,7 +54,7 @@ required external tool.
 | free disk of `slot_dir` | `shutil.disk_usage` | measured |
 | VRAM (optional) | the GPU figures Strata already reports in `/v1/status` (`machine.gpu`), otherwise `nvidia-smi` if on PATH | measured against the fake engine's `machine.gpu` |
 
-**Why the Strata `concurrency` read matters.** Reading Strata 0.1.51 (`/mnt/mneme-nvme/strata-0150/control`,
+**Why the Strata `concurrency` read matters.** Reading Strata 0.1.51 (`<local path>`,
 `VERSION` 0.1.51, commit 562a0c2) confirms `slot_action()` answers **501** before touching the engine in two
 cases: `--slot-save-path` not given, and batch slots in use (*"slot save/restore is not available with
 parallel requests"*). It answers **400** for an unknown action, also before the engine. So a probe would be

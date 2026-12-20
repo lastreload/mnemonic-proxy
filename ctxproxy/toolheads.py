@@ -1,9 +1,8 @@
 # Author: Maurizio Verde — LastReload
-"""Evento di giornale `tool_heads`: nomi e peso delle definizioni degli strumenti in testa al prompt (card t_49579af0).
+"""Evento di giornale `tool_heads`: nomi e peso delle definizioni degli strumenti in testa al prompt (card t_redacted).
 
 Perché. La testa del prompt — impalcatura del template + definizioni degli strumenti + prompt di sistema — è
-l'occupante più grande delle sessioni interattive (19 166 token mediani, 24,8 % del prompt nella misura della card
-t_d1134087), ma non era registrata da nessuna parte: l'evento `request` porta solo contatori complessivi e
+l'occupante più grande delle sessioni interattive (19 166 token mediani, 24,8 % del prompt nella misura della card t_redacted), ma non era registrata da nessuna parte: l'evento `request` porta solo contatori complessivi e
 l'archivio contiene i messaggi, non gli strumenti. Senza questa riga le leve che agiscono sulla testa
 (`tooldefs_desc_max`, `tooldefs_param_max`, `tooldefs_keep`, `tools_paging`) non sono misurabili nemmeno a
 posteriori, e un giornale senza eventi del pager non distingue «pager mai entrato in funzione» da «pager attivo e

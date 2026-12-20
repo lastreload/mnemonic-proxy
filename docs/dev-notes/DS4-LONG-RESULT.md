@@ -1,6 +1,6 @@
-# mnemonic-proxy 0.3.2 × ds4 (ultimo) × Qwen3.8 Flash Next Q2 su AI395: sessione lunga A/B/C
+# mnemonic-proxy 0.3.2 × ds4 (ultimo) × Qwen3.8 Flash Next Q2 su una macchina Ryzen AI Max+ 395: sessione lunga A/B/C
 
-Card t_cc27eaa0, 11/10/2026. Host AI395 (Strix Halo, Radeon 8060S, ROCm). Tutti i numeri vengono dai log.
+Card t_redacted, 11/10/2026. Host: una macchina Ryzen AI Max+ 395 (Strix Halo, Radeon 8060S, ROCm). Tutti i numeri vengono dai log.
 Niente stime.
 
 ## In breve

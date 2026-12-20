@@ -1,8 +1,8 @@
 # DS4-GLM — pi → mnemonic-proxy → ds4-server, GLM 5.3 Flash Q2 su Strix Halo, finestra 8K
 
-Maurizio Verde — LastReload. Corsa del 06/10/2026, 02:05–02:16, su AI395 (Ryzen AI Max+ 395 "Strix Halo", 128 GB
-di memoria unificata, ROCm gfx1151). Numeri presi dai log: `~/ds4/server-full.log` (ds4-server), giornale del proxy
-(riassunto in `glm-journal-summary.txt` della card t_5de89914), `~/ds4/pi2-session.log` (risposte di pi).
+Maurizio Verde — LastReload. Corsa del 06/10/2026, 02:05–02:16, su una macchina Ryzen AI Max+ 395 ("Strix Halo", 128 GB
+di memoria unificata, ROCm gfx1151). Numeri presi dai log: `<local path>` (ds4-server), giornale del proxy
+(riassunto in `glm-journal-summary.txt` della card t_redacted), `<local path>` (risposte di pi).
 
 ## Montaggio
 - Motore: ds4-server ([antirez/ds4](https://github.com/antirez/ds4)) commit `0aaea5a`, build `make strix-halo`,

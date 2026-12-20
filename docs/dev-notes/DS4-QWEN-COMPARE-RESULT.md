@@ -1,10 +1,10 @@
-# Confronto: Strata IQ3_XXS (PC4070TI) e ds4-ROCm Q2 (AI395) su Qwen3.8-Flash-Next
+# Confronto: Strata IQ3_XXS (una macchina con 12 GB di RTX 4070 Ti) e ds4-ROCm Q2 (una macchina Ryzen AI Max+ 395) su Qwen3.8-Flash-Next
 
-Card `t_5de89914`, 06/10/2026, dalle 09:57 alle 11:00. La colonna Strata riprende `STRATA-QUALITY-RESULT.md` (card `t_75571a85`). La colonna ds4 è stata misurata in questa card.
+Card `t_redacted`, 06/10/2026, dalle 09:57 alle 11:00. La colonna Strata riprende `STRATA-QUALITY-RESULT.md` (card `t_redacted`). La colonna ds4 è stata misurata in questa card.
 
 ## Tabella unica
 
-| Metrica | Strata IQ3_XXS (PC4070TI) | ds4-ROCm Q2 (AI395) |
+| Metrica | Strata IQ3_XXS (una macchina con 12 GB di RTX 4070 Ti) | ds4-ROCm Q2 (una macchina Ryzen AI Max+ 395) |
 |---|---|---|
 | Esatte su 28 (20 + 8) | 28/28 | 27/28 con la regola rigida (19/20 senza contesto, 8/8 sul brano). La risposta attesa c'è in 28 casi su 28 |
 | Parziali / sbagliate / vuote | 0 / 0 / 0 | 1 / 0 / 0. È P1.7: Manzoni è giusto, ma la data e il titolo aggiunti sono sbagliati (testo più sotto) |
@@ -21,10 +21,10 @@ Card `t_5de89914`, 06/10/2026, dalle 09:57 alle 11:00. La colonna Strata riprend
 | Per confronto: UD-Q2_K_XL (llama.cpp CPU) | PPL 2,0595, KLD 0,1528, RMS Δp 13,451 %, same top 84,030 % | |
 | Tempi sul set comune (31 richieste) | 98 s in totale, mediana 2,7 s a richiesta, circa 37 token generati al secondo | 275 s in totale, mediana 8,7 s a richiesta, circa 13,5 token generati al secondo (compreso il prefill) |
 | Domande sul brano (411 token di prompt) | mediana 2,7 s | mediana 9,8 s |
-| Prefill / TTFT / decode a 1,6K e 7,8K token | **non misurato in modo confrontabile** in questa card: PC4070TI era in sola lettura e non si poteva usare la GPU | ctx 32K senza MTP: 1.571 token → TTFT 19,0 s, prefill 82,8 tok/s, decode 15,7 tok/s. 7.849 token → TTFT 97,0 s, prefill 80,9 tok/s, decode 19,3 tok/s. Con MTP il decode sale a 19,7–20,8 tok/s (dati di `t_d18d838f`, stesso binario) |
+| Prefill / TTFT / decode a 1,6K e 7,8K token | **non misurato in modo confrontabile** in questa card: una macchina con 12 GB di RTX 4070 Ti era in sola lettura e non si poteva usare la GPU | ctx 32K senza MTP: 1.571 token → TTFT 19,0 s, prefill 82,8 tok/s, decode 15,7 tok/s. 7.849 token → TTFT 97,0 s, prefill 80,9 tok/s, decode 19,3 tok/s. Con MTP il decode sale a 19,7–20,8 tok/s (dati di `t_redacted`, stesso binario) |
 | Memoria | VRAM 11.520 MiB (RTX 4070 Ti 12 GB) più RAM host per gli esperti; GGUF IQ3_XXS | 50,5 GiB pianificati in memoria unificata (modello residente 41,72 + buffer 7,74 + KV 1,04 a ctx 32K). Le n-gram BF16 (95,37 GiB) sono lette dal disco. GGUF da 147 GB. Il processo resta a circa 0,6–0,8 GiB di RSS perché i pesi vivono nella memoria GPU (GTT) |
 | Proxy (mnemonic-proxy, 4 compiti con pi) | 0.2.0 dal vivo con Claude Code/Codex: 22 `recall` e richiamo esatto. Non è lo stesso test di pi | 8K: 3 compiti su 4 giusti. Trappola **non** risolta: il modello risponde "non lo so", **non inventa**. 5 `recall`. La ripresa per id funziona (415 e poi 126 token), poi il proxy azzera il budget (22 token). 32K: 4/4, **rq-2290 e shard 3 giusti** senza `recall`, perché il file è ancora nel contesto. Dettagli più sotto |
-| Motore e commit | Strata 0.1.38 + session files (`8d8f664`), ctx 128K, KV int8 | ds4 `~/ds4/ds4-qwen-rocm` (commit `74f435c` e `f7445c6`, gli stessi binari di `~/ds4/ds4`), ROCm gfx1151, ctx 32768, greedy, ragionamento attivo di default |
+| Motore e commit | Strata 0.1.38 + session files (`8d8f664`), ctx 128K, KV int8 | ds4 `<local path>` (commit `74f435c` e `f7445c6`, gli stessi binari di `<local path>`), ROCm gfx1151, ctx 32768, greedy, ragionamento attivo di default |
 
 **Differenze di cui tenere conto**
 - Quantizzazione diversa: IQ3_XXS contro Q2 di ds4. Il Q2 perde di più: KLD +46 %, RMS Δp +2,9 punti, same top −2,7 punti. Fa peggio anche dell'UD-Q2_K_XL di llama.cpp.
@@ -45,7 +45,7 @@ Card `t_5de89914`, 06/10/2026, dalle 09:57 alle 11:00. La colonna Strata riprend
 4. **Controlli fatti.**
    - La PPL della base calcolata da `bf16.kld` dà 1,9596, identica al valore di llama.cpp: le posizioni sono allineate.
    - Sul chunk 0 la PPL dei logit FT_LIST (token 32..2047) vale 3,5722. `ds4 --perplexity-file` a ctx 2048, cioè il percorso di sessione con un token alla volta, dà 3,5709. Scarto dello 0,04 %.
-5. `bf16.kld` è stato copiato da PC4070TI ad AI395 sul link diretto, senza passare da MVLINNA. I logit (16 GB) sono stati cancellati dopo il calcolo.
+5. `bf16.kld` è stato copiato da una macchina con 12 GB di RTX 4070 Ti ad una macchina Ryzen AI Max+ 395 sul link diretto, senza passare da una macchina solo CPU. I logit (16 GB) sono stati cancellati dopo il calcolo.
 
 ### PPL nativa
 `ds4 --perplexity-file` non usa finestre: fa un prefisso di 32 token e poi conta tutti i token in un unico flusso. A ctx 2048 (2.016 token) dà 3,5709. A ctx 16416 (16.352 token, cioè tutto lo span 8×2048 di fila, in 899 s) dà 2,0502. È più bassa perché il modello vede fino a 16K di contesto, contro un massimo di 2047 per finestra: per questo non è confrontabile con 2,0059. Il valore confrontabile è 2,1213, nella riga del protocollo KLD.
@@ -61,7 +61,7 @@ Tutte le altre 27 risposte sono ESATTE e non contengono altri errori. "Romolo Au
 
 ## mnemonic-proxy con pi (4 compiti)
 
-Schema: pi → mnemonic-proxy `feature/ds4` (`~/ds4/proxy-cf91`, `examples/config.ds4.json`, porta 8121) → ds4-server Qwen (8120). Il `server.log` è identico byte per byte a `task2/server.log` (verificato con `cmp`). I 4 prompt sono quelli di `pi2.sh`. Script: `pi-qwen.sh <tag> <ctx>`.
+Schema: pi → mnemonic-proxy `feature/ds4` (`<local path>`, `examples/config.ds4.json`, porta 8121) → ds4-server Qwen (8120). Il `server.log` è identico byte per byte a `task2/server.log` (verificato con `cmp`). I 4 prompt sono quelli di `pi2.sh`. Script: `pi-qwen.sh <tag> <ctx>`.
 
 | Corsa | Compiti 1–3 | Trappola (3° errore) | `recall` | Mascheramento | Durata |
 |---|---|---|---|---|---|
@@ -74,6 +74,6 @@ Schema: pi → mnemonic-proxy `feature/ds4` (`~/ds4/proxy-cf91`, `examples/confi
 **Lettura.** A 8K Qwen usa `recall` nel modo giusto, con ripresa per id e paginazione a offset, come GLM. Fallisce perché arriva alla domanda con un contesto più pieno: 4.823 token di prompt contro 3.319 di GLM (contesto virtuale 6.844 contro 4.908), perché nella seconda parte aveva riletto 15 righe con `read` e aveva fatto più giri di strumenti. Così dal secondo `recall` in poi il proxy taglia il risultato a zero (`room` negativo), e il terzo errore, che sta al carattere 6.183 di 9.282 (i frammenti arrivati coprono soltanto i caratteri 0–2.396), non arriva mai. Il limite è nel budget del proxy a 8K, non nel modello: Qwen non inventa e lo dichiara. Da 10K in su il proxy non maschera nulla. A 10K e 12K il modello aveva scelto `grep -c` e quindi non aveva mai visto le righe. A 32K le aveva lette con `read` e risponde giusto.
 
 ## File
-- MVLINNA (questa cartella): `ds4-answers.json`, `COMPARE-RESULT.md` e `ds4-logs/`. Quest'ultima contiene `kld_ds4.py`, `kld-eval.log`, `kld-ds4.json`, `xcheck.*`, `ppl-*`, `run-quality.log`, le sessioni e i riassunti del journal per 8K, 10K, 12K e 32K, `pi-calls.txt`, `glm-journal-summary.txt`, `pi-qwen.sh` e `srv.sh`.
-- AI395 `~/ds4/qcompare/`: tutto il materiale sopra più `server-quality.log`, `trace-quality.json`, `corpus.txt`, `bf16.kld` (copia da 4 GB), `ds4-tokens.txt`, e per ogni corsa pi i dati del proxy, le sessioni, `trace.json` e `server.log`.
-- Stato finale: nessun ds4-server e nessun proxy acceso (porte 8120 e 8121 libere). Non ho toccato i servizi di Maurizio né GLM, non ho modificato `~/src/ds4`, e su PC4070TI ho fatto solo letture.
+- una macchina solo CPU (questa cartella): `ds4-answers.json`, `COMPARE-RESULT.md` e `ds4-logs/`. Quest'ultima contiene `kld_ds4.py`, `kld-eval.log`, `kld-ds4.json`, `xcheck.*`, `ppl-*`, `run-quality.log`, le sessioni e i riassunti del journal per 8K, 10K, 12K e 32K, `pi-calls.txt`, `glm-journal-summary.txt`, `pi-qwen.sh` e `srv.sh`.
+- una macchina Ryzen AI Max+ 395 `<local path>`: tutto il materiale sopra più `server-quality.log`, `trace-quality.json`, `corpus.txt`, `bf16.kld` (copia da 4 GB), `ds4-tokens.txt`, e per ogni corsa pi i dati del proxy, le sessioni, `trace.json` e `server.log`.
+- Stato finale: nessun ds4-server e nessun proxy acceso (porte 8120 e 8121 libere). Non ho toccato i servizi di Maurizio né GLM, non ho modificato `<local path>`, e su una macchina con 12 GB di RTX 4070 Ti ho fatto solo letture.

@@ -308,7 +308,7 @@ class ProxyHTTP(RouterBase):
 
 class TestStreamingLoad(ProxyHTTP):
     """0.3.7 router mode: a stream request to a model that is not loaded gets SSE comments while it loads (on
-    AI395 qwen took 73 s from the USB disk and a client with a 60 s read timeout gave up)."""
+    a Ryzen AI Max+ 395 machine qwen took 73 s from the USB disk and a client with a 60 s read timeout gave up)."""
 
     def setUp(self):
         super().setUp()
@@ -484,7 +484,7 @@ class TestStreamingLoad(ProxyHTTP):
 
 class TestSaveEstimate(RouterBase):
     """0.3.7: disk needed for an autosave = tokens x bytes/token measured on the last save of the same model (x 1.25);
-    20000 bytes/token until the model has saved once (on AI395: qwen 37-73 KB/token, gemma 7.6-9 KB/token)."""
+    20000 bytes/token until the model has saved once (on a Ryzen AI Max+ 395 machine: qwen 37-73 KB/token, gemma 7.6-9 KB/token)."""
 
     def setUp(self):
         super().setUp()

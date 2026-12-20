@@ -1,7 +1,6 @@
 # 0.3.8 — real window from Ollama / LM Studio, engine truncation detected, estimate slack: result
 
-Date: 2026-10-19. Branch `engine-window-truth`, PR #14. Real run on AI395 (Ryzen AI Max+ 395, Radeon 8060S
-integrated GPU, Vulkan), 14:32–14:56 (24 minutes), everything in a user-space folder, `systemd-run --user --scope`
+Date: 2026-10-19. Branch `engine-window-truth`, PR #14. Real run on a Ryzen AI Max+ 395 machine (Radeon 8060S integrated GPU, Vulkan), 14:32–14:56 (24 minutes), everything in a user-space folder, `systemd-run --user --scope`
 (engine MemoryMax 40G, proxy 4G, client 2G), `nice 19`, `ionice idle`, ≤ 12 CPUs, a guard every 5 s (minimum
 MemAvailable 72.6 GB, maximum GTT 11.3 GB; never fired). Engines: Ollama 0.40.6 (official tarball,
 `OLLAMA_IGPU_ENABLE=1 OLLAMA_VULKAN=1 OLLAMA_NUM_PARALLEL=1 OLLAMA_DEBUG=1`, context with

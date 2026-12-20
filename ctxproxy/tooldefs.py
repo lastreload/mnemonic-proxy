@@ -1,5 +1,5 @@
 # Author: Maurizio Verde — LastReload
-"""Definizioni degli strumenti accorciate in modo DETERMINISTICO (card t_e41e63fd, TOOLDEFS-RESULT.md).
+"""Definizioni degli strumenti accorciate in modo DETERMINISTICO (card t_redacted, TOOLDEFS-RESULT.md).
 
 Le definizioni dei 49 strumenti di pi pesano ~21,5K token fissi in ogni richiesta. Qui si accorciano SOLO i testi
 descrittivi lunghi (description dello strumento e dei parametri, anche annidati); nomi, tipi, enum, required,

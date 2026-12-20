@@ -30,8 +30,7 @@ from ctxproxy.server import Proxy, make_handler  # noqa: E402
 from ctxproxy.upstream import Upstream  # noqa: E402
 from ctxproxy.window import WindowGuard  # noqa: E402
 
-REAL_TEMPLATE = ("/home/mverde/projects/flash-next-local/workspaces/mp-issue90-consult/astra/"
-                 "runtime-template.jinja")
+REAL_TEMPLATE = os.path.join("templates", "runtime-template.jinja")
 GOOD_TEMPLATE = ("{%- if tools %}<tools>{{ tools | tojson }}</tools>\n"
                  "format: <tool_call>\n<function=name>\n<parameter=p>\nv\n</parameter>\n</function>\n"
                  "</tool_call>{%- endif %}")

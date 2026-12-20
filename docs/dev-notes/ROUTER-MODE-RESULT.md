@@ -1,6 +1,6 @@
 # mnemonic-proxy 0.3.7 — llama-server in router mode (issue #12): risultato
-Card t_a23ce44a, 19/10/2026. Host MVLINNA, **solo CPU** (nice 19, 2 thread per modello). Niente GPU, niente
-PC4070TI, niente AI395. Log completi: `~/projects/flash-next-local/workspaces/proxy-ideas/out/router-mode/`.
+Card t_redacted, 19/10/2026. Host: una macchina solo CPU (nice 19, 2 thread per modello). Nessuna GPU, nessuna RTX 4070 Ti,
+nessuna Ryzen AI Max+ 395. Log completi: `<local path>`.
 
 ## In breve
 - **Prima (main 6fc8824) il router era rotto, non solo "generico".** Il proxy lo prendeva per un llama-server a
@@ -18,7 +18,7 @@ PC4070TI, niente AI395. Log completi: `~/projects/flash-next-local/workspaces/pr
 
 ## Motore e modelli
 - llama.cpp release **b11723** (commit `31288c9c6`), binario ufficiale `llama-b11723-bin-ubuntu-x64.tar.gz`
-  (sha256 `8f5652ca…d069`, verificato col digest della release), in `~/.hermes/cache/scratch/llama-router/`.
+  (sha256 `8f5652ca…d069`, verificato col digest della release), in `<local path>`.
 - Modelli (`ggml-org/models`, `tinyllamas/`): `stories260K.gguf` (1,1 MB) e `stories15M-q4_0.gguf` (18,2 MB).
   Il contesto di addestramento è 128 (stories15M) / 512 token: llama-server **taglia `-c` al contesto di
   addestramento** (`the slot context (1024) exceeds the training context of the model (128) - capping`). Per avere
@@ -118,8 +118,8 @@ di quello di A: stessa conversazione). Nessun ripristino sbagliato, ma B perdeva
 (`AutoSaver.prune` salta i file di altri modelli), test `test_prune_keeps_other_models_files`, verificato in run3
 (il file di A resta dopo l'autosalvataggio di B). Log in `run2-branch-prune-bug/`.
 
-## Prova con modelli veri su AI395 (t_bbf87b95)
-AI395 (Radeon 8060S, Vulkan RADV STRIX_HALO), llama.cpp b11723 Vulkan ufficiale, router con `--models-max 1
+## Prova con modelli veri su una macchina Ryzen AI Max+ 395 (t_redacted)
+una macchina Ryzen AI Max+ 395 (Radeon 8060S, Vulkan RADV STRIX_HALO), llama.cpp b11723 Vulkan ufficiale, router con `--models-max 1
 --parallel 1`, `qwen` = Qwen3.6-35B-A3B-MTP-UD-Q4_K_XL (`ctx-size` 65536, dal disco USB), `gemma` = gemma-4-E2B-it
 Q8_0 (32768). Conversazione vera con 3 strumenti finti (`list_files`, `read_file`, `calc`) su un progetto finto di 12
 file (3373 righe), poi gemma → qwen → gemma.
@@ -142,9 +142,9 @@ file (3373 righe), poi gemma → qwen → gemma.
   combaciava più). Comportamento voluto; qwen ha riletto con `read_file` quello che serviva e ha risposto bene.
 - In quella prova nessun ripristino è avvenuto (né giusto né sbagliato).
 
-## Seconda prova su AI395 con le correzioni (a9bfb87)
+## Seconda prova su una macchina Ryzen AI Max+ 395 con le correzioni (a9bfb87)
 Stesso router e modelli, guardia 30 min, ~10 min effettivi, tutto spento alla fine (MemAvailable minimo 65,6 GB, GTT
-massimo 25,7 GB). Dati: `out/router-fixes-013/ai395/` (cartella di lavoro, fuori dal repo).
+massimo 25,7 GB). Dati: `out/router-fixes-013/<machine>/` (cartella di lavoro, fuori dal repo).
 - Stream a qwen non caricato (cache di pagina svuotata, caricamento 73,4 s) con timeout di lettura del client 60 s e
   300 s: entrambi ricevono `: loading model qwen` ogni 10,0 s (7 commenti, il primo a 10 s), poi la risposta a 74,1 s
   e `[DONE]`. Prima (0.3.7 senza correzione) il client da 60 s si staccava a 60,1 s.
@@ -169,7 +169,7 @@ massimo 25,7 GB). Dati: `out/router-fixes-013/ai395/` (cartella di lavoro, fuori
   fra due richieste, stato con `autoload=false`, ricaricato con altro n_ctx senza essere visto scaricato, n_ctx ignoto
   → errore chiaro, restore rifiutato fra modelli, file sconosciuto, autorestore solo stesso modello, pulizia che non
   tocca i file di altri modelli.
-- Dopo la prova AI395 (+11 test): keep-alive SSE durante un caricamento lento finto (client con timeout di lettura
+- Dopo la prova una macchina Ryzen AI Max+ 395 (+11 test): keep-alive SSE durante un caricamento lento finto (client con timeout di lettura
   3,0 s e caricamento 4,0 s: riceve i commenti e la risposta; API OpenAI, Anthropic con `ping`, Responses), nessun
   commento se il modello è già caricato, client staccato durante il caricamento → `router_client_gone`, nessuna
   generazione, lock rilasciato; stima byte/token per modello (prima volta 20000, poi misura del modello ×1,25, mai
@@ -181,7 +181,7 @@ massimo 25,7 GB). Dati: `out/router-fixes-013/ai395/` (cartella di lavoro, fuori
 - CI: nuovo passo `check` contro `python -m ctxproxy.fake_engine --flavor router`.
 
 ## Limiti (non provato)
-- GPU e modelli grandi: provati su AI395 (sopra). Un client che si stacca durante un caricamento libera il proxy solo
+- GPU e modelli grandi: provati su una macchina Ryzen AI Max+ 395 (sopra). Un client che si stacca durante un caricamento libera il proxy solo
   alla fine del caricamento (il proxy non interrompe il caricamento).
 - `--parallel` > 1 (il proxy usa lo slot `slot_id`; l'n_ctx è quello dello slot), `--models-max` con espulsioni
   sotto carico, `sleeping` / `--sleep-idle-seconds`, `/models/sse`.
