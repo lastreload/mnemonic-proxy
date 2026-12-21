@@ -78,7 +78,7 @@ default for a custom provider that has a `baseUrl`). Example (JSON5):
             name: "Local via mnemonic-proxy",
             reasoning: true,
             input: ["text"],
-            contextWindow: <engine window or larger>,
+            contextWindow: <larger than the engine window>,
             maxTokens: 8192
           }
         ]
@@ -114,8 +114,8 @@ large - including by OpenClaw's own pre-request estimator when the model's `cont
 engine window and the transcript grows. That recovery compacts the history and inserts a
 "Compressed history from earlier turns" summary, even with `compaction.enabled: false`.
 
-Keep OpenClaw's `contextWindow` at or above the engine window (for example 131072 with a 32768-token
-engine): when it is equal to the engine window, OpenClaw's local estimator can refuse the request (or
+Set OpenClaw's `contextWindow` well above the engine window (we use 262144 with a 32768-token engine;
+131072 was not enough for a 90K-token history): when it is equal to the engine window, OpenClaw's local estimator can refuse the request (or
 its own compaction request) as too large and trigger the recovery path above. Setting it above the
 engine window keeps OpenClaw from refusing locally; the proxy still enforces the real window by
 masking and segmenting.
