@@ -115,7 +115,7 @@ engine window and the transcript grows. That recovery compacts the history and i
 "Compressed history from earlier turns" summary, even with `compaction.enabled: false`.
 
 Set OpenClaw's `contextWindow` well above the engine window (we use 262144 with a 32768-token engine;
-131072 was not enough for a 90K-token history): when it is equal to the engine window, OpenClaw's local estimator can refuse the request (or
+131072 still hit the recovery in a longer session): when it is equal to the engine window, OpenClaw's local estimator can refuse the request (or
 its own compaction request) as too large and trigger the recovery path above. Setting it above the
 engine window keeps OpenClaw from refusing locally; the proxy still enforces the real window by
 masking and segmenting.
