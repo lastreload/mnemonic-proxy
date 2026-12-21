@@ -78,7 +78,7 @@ default for a custom provider that has a `baseUrl`). Example (JSON5):
             name: "Local via mnemonic-proxy",
             reasoning: true,
             input: ["text"],
-            contextWindow: <engine window>,
+            contextWindow: <larger than the engine window>,
             maxTokens: 8192
           }
         ]
@@ -108,8 +108,22 @@ Turn off OpenClaw's own context management so only the proxy manages the window:
 
 `compaction.enabled: false` stops the embedded auto-compaction before an oversized request (manual
 `/compact` and overflow recovery stay available); `compaction.idle: false` disables idle compaction;
-`contextPruning.mode: "off"` disables cache-TTL pruning. With these set, the proxy journal shows no
-compaction events: one context manager only.
+`contextPruning.mode: "off"` disables cache-TTL pruning. With these set the proxy journal shows no
+pre-request compaction events, but overflow recovery can still run if a request is refused as too
+large - including by OpenClaw's own pre-request estimator when the model's `contextWindow` equals the
+engine window and the transcript grows. That recovery compacts the history and inserts a
+"Compressed history from earlier turns" summary, even with `compaction.enabled: false`.
+
+Set OpenClaw's `contextWindow` well above the engine window (we use 262144 with a 32768-token engine;
+131072 still hit the recovery in a longer session): when it is equal to the engine window, OpenClaw's local estimator can refuse the request (or
+its own compaction request) as too large and trigger the recovery path above. Setting it above the
+engine window keeps OpenClaw from refusing locally; the proxy still enforces the real window by
+masking and segmenting.
+
+After a session that crosses the window, check the proxy journal for `branch known=0`/`segment_miss`
+and the archive for "Compressed history" entries. With `contextWindow` above the engine window a
+clean run shows none of them; if they appear, the overflow recovery ran (a request was refused) and
+the refusal should be inspected.
 
 Tested with OpenClaw 2026.12.16 and mnemonic-proxy 0.3.40: the two-tool smoke test from the docs
 (`catalog.json` -> `rec-41.json` -> value) returns the expected value with two `read` calls and no
