@@ -385,6 +385,7 @@ On a generic OpenAI engine drop the saved-state fields (`mask_anchor`, `slot_dir
 Both options below are **off by default** and are set in the JSON configuration (not enabled by a
 client integration or automatic configuration):
 
+<!-- readme-test: illustrative; config: partial -->
 ```json
 {"auto_pins": true, "notes_verbatim_tokens": 512}
 ```
