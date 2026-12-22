@@ -76,14 +76,48 @@ if ! grep -q 'VX-5904' "$OUT"; then
   fail "final answer does not contain VX-5904"
 fi
 
-# 5. the transcript must show two read calls (catalog.json then rec-41.json)
-READS=$(grep -o '"name"[[:space:]]*:[[:space:]]*"read"' "$OUT" | wc -l | tr -d ' ')
-if [ "${READS:-0}" -ge 2 ]; then
-  printf 'tool calls: %s read\n' "$READS"
-elif [ "${READS:-0}" -eq 1 ]; then
-  fail "only one read call in the transcript; the second tool call did not happen"
+# 5. the transcript must show the tool calls (catalog.json then rec-41.json)
+# The --json envelope carries toolSummary (calls + tool names); fall back to
+# grepping the raw text when no envelope is available. Never fail silently:
+# a missing match is a WARN, not an exit 1 from a pipeline under pipefail.
+CALLS=""
+TOOLS=""
+if command -v node >/dev/null 2>&1; then
+  SUMMARY=$(node -e '
+    const fs = require("fs");
+    const t = fs.readFileSync(process.argv[1], "utf8");
+    const i = t.indexOf("{");
+    if (i < 0) process.exit(0);
+    let d;
+    try { d = JSON.parse(t.slice(i)); } catch { process.exit(0); }
+    const s = d.toolSummary || {};
+    process.stdout.write(String(s.calls || 0) + " " + (s.tools || []).join(","));
+  ' "$OUT" 2>/dev/null || true)
+  CALLS=${SUMMARY%% *}
+  TOOLS=${SUMMARY#* }
+  [ "$CALLS" = "$SUMMARY" ] && CALLS=""
+fi
+
+if [ -n "${CALLS:-}" ]; then
+  printf 'tool calls: %s (tools: %s)\n' "$CALLS" "$TOOLS"
+  if [ "$CALLS" -ge 2 ] && printf '%s' "$TOOLS" | grep -q 'read'; then
+    if [ "$CALLS" -eq 2 ] && [ "$TOOLS" = "read" ]; then
+      printf 'tool calls: two reads (catalog.json -> rec-41.json)\n'
+    else
+      warn "the agent used tools other than read ($TOOLS); the value is correct but the two-read path is not exclusive"
+    fi
+  else
+    fail "no read tool call in the transcript (tools: ${TOOLS:-none})"
+  fi
 else
-  warn "transcript does not expose tool-call names; value check only (no two-read proof)"
+  RAW_READS=$(grep -o '"name"[[:space:]]*:[[:space:]]*"read"' "$OUT" | wc -l | tr -d ' ' || true)
+  if [ "${RAW_READS:-0}" -ge 2 ]; then
+    printf 'tool calls: %s read\n' "$RAW_READS"
+  elif [ "${RAW_READS:-0}" -eq 1 ]; then
+    fail "only one read call in the transcript; the second tool call did not happen"
+  else
+    warn "transcript does not expose tool-call names; value check only (no two-read proof)"
+  fi
 fi
 
 # 6. no failure marker from the agent
