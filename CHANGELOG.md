@@ -1,5 +1,19 @@
 # Changelog
 
+## Unreleased
+
+- **Official OpenClaw integration.** New `docs/openclaw.md` guide (requirements, minimal proxy
+  and OpenClaw configuration, why `contextWindow` must be well above the engine window,
+  `reasoning: true`, `openai-completions` vs `openai-responses`, how to verify from the journal
+  and the archive, and the tested/untested limits), an `examples/openclaw/` folder
+  (`openclaw.json`, `config.json` for a 32K engine, `README.md`, and `smoke.sh` for the
+  documented two-tool check `catalog.json` → `rec-41.json` → `VX-5904`), and a CI integration
+  test (`tests/test_openclaw_integration.py`) that replays the real OpenClaw request shape
+  (tools, reasoning, streaming, tool roles) through the proxy with a fake engine and checks the
+  injected and resolved `recall`, the masking of large outputs and the segment change with
+  history beyond the window. No behaviour change: defaults, API and existing tests are untouched;
+  `README.md` points to the new guide.
+
 ## 0.3.41 — 2026-12-20
 
 - **One recall scope for every path (conversation isolation).** Four defects next to PR #69, each with a test
