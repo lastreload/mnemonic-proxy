@@ -146,6 +146,24 @@ class TestOpenClawIntegration(unittest.TestCase):
         self.assertIn(expected, result[0]["content"])
         return result[0]["content"]
 
+    def test_max_completion_tokens_passes_through(self):
+        """OpenAI's newer field: some clients send max_completion_tokens instead of max_tokens."""
+        status, response, _ = self.proxy.chat({
+            "model": "fake-agent",
+            "messages": [{"role": "system", "content": "You are OpenClaw, a coding assistant."},
+                         {"role": "user", "content": "Say ok."}],
+            "tools": TOOLS,
+            "max_completion_tokens": 2048,
+        })
+        self.assertEqual(status, 200, response)
+        self.assertTrue(str(response["choices"][0]["message"].get("content") or "").strip())
+        body = self.eng.requests[-1]
+        self.assertEqual(body.get("max_completion_tokens"), 2048,
+                         "the engine must receive the field the client sent")
+        # The proxy normalizes the newer field to the engine's max_tokens, with the same budget.
+        self.assertEqual(body.get("max_tokens"), 2048,
+                         "the proxy must keep the same budget in max_tokens")
+
     def test_agent_recall_masking_and_segment_switch(self):
         history = [
             {"role": "system", "content": "You are OpenClaw, a coding assistant. Use the supplied tools."},
