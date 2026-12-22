@@ -337,6 +337,8 @@ the ones the proxy now picks for you when the engine and the machine allow it.
 | `tools_paging_native_split`, `tools_paging_native_split_build`, `tools_paging_native_split_template_sha256` | false, "31288c9c6", "" | with `tools_paging` on, the variant of the line above that does **not** invalidate the cached prefix: the visible catalog goes to `chat_template_kwargs.tools` in canonical form (the template renders it with precedence over `tools`, `common/chat.cpp:894-902`) and the request's `tools` array carries catalog **plus** loaded schemas, i.e. grammar and parser only. The rendered prompt stays byte-identical, so a new load no longer re-reads the head. Opt-in **and** gated — see [Native tool-call split](#native-tool-call-split-experimental-llamacpp) for the gate, the pins, the diagnostics and the limits | default (opt-in, experimental: it changes the request sent to the engine) |
 | `typed_receipts`, `receipt_guard` | true, true | typed one-line receipts for hidden outputs; block write/edit/shell calls (pi, Claude Code, Codex names) that copy a receipt or the shortened form of an old argument. In streaming a call the guard must inspect is held until its arguments are complete, so the calls the model emits **after** it are delivered whole at the end of the round, in the model's own order, instead of token by token (0.3.32) | default |
 | `pins_max_tokens` | 8192 | cap of the carried-over 📌 block | default |
+| `auto_pins` | false | opt-in literal user-rule candidates sharing the existing `pins_max_tokens` block budget | off |
+| `notes_verbatim_tokens` | 0 | opt-in handoff instruction requesting literal user constraints within this many tokens of the notes, limited by `notes_max_tokens` | off |
 | `autosave`, `autosave_idle_s`, `autosave_keep`, `autosave_max_gb`, `autosave_min_free_gb` | false, 180, 10, 25, 8 | save engine state when the conversation is idle (saved state) | **chosen automatically**, 180, 10, 25, 8 |
 | `autorestore`, `autorestore_min_gain` | true, 8192 | restore before forwarding when it saves at least this many tokens | default |
 | `kv_archive`, `kv_archive_idle_s`, `kv_archive_min_age_s` | false, 600, 1800 | cold archive of state files (needs Python ≥ 3.14 for `compression.zstd`) | **true** (opt-in: a background compression thread) |
@@ -377,6 +379,44 @@ this documentation correction does not enable automatic retrieval or change thei
 
 On a generic OpenAI engine drop the saved-state fields (`mask_anchor`, `slot_dir`, `slot_save`,
 `seal_experimental`, `autosave`, `kv_archive`); the proxy turns them off anyway, with a warning.
+
+## Optional literal convention retention
+
+Both options below are **off by default** and are set in the JSON configuration (not enabled by a
+client integration or automatic configuration):
+
+```json
+{"auto_pins": true, "notes_verbatim_tokens": 512}
+```
+
+`auto_pins` considers numbered rules only when the first substantive user message has a rule/convention
+header. The OpenClaw runtime metadata preamble does not consume that first-message position. Later
+messages contribute only standalone imperative lines such as “Always …”, “Must …”, “Do not …” or
+“Never …”. Fenced code, quoted examples and explicit temporary restrictions (“yet”, “for now”, “this
+turn”) are skipped. Extraction is bounded to 32 KiB, 256 lines and 16 candidates per user message;
+individual lines must be 15–512 characters. Values are retained literally, not rewritten by a model.
+Existing manual 📌 pins are scanned first; automatic additions share their `pins_max_tokens` budget.
+The journal records each accepted candidate as `pin_auto`. This is a conservative heuristic, not a
+semantic classifier: a first numbered list can still contain an example, an imperative can be scoped
+more narrowly than the heuristic knows, and small budgets can omit rules. Inspect the pins rather
+than assuming every candidate is a lasting instruction. Existing pin persistence semantics apply;
+turning the option off stops new automatic additions, but does not delete already stored pins. Use
+a new data folder when comparing disabled behavior against an earlier version.
+
+`notes_verbatim_tokens` adds an instruction to the existing handoff-note generation: quote the user's
+explicit constraints and decisions verbatim, preserving exact formats, quantifiers and conditions;
+identify omissions and retrieval routes rather than only saying “conventions exist”. The requested
+quotation allowance is capped at `notes_max_tokens`. This is guidance to the generator, **not** a
+separate validated quotation block or a hard per-quotation limiter; the existing total note/output
+budget remains the enforced limit. A `handoff_status` of `clean` describes text extraction, not factual
+verification or compliance with this instruction. The generator may still omit or paraphrase rules.
+
+Neither option changes recall scope or enables `auto_recall`. The ordinary segment marker already
+says that the exact archived messages can be retrieved with the `recall` tool by id or search; there
+is no new default instruction. A generic question such as “state the conventions we agreed at the
+start” does not guarantee that the existing BM25-based `auto_recall` will preload the right text.
+Model-requested recall and automatic preloading are different paths. These options are experimental,
+not a claim of improved model accuracy or non-inferiority.
 
 ## Native tool-call split (experimental, llama.cpp)
 
