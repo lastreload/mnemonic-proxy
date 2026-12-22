@@ -238,6 +238,8 @@ class Config:
     data_dir: str = ""              # se impostato e slot_save: salva qui il prompt fisico di A (per il consulto)
     tail_max: int = 24000           # coda tenuta in B (token stimati)
     notes_max_tokens: int = 8192
+    notes_verbatim_tokens: int = 0  # opt-in: ask handoff notes to quote explicit user rules literally
+    auto_pins: bool = False        # opt-in: retain conservative user-rule candidates within pins_max_tokens
     index_max_tokens: int = 2000
     keep_first_user: bool = True
     slot_save: bool = False         # SAVE di A via /slots/0?action=save prima dello switch
@@ -3295,6 +3297,37 @@ class Manager:
                 self.store.add_drop(conv, i)
                 drops.add(i)
                 events.append(self.journal.log("drop_mark", conv=conv, index=i, source="testo", text=t[:2000]))
+        if self.cfg.auto_pins:
+            events.extend(self._scan_auto_pins(conv, msgs))
+        return events
+
+    def _scan_auto_pins(self, conv, msgs):
+        from .retention import candidates
+        # Manual pins have already been scanned and retain priority. Reserve room for the rendered header.
+        cap = max(0, int(self.cfg.pins_max_tokens))
+        rows = self.store.pins(conv)
+        seen = {(r[1], r[2]) for r in rows}
+        used = 64 + sum(self.tc.count("- (message %d) %s" % (r[1] + 1, quote_control_frames(r[2])))
+                        for r in rows)
+        first, events = True, []
+        for i, msg in enumerate(msgs):
+            if not is_human_user(msg):
+                continue
+            text = content_text(msg.get("content"))
+            if text.lstrip().startswith("OpenClaw runtime context:"):
+                continue
+            for literal in candidates(text, first=first):
+                if (i, literal) in seen:
+                    continue
+                tokens = self.tc.count("- (message %d) %s" % (i + 1, quote_control_frames(literal)))
+                if used + tokens > cap:
+                    continue
+                pid = self.store.add_pin(conv, i, literal)
+                used += tokens
+                seen.add((i, literal))
+                events.append(self.journal.log("pin_auto", conv=conv, id=pid, index=i, source="auto",
+                                               text=literal, tokens=self.tc.count(literal)))
+            first = False
         return events
 
     def _scan_twin_marks(self, conv: str, msgs: list, hs: list[str]) -> list:
@@ -3811,6 +3844,21 @@ class Manager:
             used += t
         return "\n".join(lines)
 
+    def notes_instruction(self):
+        text = self.L(NOTES_INSTRUCTION, NOTES_INSTRUCTION_EN).replace("{rn}", self.rn)
+        n = min(max(0, int(self.cfg.notes_verbatim_tokens)), max(0, int(self.cfg.notes_max_tokens)))
+        if n:
+            text += self.L(
+                "\nCopia ALLA LETTERA i vincoli e le decisioni esplicite dell'utente, entro %d token "
+                "delle note. Mantieni valori, formati, quantificatori e condizioni esatti; non limitarti a "
+                "dire che esistono convenzioni. Attribuisci le citazioni all'utente. Se non entrano, "
+                "indica quali mancano e come recuperarli con %s; non inventare id.",
+                "\nCopy the user's explicit constraints and decisions VERBATIM within %d tokens of "
+                "the notes. Preserve exact values, formats, quantifiers and conditions; do not merely "
+                "mention that conventions exist. Attribute quotations to the user. If they do not fit, "
+                "identify omissions and how to retrieve them with %s; do not invent ids.") % (n, self.rn)
+        return text
+
     def _switch(self, conv, req, msgs, hs, phys, origin, per, tools, seg, upstream, est, resp):
         cfg, events = self.cfg, []
         start = next((i for i in origin if i is not None and i > 0), 0) if seg else 0
@@ -3825,7 +3873,7 @@ class Manager:
         # 1) note di passaggio in coda ad A (stesso system/tool/reasoning: il prefisso resta in cache)
         t0 = time.time()
         notes, usage, finish, timings, status = "", {}, None, None, "fallback"
-        instr = {"role": "user", "content": self.L(NOTES_INSTRUCTION, NOTES_INSTRUCTION_EN).replace("{rn}", self.rn)}
+        instr = {"role": "user", "content": self.notes_instruction()}
         nbody = {**params, "tools": tools, "max_tokens": cfg.notes_max_tokens, "stream": False}
         if str(getattr(cfg, "notes_tool_choice", "auto")) == "none":
             nbody["tool_choice"] = "none"

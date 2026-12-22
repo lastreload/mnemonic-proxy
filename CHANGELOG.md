@@ -1,5 +1,13 @@
 # Changelog
 
+## Unreleased
+
+- Add two disabled-by-default JSON options for literal convention retention: `auto_pins` extracts bounded,
+  conservative user-rule candidates into the existing pin budget; `notes_verbatim_tokens` asks the handoff
+  generator to quote explicit user constraints within a specified allowance. No automatic-recall, recall-scope
+  or conversation-identity change. This is experimental guidance, not a model-accuracy guarantee; persisted
+  pins remain until removed using the existing pin controls, even after new automatic extraction is disabled.
+
 ## 0.3.41 — 2026-12-20
 
 - **One recall scope for every path (conversation isolation).** Four defects next to PR #69, each with a test
