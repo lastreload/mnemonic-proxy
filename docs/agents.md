@@ -59,78 +59,16 @@ example SoL-Pi's ObservationPack), we have not tested them together with the pro
 
 ## OpenClaw (OpenAI Compatibles)
 
-Point OpenClaw's custom provider at `http://127.0.0.1:8096/v1` with `api: "openai-completions"` (the
-default for a custom provider that has a `baseUrl`). Example (JSON5):
+Full guide: [docs/openclaw.md](openclaw.md); ready-to-copy files and a smoke test in
+[examples/openclaw/](../examples/openclaw/).
 
-```json5
-{
-  models: {
-    mode: "merge",
-    providers: {
-      local: {
-        baseUrl: "http://127.0.0.1:8096/v1",
-        apiKey: "sk-local",
-        api: "openai-completions",
-        timeoutSeconds: 600,
-        models: [
-          {
-            id: "<model-id>",
-            name: "Local via mnemonic-proxy",
-            reasoning: true,
-            input: ["text"],
-            contextWindow: <larger than the engine window>,
-            maxTokens: 8192
-          }
-        ]
-      }
-    }
-  },
-  agents: {
-    defaults: {
-      model: { primary: "local/<model-id>" }
-    }
-  }
-}
-```
-
-Turn off OpenClaw's own context management so only the proxy manages the window:
-
-```json5
-{
-  agents: {
-    defaults: {
-      compaction: { enabled: false, idle: false },
-      contextPruning: { mode: "off" }
-    }
-  }
-}
-```
-
-`compaction.enabled: false` stops the embedded auto-compaction before an oversized request (manual
-`/compact` and overflow recovery stay available); `compaction.idle: false` disables idle compaction;
-`contextPruning.mode: "off"` disables cache-TTL pruning. With these set the proxy journal shows no
-pre-request compaction events, but overflow recovery can still run if a request is refused as too
-large - including by OpenClaw's own pre-request estimator when the model's `contextWindow` equals the
-engine window and the transcript grows. That recovery compacts the history and inserts a
-"Compressed history from earlier turns" summary, even with `compaction.enabled: false`.
-
-Set OpenClaw's `contextWindow` well above the engine window (we use 262144 with a 32768-token engine;
-131072 still hit the recovery in a longer session): when it is equal to the engine window, OpenClaw's local estimator can refuse the request (or
-its own compaction request) as too large and trigger the recovery path above. Setting it above the
-engine window keeps OpenClaw from refusing locally; the proxy still enforces the real window by
-masking and segmenting.
-
-After a session that crosses the window, check the proxy journal for `branch known=0`/`segment_miss`
-and the archive for "Compressed history" entries. With `contextWindow` above the engine window a
-clean run shows none of them; if they appear, the overflow recovery ran (a request was refused) and
-the refusal should be inspected.
-
-Tested with OpenClaw 2026.12.16 and mnemonic-proxy 0.3.40: the two-tool smoke test from the docs
-(`catalog.json` -> `rec-41.json` -> value) returns the expected value with two `read` calls and no
-failures, and a long session shows masking, segment switches and `recall`. The proxy injects the
-`recall` tool; no client-side tool registration is needed. Saved engine state is optional: with
-llama.cpp it requires `--slot-save-path` plus a `slot_dir` in the proxy config; without it the proxy
-still masks and serves recall from the archive.
+In short: point OpenClaw's custom provider at the proxy (`baseUrl: "http://127.0.0.1:8096/v1"`,
+`api: "openai-completions"`, `reasoning: true`), turn off OpenClaw's own context management
+(`compaction: { enabled: false, idle: false }`, `contextPruning: { mode: "off" }`), and set the model's
+`contextWindow` **well above** the engine window (we use 262144 with a 32768-token engine). If
+`contextWindow` equals the engine window, OpenClaw's overflow recovery can still compact the history
+("Compressed history from earlier turns") even with compaction disabled; the guide explains how to
+check the proxy journal and archive for it.
 
 ## opencode (Chat Completions)
 
