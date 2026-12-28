@@ -23,6 +23,7 @@ Strata/
 config.json
 cfg*.json
 !examples/config.example.json
+!examples/**/config.json
 # local release notes (not published)
 RELEASE-*-RESULT.md
 # python
