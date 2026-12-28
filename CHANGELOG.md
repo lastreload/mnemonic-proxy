@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+- **Pictures with Mistral chat templates.** A pack template that writes `[IMG]` for a picture was refused with
+  `wrote 0 vision marker(s) for the 1 picture(s)`, because only the Qwen marker was counted. Its `[IMG]` markers are
+  now priced at `image_tokens` by both the planner and the guard. `[IMG]` quoted in messages, reasoning, tool
+  arguments or tool definitions stays text. Set `image_tokens` to the engine's maximum for the model: the default
+  1026 is too small for Pixtral-style encoders (see `docs/install.md`).
+
 - **Official OpenClaw integration.** New `docs/openclaw.md` guide (requirements, minimal proxy
   and OpenClaw configuration, why `contextWindow` must be well above the engine window,
   `reasoning: true`, `openai-completions` vs `openai-responses`, how to verify from the journal

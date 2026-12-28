@@ -519,6 +519,11 @@ prompt over the window.
 picture while the bound is `0` is refused with `image_tokens=0` in its message: a picture cannot be priced at
 nothing, and the startup line says the same before the first request.
 
+Templates that write Mistral's `[IMG]` are counted the same way, one marker per picture. There `image_tokens` must
+cover the whole block the engine puts in its place, `[IMG_BREAK]` and `[IMG_END]` included: `rows * (columns + 1)`.
+For an engine that reads pictures up to 1540 pixels a side in cells of 28 pixels, that is 55 * 56 = **3080**, so the
+default 1026 is too small. Set the value in the model's own profile when other models have a different limit.
+
 Everything else about pictures is fail-closed, because a counted prompt that is not the prompt the engine builds is
 a window nobody can guarantee. The markers the template wrote must be exactly the pictures being priced - a template
 without a vision branch (a fine-tune that prints `content` as text) cannot serve pictures and is refused, never

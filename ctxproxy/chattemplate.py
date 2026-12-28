@@ -15,6 +15,29 @@ from .render import (VISION, UnsupportedPicture, _args, _has_image, _text_of, li
                      picture_contract)
 
 
+# Mistral templates write one [IMG] per picture; the engine expands it to the whole block (rows, [IMG_BREAK], [IMG_END]).
+MISTRAL_IMAGE = '[IMG]'
+MISTRAL_QUOTE = '[IMG ]'       # the same spelling as ordinary text, which is how the engine tokenizes a quoted one
+
+
+def _picture_marker(source):
+    """The spelling this template writes for a picture. Qwen's stays the default for every other template."""
+    return MISTRAL_IMAGE if MISTRAL_IMAGE in source and '<|image_pad|>' not in source else VISION
+
+
+def _quote_mistral(value):
+    """Copy of decoded template input whose literal [IMG] spellings cannot be taken for the template's own markers."""
+    if isinstance(value, str):
+        return value.replace(MISTRAL_IMAGE, MISTRAL_QUOTE)
+    if isinstance(value, dict):
+        # only a picture item's source is bytes: a tool argument that happens to be called "source" is prompt text
+        image = value.get('type') == 'image'
+        return {_quote_mistral(k): (v if image and k == 'source' else _quote_mistral(v)) for k, v in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [_quote_mistral(v) for v in value]
+    return value
+
+
 class _ToolView(dict):
     """Una definizione di strumento nella forma *scartata* (il contenuto di `function`, convenzione Qwen/Strata)
     che risponde anche a `tool.function` restituendo la definizione stessa, per i template scritti sulla forma
@@ -69,6 +92,7 @@ class PackTemplate:
             source = Path(path).read_text(encoding='utf-8')
             source = re.sub(r'({%-?\s*)endgeneration(\s*-?%})', r'\1endif\2', source)
             source = re.sub(r'({%-?\s*)generation(\s*-?%})', r'\1if true\2', source)
+            self.marker = _picture_marker(source)
             self.template = env.from_string(source)
         except Exception as error:
             # Loading a discovered template must not silently restore the old counter.
@@ -89,6 +113,10 @@ class PackTemplate:
         what the adapter would not read at all (a leading system message's picture - the pack template raises on
         those; a part with no readable source; a picture under a type the engine drops), and the markers the template
         wrote have to come out of that same number.
+
+        A Mistral template writes [IMG] instead of the Qwen marker. Its markers are returned as VISION, the one
+        spelling the planner and the guard price, after literal [IMG] text in the request has been set apart: that
+        spelling is short enough to be quoted in ordinary conversations, and a quote is not a picture.
         """
         expected = picture_contract(messages)
         normalized = []
@@ -129,6 +157,8 @@ class PackTemplate:
                     and not out['content'].strip() and not out.get('tool_calls')):
                 continue
             normalized.append(out)
+        if self.marker != VISION:
+            normalized, tools = _quote_mistral(normalized), _quote_mistral(tools)
         # Frontend contract, not a model-family heuristic. Preserve the default.
         tdefs = _openai_tools(tools) if self.tools_format == 'openai' else [
             _tool_view(t.get('function', t) if t.get('type') == 'function' else t)
@@ -138,6 +168,8 @@ class PackTemplate:
                                             **{'enable_thinking': True, **kwargs})
         except Exception as error:
             raise ValueError('pack chat template could not render request: %s' % error) from error
+        if self.marker != VISION:
+            rendered = rendered.replace(self.marker, VISION)
         # Markers counted on the rendered text: what the template actually wrote is what the guard budgets, and it
         # has to be the pictures the request carries. Fewer markers means a picture the engine will not read (the
         # guard would have priced a token that is not in the prompt), more means a picture nobody priced: either way
